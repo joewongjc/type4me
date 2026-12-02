@@ -100,6 +100,8 @@ class VoiceImeService : InputMethodService(), KeyboardView.Listener {
     private val editHistory = EditHistory()
     /** Deleted pieces, newest first, so a clear can put them back for undo. */
     private val recentDeletions = ArrayDeque<String>()
+    /** Pre-cursor window compared around one backspace to capture what it removed. */
+    private val deleteCaptureWindow = 32
     private var clipboard: ClipboardManager? = null
     private var clipboardHandled: String? = null
     private var clipboardSuggestion: String? = null
@@ -839,14 +841,15 @@ class VoiceImeService : InputMethodService(), KeyboardView.Listener {
             connection.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
             connection.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
         } else {
-            connection.getTextBeforeCursor(2, 0)?.toString()?.let { before ->
-                if (before.isNotEmpty()) {
-                    // Two UTF-16 units cover one supplementary code point.
-                    val codePoint = before.codePointBefore(before.length)
-                    recentDeletions.addFirst(before.takeLast(Character.charCount(codePoint)))
-                }
-            }
-            connection.deleteSurroundingTextInCodePoints(1, 0)
+            // KEYCODE_DEL goes through the editor's key handling, so rich-text
+            // units (WeChat's "[呲牙]" image spans) are removed in one press.
+            // The buffer diff records the fragment it actually deleted so a
+            // later clear can put the pieces back on undo.
+            val before = connection.getTextBeforeCursor(deleteCaptureWindow, 0)?.toString().orEmpty()
+            connection.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
+            connection.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
+            val after = connection.getTextBeforeCursor(deleteCaptureWindow, 0)?.toString().orEmpty()
+            DeleteCapture.removed(before, after)?.let { recentDeletions.addFirst(it) }
         }
         while (recentDeletions.size > 200) recentDeletions.removeLast()
         // Deletions stay queued here; a later clear puts them back for undo.
@@ -1249,4 +1252,25 @@ internal object ClearEdit {
     /** Cursor steps are counted in code points, like the deletion counts. */
     fun stepsBack(text: String, cursor: Int): Int =
         text.codePointCount(cursor.coerceIn(0, text.length), text.length)
+}
+
+/** Pure buffer diff for one backspace. */
+internal object DeleteCapture {
+    /**
+     * Returns the suffix removed from [before] by a single delete, or null when
+     * the buffers do not look like one (nothing changed, or the app edited the
+     * field in some other way). A full capture window refills from the left on
+     * delete, so [after] can hold up to one deleted unit of new left context.
+     */
+    fun removed(before: String, after: String): String? {
+        if (after == before) return null
+        for (size in 1..before.length) {
+            val kept = before.dropLast(size)
+            val refill = after.length - kept.length
+            if (refill in 0..size && after.drop(refill) == kept) {
+                return before.takeLast(size)
+            }
+        }
+        return null
+    }
 }
