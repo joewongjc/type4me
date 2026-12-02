@@ -16,10 +16,20 @@
 
     <color name="success">#75D182</color>
 
-    <color name="keyboard_bg">#1C1C1E</color>
+    <color name="keyboard_bg">#0B0B0C</color>
+    <color name="keyboard_card">#1D1D1F</color>
+    <color name="keyboard_card_border">#2C2C2E</color>
+    <color name="keyboard_divider">#2A2A2C</color>
     <color name="key_fill">#3A3A3C</color>
     <color name="key_function">@color/key_fill</color>
-    <color name="key_text">#FFFFFF</color>
+    <color name="key_text">#F5F5F7</color>
+    <color name="key_white">#F4F4F5</color>
+    <color name="key_white_text">#111114</color>
+    <color name="segment_bg">#2A2A2C</color>
+    <color name="segment_active">#5F5F63</color>
+    <color name="menu_bg">#232326</color>
+    <color name="mode_menu_highlight">#3A3A3C</color>
+    <color name="accent_blue">#4C8DFF</color>
     <color name="mic_fill_top">#FFFFFF</color>
     <color name="mic_fill_bottom">#E2E2E6</color>
     <color name="mic_stroke">#1A000000</color>
@@ -34,8 +44,7 @@
     <color name="mic_icon">#111113</color>
     <color name="key_side">@color/key_fill</color>
     <color name="dial_bg">#1FFFFFFF</color>
-    <color name="dial_selected">#33FFFFFF</color>
-    <color name="transcript_placeholder">#C7C7C7</color>
+    <color name="transcript_placeholder">#9A9A9F</color>
     <color name="ripple">#33FFFFFF</color>
     <color name="on_scan_overlay">#FFFFFF</color>
 </resources>

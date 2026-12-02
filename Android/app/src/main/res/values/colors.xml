@@ -19,10 +19,20 @@
     <color name="success">#4D9E59</color>
 
     <!-- Keyboard -->
-    <color name="keyboard_bg">#D8DAE0</color>
+    <color name="keyboard_bg">#ECEDF1</color>
+    <color name="keyboard_card">#FFFFFF</color>
+    <color name="keyboard_card_border">#E3E4EA</color>
+    <color name="keyboard_divider">#E6E7EC</color>
     <color name="key_fill">#FFFFFF</color>
     <color name="key_function">@color/key_fill</color>
     <color name="key_text">#111113</color>
+    <color name="key_white">#DADDE4</color>
+    <color name="key_white_text">#111114</color>
+    <color name="segment_bg">#E2E4E9</color>
+    <color name="segment_active">#FFFFFF</color>
+    <color name="menu_bg">#FFFFFF</color>
+    <color name="mode_menu_highlight">#ECEDF1</color>
+    <color name="accent_blue">#4C8DFF</color>
     <color name="mic_fill_top">#35353B</color>
     <color name="mic_fill_bottom">#08080A</color>
     <color name="mic_stroke">#26FFFFFF</color>
@@ -37,8 +47,7 @@
     <color name="mic_icon">#FFFFFF</color>
     <color name="key_side">@color/key_fill</color>
     <color name="dial_bg">#66FFFFFF</color>
-    <color name="dial_selected">#F2FFFFFF</color>
-    <color name="transcript_placeholder">#4D4D4D</color>
+    <color name="transcript_placeholder">#8A8A90</color>
     <color name="ripple">#1F000000</color>
     <color name="on_scan_overlay">#FFFFFF</color>
     <color name="ic_launcher_background">#E4E4E4</color>

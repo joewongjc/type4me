@@ -3,6 +3,7 @@ package com.type4me.android.ime
 import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -14,7 +15,6 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
-import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.type4me.android.MainActivity
@@ -57,6 +57,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
+import java.util.Locale
 
 /**
  * The input method. Unlike the iOS keyboard extension, an Android IME may open
@@ -71,8 +72,8 @@ class VoiceImeService : InputMethodService(), KeyboardView.Listener {
     private val chat = ChatClient()
 
     private var keyboard: KeyboardView? = null
+    private var keyboardLanguage = "system"
     private var recorder: VoiceRecorder? = null
-    private var ticker: Job? = null
     private var work: Job? = null
 
     private var streamingSession: StreamingAsrSession? = null
@@ -83,7 +84,6 @@ class VoiceImeService : InputMethodService(), KeyboardView.Listener {
 
     @Volatile private var phase = Phase.IDLE
     private var locked = false
-    private var startedAt = 0L
     private var pendingLockedTap = false
     private var startPackage: String? = null
     private var startFieldId = -1
@@ -122,6 +122,21 @@ class VoiceImeService : InputMethodService(), KeyboardView.Listener {
         }
     }
 
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(localizedContext(newBase))
+    }
+
+    private fun localizedContext(base: Context): Context {
+        val tag = when (AppSettings.language(base)) {
+            "zh" -> "zh-Hans"
+            "en" -> "en"
+            else -> return base
+        }
+        val config = Configuration(base.resources.configuration)
+        config.setLocale(Locale.forLanguageTag(tag))
+        return base.createConfigurationContext(config)
+    }
+
     override fun onCreate() {
         super.onCreate()
         clipboard = getSystemService(ClipboardManager::class.java)
@@ -142,15 +157,23 @@ class VoiceImeService : InputMethodService(), KeyboardView.Listener {
     }
 
     override fun onCreateInputView(): View {
-        val view = KeyboardView(this)
+        val view = KeyboardView(localizedContext(this))
         view.listener = this
         keyboard = view
+        keyboardLanguage = AppSettings.language(this)
         updateUndoState()
         return view
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        if (AppSettings.language(this) != keyboardLanguage) {
+            val view = KeyboardView(localizedContext(this))
+            view.listener = this
+            keyboard = view
+            keyboardLanguage = AppSettings.language(this)
+            setInputView(view)
+        }
         if (phase == Phase.RECORDING || phase == Phase.LOCKED) cancelRecording()
         selectedText = null
         clipboardSuggestion = null
@@ -192,7 +215,6 @@ class VoiceImeService : InputMethodService(), KeyboardView.Listener {
         if (record != null) {
             Thread { runCatching { record.stop() } }.start()
         }
-        ticker?.cancel()
         work?.cancel()
         audioChannel?.close()
         senderJob?.cancel()
@@ -252,7 +274,7 @@ class VoiceImeService : InputMethodService(), KeyboardView.Listener {
                 lockArmed || quickTap -> {
                     locked = true
                     phase = Phase.LOCKED
-                    keyboard?.setRecording(elapsedSeconds(), 0f, true)
+                    keyboard?.setRecording(0f, true)
                     haptic()
                 }
 
@@ -281,7 +303,7 @@ class VoiceImeService : InputMethodService(), KeyboardView.Listener {
         if (phase != Phase.RECORDING) return
         locked = true
         phase = Phase.LOCKED
-        keyboard?.setRecording(elapsedSeconds(), 0f, true)
+        keyboard?.setRecording(0f, true)
         haptic()
     }
 
@@ -399,25 +421,14 @@ class VoiceImeService : InputMethodService(), KeyboardView.Listener {
         recorder = record
         locked = false
         phase = Phase.RECORDING
-        startedAt = SystemClock.elapsedRealtime()
         Diagnostics.add(this, "开始录音 ${config.providerId}")
-        keyboard?.setRecording(0, 0f, false)
+        keyboard?.setRecording(0f, false)
         haptic()
-
-        ticker?.cancel()
-        ticker = scope.launch {
-            while (isActive && (phase == Phase.RECORDING || phase == Phase.LOCKED)) {
-                keyboard?.setElapsed(elapsedSeconds())
-                delay(200)
-            }
-        }
     }
 
     private fun finishRecording(sendAfterDelivery: Boolean = false) {
         val record = recorder ?: return
         recorder = null
-        ticker?.cancel()
-        ticker = null
         phase = Phase.PROCESSING
 
         val mode = recordingMode
@@ -767,8 +778,6 @@ class VoiceImeService : InputMethodService(), KeyboardView.Listener {
     private fun cancelRecording() {
         val record = recorder ?: return
         recorder = null
-        ticker?.cancel()
-        ticker = null
         phase = Phase.IDLE
         locked = false
         pendingLockedTap = false
@@ -1001,13 +1010,8 @@ class VoiceImeService : InputMethodService(), KeyboardView.Listener {
         commitTyping(" ")
     }
 
-    override fun onPunctuation(text: String) {
+    override fun onText(text: String) {
         commitTyping(text)
-    }
-
-    override fun onTogglePunctuationWidth() {
-        AppSettings.setFullWidthPunctuation(this, !AppSettings.fullWidthPunctuation(this))
-        keyboard?.refreshPunctuationLabel()
     }
 
     private fun commitTyping(text: String) {
@@ -1055,14 +1059,6 @@ class VoiceImeService : InputMethodService(), KeyboardView.Listener {
     override fun onNewline() {
         // commitText inserts a literal newline even when the field's IME action is Send/Search/Done.
         commitTyping("\n")
-    }
-
-    override fun onGlobe() {
-        val switched = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P &&
-            switchToNextInputMethod(false)
-        if (!switched) {
-            getSystemService(InputMethodManager::class.java).showInputMethodPicker()
-        }
     }
 
     override fun onHideKeyboard() {
@@ -1199,9 +1195,6 @@ class VoiceImeService : InputMethodService(), KeyboardView.Listener {
             else -> false
         }
     }
-
-    private fun elapsedSeconds(): Int =
-        ((SystemClock.elapsedRealtime() - startedAt) / 1_000L).toInt()
 
     private fun enterLabel(info: EditorInfo?): Int {
         return when (info?.imeOptions?.and(EditorInfo.IME_MASK_ACTION)) {

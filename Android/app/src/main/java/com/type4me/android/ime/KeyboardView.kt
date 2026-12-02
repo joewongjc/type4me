@@ -17,13 +17,12 @@ import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
-import android.view.View.MeasureSpec
 import android.view.WindowInsets
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.PopupMenu
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
@@ -36,9 +35,11 @@ import com.type4me.android.pipeline.ModeDefinition
 import com.type4me.android.pipeline.ModeLibrary
 
 /**
- * The keyboard surface has a mode dial in the top bar, an undo key, the mic
- * and a delete key in the middle, then globe, punctuation, space and return.
- * While recording, the top bar's controls step aside for a live transcript.
+ * The keyboard surface from the Android prototype: a logo button that hides
+ * the keyboard, a current-mode button that opens the mode menu, a voice /
+ * symbols segmented control, the voice surface with floating emoji / backspace
+ * / return buttons, and the symbol and emoji panels. The mic and its recording
+ * gestures keep their existing behaviour.
  */
 @SuppressLint("ClickableViewAccessibility")
 class KeyboardView @JvmOverloads constructor(
@@ -55,6 +56,7 @@ class KeyboardView @JvmOverloads constructor(
             sendArmed: Boolean,
             quickTap: Boolean,
         )
+
         fun onCancelRecording()
         fun onLockRecording()
         fun onFinishRecording()
@@ -65,11 +67,9 @@ class KeyboardView @JvmOverloads constructor(
         fun onRedo()
         fun onCursorMove(step: Int)
         fun onSpace()
-        fun onPunctuation(text: String)
-        fun onTogglePunctuationWidth()
+        fun onText(text: String)
         fun onEnter()
         fun onNewline()
-        fun onGlobe()
         fun onHideKeyboard()
         fun onSettings()
         fun onModeSelected(mode: ModeDefinition)
@@ -78,22 +78,28 @@ class KeyboardView @JvmOverloads constructor(
         fun onRememberCorrection(word: String)
     }
 
+    private enum class Panel { VOICE, SYMBOLS, EMOJI }
+
     var listener: Listener? = null
 
-    private lateinit var topHost: FrameLayout
-    private lateinit var topControls: FrameLayout
-    private lateinit var topCaptionScroll: ScrollView
-    private lateinit var topPartialText: TextView
-    private lateinit var topPlaceholderText: TextView
-    private lateinit var modeDial: ModeDialView
-    private lateinit var correctionChip: TextView
-    private lateinit var statusText: TextView
-    private lateinit var timerText: TextView
-    private lateinit var partialText: TextView
-    private lateinit var placeholderText: TextView
-    private lateinit var transcriptScroll: ScrollView
+    private lateinit var logoButton: FrameLayout
+    private lateinit var brandButton: LinearLayout
+    private lateinit var brandModeLabel: TextView
+    private lateinit var historyKey: ImageButton
+    private lateinit var voiceSegment: FrameLayout
+    private lateinit var keysSegment: FrameLayout
+    private lateinit var panelHost: FrameLayout
+
     private lateinit var clipboardBar: LinearLayout
     private lateinit var clipboardLabel: TextView
+    private lateinit var voicePanel: LinearLayout
+    private lateinit var voiceCard: LinearLayout
+    private lateinit var captionArea: FrameLayout
+    private lateinit var transcriptScroll: ScrollView
+    private lateinit var partialText: TextView
+    private lateinit var placeholderText: TextView
+    private lateinit var correctionChip: TextView
+    private lateinit var micStage: FrameLayout
     private lateinit var micFrame: FrameLayout
     private lateinit var micCircle: View
     private lateinit var micGlyph: RecordingMicView
@@ -101,14 +107,28 @@ class KeyboardView @JvmOverloads constructor(
     private lateinit var sendButton: LinearLayout
     private lateinit var leftKey: SideKeyView
     private lateinit var rightKey: SideKeyView
-    private lateinit var enterKey: TextView
-    private lateinit var punctuationKey: TextView
-    private lateinit var hideKey: ImageButton
-    private lateinit var globeKey: ImageButton
-    private lateinit var spaceKey: CenterGlyphTextView
-    private lateinit var brandKey: FrameLayout
+    private lateinit var statusText: TextView
+    private lateinit var deleteCell: FrameLayout
+    private lateinit var deleteIcon: ImageView
+    private lateinit var enterCell: FrameLayout
+    private lateinit var voiceActionOverlay: FrameLayout
 
+    private lateinit var symbolPanel: LinearLayout
+    private lateinit var symbolGrid: LinearLayout
+    private lateinit var symbolEnterKey: TextView
+    private lateinit var emojiPanel: LinearLayout
+    private lateinit var emojiGrid: LinearLayout
+    private lateinit var emojiCategoryScroll: HorizontalScrollView
+    private lateinit var emojiCategoryBar: LinearLayout
+    private lateinit var emojiEnterKey: TextView
+    private var emojiCategoryIndex = 0
+
+    private var availableModes: List<ModeDefinition> = listOf(ModeDefinition.builtIn(Mode.QUICK))
     private var selectedMode = ModeDefinition.builtIn(Mode.QUICK)
+    private var panel = Panel.VOICE
+    private var symbolPage = 0
+    private var enterLabelRes = R.string.key_enter
+
     private var ready = false
     private var hasMic = false
     private var hasLlm = true
@@ -127,82 +147,51 @@ class KeyboardView @JvmOverloads constructor(
     private var canUndo = false
     private var canRedo = false
     private var clipboardText: String? = null
-    private var processingLabel = R.string.kb_processing
 
-    // Regular Chinese glyphs at 15sp looked washed out; Noto Sans at medium
-    // gives the keyboard labels a firmer Android-native rhythm.
     private val regularTypeface by lazy { Typeface.create("sans-serif", Typeface.NORMAL) }
     private val mediumTypeface by lazy { Typeface.create("sans-serif-medium", Typeface.NORMAL) }
 
     private val repeatHandler = Handler(Looper.getMainLooper())
     private val audioManager by lazy { context.getSystemService(AudioManager::class.java) }
-    private var repeatingDelete = false
-    private var deleteDownY = 0f
-    private var deleteArmed = false
-    private var deleteRepeated = false
-    private var deletePressed = false
-    private var deleteRepeatBeganAt = 0L
-    private var spacePressed = false
-    private var spaceTracking = false
-    private var spaceRepeated = false
-    private var spaceRepeatBeganAt = 0L
+    private var voiceDeleteTouch: DeleteKeyTouch? = null
+    private var symbolDeleteTouch: DeleteKeyTouch? = null
+    private var symbolSpaceTouch: SpaceKeyTouch? = null
 
-    private val deleteStart = object : Runnable {
-        override fun run() {
-            if (deleteArmed) return
-            deleteRepeated = true
-            repeatingDelete = true
-            deleteRepeatBeganAt = SystemClock.uptimeMillis()
-            listener?.onDelete()
-            repeatHandler.postDelayed(repeatDelete, repeatInterval(deleteRepeatBeganAt))
-        }
-    }
+    private data class ModeMenuRow(val mode: ModeDefinition, val view: View)
 
-    private val repeatDelete = object : Runnable {
-        override fun run() {
-            if (!repeatingDelete) return
-            listener?.onDelete()
-            repeatHandler.postDelayed(this, repeatInterval(deleteRepeatBeganAt))
+    private var modeMenuLayer: FrameLayout? = null
+    private var modeMenuPanel: View? = null
+    private val modeMenuRows = mutableListOf<ModeMenuRow>()
+    private var highlightedModeIndex = -1
+    private var brandTouchActive = false
+    private var brandLongPressTriggered = false
+    private var brandTouchCancelled = false
+    private var brandDownX = 0f
+    private var brandDownY = 0f
+    private val brandLongPress = Runnable {
+        if (!brandTouchActive || modeMenuLayer != null) return@Runnable
+        brandLongPressTriggered = true
+        if (AppSettings.keyHaptics(context)) {
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         }
-    }
-
-    private val spaceStart = object : Runnable {
-        override fun run() {
-            if (!spacePressed || spaceTracking) return
-            spaceRepeated = true
-            spaceRepeatBeganAt = SystemClock.uptimeMillis()
-            listener?.onSpace()
-            repeatHandler.postDelayed(spaceRepeat, repeatInterval(spaceRepeatBeganAt))
-        }
-    }
-
-    private val spaceRepeat = object : Runnable {
-        override fun run() {
-            if (!spaceRepeated || !spacePressed || spaceTracking) return
-            listener?.onSpace()
-            repeatHandler.postDelayed(this, repeatInterval(spaceRepeatBeganAt))
-        }
+        showModeMenu()
     }
 
     init {
         orientation = VERTICAL
         setBackgroundColor(color(R.color.keyboard_bg))
-        // Key shadows draw into the side and bottom insets, so the padding
-        // must not also act as a clip rect for the bars.
         clipChildren = false
         clipToPadding = false
         applyInsetPadding()
         addView(buildTopBar(), LayoutParams(LayoutParams.MATCH_PARENT, topBarHeight))
-        addView(buildCenter(), LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
-        addView(buildBottomBar(), LayoutParams(LayoutParams.MATCH_PARENT, bottomBarHeight))
+        addView(buildPanelHost(), LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
         setModes(ModeLibrary.keyboard(context), ModeLibrary.current(context))
+        showPanel(Panel.VOICE)
         showIdle()
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        // The IME decor parent is a FrameLayout and measures children as
-        // MarginLayoutParams; a plain ViewGroup.LayoutParams crashes there.
         applyWindowHeight()
     }
 
@@ -222,8 +211,12 @@ class KeyboardView @JvmOverloads constructor(
     }
 
     override fun onDetachedFromWindow() {
-        cancelDeleteRepeat()
-        cancelSpaceRepeat()
+        repeatHandler.removeCallbacks(brandLongPress)
+        brandTouchActive = false
+        dismissModeMenu()
+        voiceDeleteTouch?.cancel()
+        symbolDeleteTouch?.cancel()
+        symbolSpaceTouch?.cancel()
         super.onDetachedFromWindow()
     }
 
@@ -252,36 +245,44 @@ class KeyboardView @JvmOverloads constructor(
     fun setUndoState(undo: Boolean, redo: Boolean) {
         canUndo = undo
         canRedo = redo
-        if (::leftKey.isInitialized && !recording && !processing) applyIdleSideKeys()
+        updateHistoryKey()
     }
 
     fun setEnterLabel(label: Int) {
-        enterKey.setText(label)
+        enterLabelRes = label
+        if (::symbolEnterKey.isInitialized) symbolEnterKey.text = context.getString(label)
+        if (::emojiEnterKey.isInitialized) emojiEnterKey.text = context.getString(label)
+        if (::enterCell.isInitialized) enterCell.contentDescription = context.getString(label)
     }
 
-    fun refreshPunctuationLabel() {
-        if (::punctuationKey.isInitialized) punctuationKey.text = punctuationLabel()
-    }
-
-    /** Re-reads the labels captured at construction after a config change. */
+    /** Re-reads labels captured at construction after a locale change. */
     fun refreshStaticText() {
         val res = context.resources
-        if (::hideKey.isInitialized) {
-            hideKey.contentDescription = res.getString(R.string.key_hide_keyboard)
+        if (::logoButton.isInitialized) {
+            logoButton.contentDescription = res.getString(R.string.key_hide_keyboard)
         }
-        if (::globeKey.isInitialized) {
-            globeKey.contentDescription = res.getString(R.string.key_globe)
+        if (::brandButton.isInitialized) {
+            updateBrandLabel()
         }
-        if (::spaceKey.isInitialized) {
-            spaceKey.contentDescription = res.getString(R.string.key_space_trackpad)
-            if (!spaceTracking) spaceKey.text = res.getString(R.string.key_space)
+        if (::voiceSegment.isInitialized) {
+            voiceSegment.contentDescription = res.getString(R.string.kb_panel_voice)
         }
-        if (::brandKey.isInitialized) {
-            brandKey.contentDescription = res.getString(R.string.settings)
+        if (::keysSegment.isInitialized) {
+            keysSegment.contentDescription = res.getString(R.string.kb_panel_symbols)
         }
-        if (::punctuationKey.isInitialized) {
-            punctuationKey.contentDescription = res.getString(R.string.key_punctuation)
-            punctuationKey.text = punctuationLabel()
+        if (::deleteCell.isInitialized) {
+            deleteCell.contentDescription = res.getString(R.string.kb_backspace)
+        }
+        if (::enterCell.isInitialized) {
+            enterCell.contentDescription = res.getString(enterLabelRes)
+        }
+        if (::symbolPanel.isInitialized) renderSymbolKeys()
+        if (::emojiEnterKey.isInitialized) emojiEnterKey.text = res.getString(enterLabelRes)
+        if (::emojiCategoryBar.isInitialized) {
+            KeyboardEmoji.categories.forEachIndexed { index, category ->
+                emojiCategoryBar.getChildAt(index)?.contentDescription =
+                    res.getString(category.labelRes)
+            }
         }
         updateMicDescription()
     }
@@ -290,29 +291,22 @@ class KeyboardView @JvmOverloads constructor(
 
     fun setModes(modes: List<ModeDefinition>, mode: ModeDefinition) {
         val available = modes.ifEmpty { listOf(ModeDefinition.builtIn(Mode.QUICK)) }
-        modeDial.setModes(available, mode, hasLlm)
+        availableModes = available
         val effective = mode.takeIf { candidate ->
             available.any { it.id == candidate.id } && (!candidate.usesTextModel || hasLlm)
         } ?: available.firstOrNull { !it.usesTextModel || hasLlm }
             ?: ModeDefinition.builtIn(Mode.QUICK)
         selectedMode = effective
-        modeDial.select(effective, notify = false)
+        updateBrandLabel()
     }
 
     fun setPartial(text: String) {
         partialText.text = text
-        topPartialText.text = text
-        topPartialText.visibility = if (text.isNotBlank()) View.VISIBLE else View.GONE
-        topPlaceholderText.visibility =
-            if (text.isBlank() && (recording || processing)) View.VISIBLE else View.GONE
-        if (processing && text.isNotBlank() && statusText.text.isBlank()) {
-            statusText.setText(processingLabel)
-            statusText.setTextColor(color(R.color.ink_secondary))
-        }
+        placeholderText.visibility =
+            if (text.isBlank() && processing) View.VISIBLE else View.GONE
         updateTranscript()
         if (text.isNotBlank()) {
             transcriptScroll.post { transcriptScroll.fullScroll(View.FOCUS_DOWN) }
-            topCaptionScroll.post { topCaptionScroll.fullScroll(View.FOCUS_DOWN) }
         }
     }
 
@@ -325,8 +319,8 @@ class KeyboardView @JvmOverloads constructor(
             correctionChip.text = context.getString(R.string.kb_correct_selected, shown)
             correctionChip.contentDescription = correctionChip.text
         }
-        updateTopBar()
-        if (!recording && !processing) showIdle()
+        updateChrome()
+        if (!recording && !processing && panel == Panel.VOICE) showIdle()
     }
 
     fun showClipboardSuggestion(text: String) {
@@ -344,7 +338,7 @@ class KeyboardView @JvmOverloads constructor(
         if (::clipboardBar.isInitialized) clipboardBar.visibility = View.GONE
     }
 
-    fun setRecording(seconds: Int, level: Float, isLocked: Boolean) {
+    fun setRecording(level: Float, isLocked: Boolean) {
         recording = true
         processing = false
         micGlyph.setLevel(level)
@@ -355,23 +349,12 @@ class KeyboardView @JvmOverloads constructor(
         cancelDeleteRepeat()
         cancelSpaceRepeat()
         hideClipboardSuggestion()
+        showPanel(Panel.VOICE)
 
-        statusText.setText(
-            when {
-                isLocked -> R.string.kb_locked
-                sendSupported -> R.string.kb_gesture_send_hint
-                else -> R.string.kb_gesture_hint
-            },
-        )
-        if (::sendButton.isInitialized) sendButton.visibility = View.GONE
-        statusText.setTextColor(color(R.color.ink_secondary))
-        timerText.text = formatDuration(seconds)
-        timerText.visibility = View.VISIBLE
+        statusText.visibility = View.GONE
+        voiceActionOverlay.visibility = View.GONE
         placeholderText.setTextColor(color(R.color.transcript_placeholder))
-        placeholderText.setText(R.string.kb_recording)
-        topPlaceholderText.setText(R.string.kb_recording)
-        topPlaceholderText.visibility =
-            if (topPartialText.text.isBlank()) View.VISIBLE else View.GONE
+        placeholderText.visibility = View.GONE
 
         micGlyph.visibility = View.VISIBLE
         micGlyph.start()
@@ -379,20 +362,17 @@ class KeyboardView @JvmOverloads constructor(
         setMicRecordingAppearance()
         updateMicDescription()
 
+        leftKey.visibility = View.VISIBLE
+        rightKey.visibility = View.VISIBLE
         applyRecordingSideKeys()
         updateTranscript()
-        updateTopBar()
+        updateChrome()
         setLevel(level)
-    }
-
-    fun setElapsed(seconds: Int) {
-        if (recording) timerText.text = formatDuration(seconds)
     }
 
     fun setProcessing(label: Int = R.string.kb_processing) {
         recording = false
         processing = true
-        processingLabel = label
         locked = false
         cancelArmed = false
         lockArmed = false
@@ -400,36 +380,32 @@ class KeyboardView @JvmOverloads constructor(
         cancelDeleteRepeat()
         cancelSpaceRepeat()
 
-        // With no partial yet the label belongs in the transcript band; a
-        // blank caption keeps the mic from jumping when words arrive.
-        statusText.text = if (partialText.text.isNotBlank()) context.getString(label) else " "
-        statusText.setTextColor(color(R.color.ink_secondary))
-        timerText.visibility = View.GONE
+        statusText.visibility = View.GONE
+        voiceActionOverlay.visibility = View.VISIBLE
         placeholderText.setTextColor(color(R.color.transcript_placeholder))
         placeholderText.setText(label)
-        topPlaceholderText.setText(label)
-        topPlaceholderText.visibility =
-            if (topPartialText.text.isBlank()) View.VISIBLE else View.GONE
+        placeholderText.visibility = View.VISIBLE
 
+        leftKey.visibility = View.GONE
+        rightKey.visibility = View.GONE
         setMicProcessingAppearance()
         updateMicDescription()
-
-        applyProcessingSideKeys()
         updateTranscript()
-        updateTopBar()
+        updateChrome()
     }
 
     fun showDone(message: String? = null) {
         finishState()
+        statusText.visibility = View.VISIBLE
         statusText.text = message ?: context.getString(R.string.kb_done)
         statusText.setTextColor(color(if (message == null) R.color.success else R.color.ink_secondary))
         statusText.isClickable = false
         statusText.setOnClickListener(null)
-        timerText.visibility = View.GONE
     }
 
     fun showCorrectionDone(message: String, rememberWord: String?) {
         finishState()
+        statusText.visibility = View.VISIBLE
         statusText.text = if (rememberWord != null) {
             "$message · ${context.getString(R.string.kb_remember)}"
         } else {
@@ -440,21 +416,16 @@ class KeyboardView @JvmOverloads constructor(
         statusText.setOnClickListener {
             rememberWord?.let { listener?.onRememberCorrection(it) }
         }
-        timerText.visibility = View.GONE
     }
 
     fun showError(message: String) {
         finishState()
-        // Errors can be a sentence long; the transcript band scrolls, the
-        // one-line caption under the mic does not.
-        statusText.text = " "
-        statusText.setTextColor(color(R.color.ink_secondary))
-        statusText.isClickable = false
-        statusText.setOnClickListener(null)
+        statusText.visibility = View.GONE
         placeholderText.setTextColor(color(R.color.brand_red))
         placeholderText.text = message
         placeholderText.visibility = View.VISIBLE
-        timerText.visibility = View.GONE
+        partialText.visibility = View.GONE
+        transcriptScroll.visibility = View.VISIBLE
     }
 
     fun showIdle() {
@@ -464,30 +435,30 @@ class KeyboardView @JvmOverloads constructor(
         cancelArmed = false
         lockArmed = false
         sendArmed = false
-        // Every deletion moves the selection, which lands here. Do not cancel
-        // the repeat: applyIdleSideKeys() keeps the pressed delete key intact.
         restoreMic()
-        timerText.visibility = View.GONE
+        voiceActionOverlay.visibility = View.VISIBLE
         setPartial("")
         placeholderText.setTextColor(color(R.color.transcript_placeholder))
         placeholderText.visibility = View.GONE
 
-        statusText.setText(
-            when {
-                !hasMic -> R.string.kb_idle_no_mic
-                !ready -> R.string.kb_idle_no_config
-                correctionAvailable -> R.string.kb_correct_hint
-                else -> R.string.kb_idle_ready
-            },
-        )
+        val idleHint = when {
+            !hasMic -> R.string.kb_idle_no_mic
+            !ready -> R.string.kb_idle_no_config
+            correctionAvailable -> R.string.kb_correct_hint
+            else -> 0
+        }
+        statusText.visibility = if (idleHint != 0) View.VISIBLE else View.GONE
+        if (idleHint != 0) statusText.setText(idleHint)
         statusText.setTextColor(color(R.color.ink_secondary))
         statusText.isClickable = false
         statusText.setOnClickListener(null)
         updateMicDescription()
 
-        applyIdleSideKeys()
+        leftKey.visibility = View.GONE
+        rightKey.visibility = View.GONE
+        applyIdleChrome()
         updateTranscript()
-        updateTopBar()
+        updateChrome()
     }
 
     fun setLevel(level: Float) {
@@ -523,312 +494,230 @@ class KeyboardView @JvmOverloads constructor(
                 .setDuration(120L)
                 .start()
         }
-        when {
-            cancel -> {
-                statusText.setText(R.string.kb_cancel_release)
-                statusText.setTextColor(color(R.color.brand_red))
-            }
-
-            send -> {
-                statusText.setText(R.string.kb_send_release)
-                statusText.setTextColor(color(R.color.brand_red))
-            }
-
-            lock -> {
-                statusText.setText(R.string.kb_lock_release)
-                statusText.setTextColor(color(R.color.brand_red))
-            }
-
-            recording -> {
-                statusText.setText(
-                    when {
-                        locked -> R.string.kb_locked
-                        sendSupported -> R.string.kb_gesture_send_hint
-                        else -> R.string.kb_gesture_hint
-                    },
-                )
-                statusText.setTextColor(color(R.color.ink_secondary))
-            }
-        }
     }
 
     fun selectMode(mode: ModeDefinition, notify: Boolean = true) {
         selectedMode = mode
-        modeDial.select(mode, notify = false)
+        updateBrandLabel()
         if (notify) {
-            // The dial already ticked for this detent; only the click sound
-            // is left to play here.
-            keySoundFeedback()
+            tapFeedback()
             listener?.onModeSelected(mode)
+        }
+    }
+
+    // MARK: - Panels
+
+    private fun showPanel(target: Panel) {
+        if (target != Panel.VOICE && (recording || processing)) return
+        dismissModeMenu()
+        panel = target
+        if (::voicePanel.isInitialized) {
+            voicePanel.visibility = if (target == Panel.VOICE) View.VISIBLE else View.GONE
+            symbolPanel.visibility = if (target == Panel.SYMBOLS) View.VISIBLE else View.GONE
+            emojiPanel.visibility = if (target == Panel.EMOJI) View.VISIBLE else View.GONE
+        }
+        if (target == Panel.SYMBOLS) renderSymbolKeys()
+        updateSegments()
+        updateHistoryKey()
+    }
+
+    private fun updateSegments() {
+        if (!::voiceSegment.isInitialized) return
+        val voiceActive = panel == Panel.VOICE || panel == Panel.EMOJI
+        val keysActive = panel == Panel.SYMBOLS
+        voiceSegment.setBackgroundResource(
+            if (voiceActive) R.drawable.segment_active_background else 0,
+        )
+        keysSegment.setBackgroundResource(
+            if (keysActive) R.drawable.segment_active_background else 0,
+        )
+        val activeTint = color(R.color.ink)
+        val idleTint = color(R.color.ink_secondary)
+        voiceSegment.getChildAt(0)?.let { icon ->
+            (icon as? ImageView)?.imageTintList =
+                ColorStateList.valueOf(if (voiceActive) activeTint else idleTint)
+        }
+        keysSegment.getChildAt(0)?.let { icon ->
+            (icon as? ImageView)?.imageTintList =
+                ColorStateList.valueOf(if (keysActive) activeTint else idleTint)
+        }
+        val enabled = !recording && !processing
+        voiceSegment.alpha = if (enabled) 1f else 0.45f
+        keysSegment.alpha = if (enabled) 1f else 0.45f
+        brandButton.alpha = if (enabled) 1f else 0.45f
+    }
+
+    private fun updateChrome() {
+        updateSegments()
+        updateHistoryKey()
+        if (::correctionChip.isInitialized) {
+            val showCorrection = !recording && !processing && correctionAvailable
+            correctionChip.visibility = if (showCorrection) View.VISIBLE else View.GONE
+            if (showCorrection) transcriptScroll.visibility = View.GONE
+        }
+    }
+
+    private fun updateHistoryKey() {
+        if (!::historyKey.isInitialized) return
+        val visible = !recording && !processing && (canUndo || canRedo)
+        historyKey.visibility = if (visible) View.VISIBLE else View.GONE
+        if (!visible) return
+        val redo = canRedo
+        historyKey.setImageResource(if (redo) R.drawable.ic_redo else R.drawable.ic_undo)
+        historyKey.contentDescription = context.getString(if (redo) R.string.key_redo else R.string.key_undo)
+        historyKey.setOnClickListener {
+            tapFeedback()
+            if (canRedo) listener?.onRedo() else listener?.onUndo()
         }
     }
 
     // MARK: - Layout
 
     private fun buildTopBar(): View {
-        // One shared height keeps the hide button, the mode dial and the
-        // settings button visually aligned and equally tall. The bar itself
-        // is a little taller so each block's drop shadow has room to draw.
-        val barHeight = topBarHeight - dp(4)
-        topHost = FrameLayout(context).apply {
-            clipChildren = false
-            clipToPadding = false
-        }
-        topControls = FrameLayout(context).apply {
-            clipChildren = false
-            clipToPadding = false
+        val bar = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(2), dp(2), dp(2))
         }
 
-        hideKey = ImageButton(context).apply {
-            setImageResource(R.drawable.ic_keyboard_hide)
-            imageTintList = ColorStateList.valueOf(color(R.color.key_text))
-            setBackgroundResource(R.drawable.side_key_background)
+        logoButton = FrameLayout(context).apply {
+            setBackgroundResource(R.drawable.logo_button_background)
+            isClickable = true
+            isFocusable = true
             contentDescription = context.getString(R.string.key_hide_keyboard)
-            setPadding(dp(10), dp(10), dp(10), dp(10))
-            elevation = dp(2).toFloat()
             setOnClickListener {
                 tapFeedback()
                 listener?.onHideKeyboard()
             }
         }
-        topControls.addView(
-            hideKey,
-            FrameLayout.LayoutParams(
-                barHeight,
-                barHeight,
-                Gravity.START or Gravity.CENTER_VERTICAL,
-            ),
+        logoButton.addView(
+            ImageView(context).apply {
+                setImageResource(R.drawable.ic_type4me_logo)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                contentDescription = null
+            },
+            FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER),
+        )
+        bar.addView(
+            logoButton,
+            LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(2) },
         )
 
-        val host = CappedFrameLayout(context).apply {
-            maxWidth = dp(if (compact) 170 else 200)
-            clipChildren = false
-        }
-        modeDial = ModeDialView(context).apply {
-            setBackgroundResource(R.drawable.dial_background)
-            elevation = dp(2).toFloat()
-            onDetent = { detentFeedback() }
-            listener = object : ModeDialView.Listener {
-                override fun onModeSelected(mode: ModeDefinition) {
-                    selectMode(mode)
-                }
-
-                override fun onUnavailableMode() {
-                    Toast.makeText(
-                        context,
-                        R.string.mode_needs_text_model,
-                        Toast.LENGTH_SHORT,
-                    ).show()
-                }
+        brandButton = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(3), dp(6), dp(3))
+            setBackgroundResource(R.drawable.brand_button_background)
+            isClickable = true
+            isFocusable = true
+            contentDescription = context.getString(R.string.kb_mode_menu)
+            setOnClickListener {
+                tapFeedback()
+                showModeMenu()
             }
+            setOnTouchListener { _, event -> handleBrandTouch(event) }
         }
-        host.addView(
-            modeDial,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-            ),
-        )
-
-        correctionChip = TextView(context).apply {
-            textSize = 14f
+        brandModeLabel = TextView(context).apply {
+            textSize = 15f
             typeface = mediumTypeface
-            gravity = Gravity.CENTER
-            includeFontPadding = false
             letterSpacing = 0.01f
             maxLines = 1
+            maxWidth = dp(170)
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(16), 0, dp(16), 0)
+            includeFontPadding = false
             setTextColor(color(R.color.ink))
-            setBackgroundResource(R.drawable.dial_background)
+            text = selectedMode.label(context)
+        }
+        brandButton.addView(
+            brandModeLabel,
+            LinearLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT,
+                LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = dp(4) },
+        )
+        val chevron = ImageView(context).apply {
+            setImageResource(R.drawable.ic_chevron_down)
+            imageTintList = ColorStateList.valueOf(color(R.color.ink_secondary))
+        }
+        brandButton.addView(chevron, LinearLayout.LayoutParams(dp(13), dp(13)))
+        bar.addView(brandButton, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+
+        historyKey = ImageButton(context).apply {
+            setImageResource(R.drawable.ic_undo)
+            imageTintList = ColorStateList.valueOf(color(R.color.ink_secondary))
+            setBackgroundResource(R.drawable.brand_button_background)
+            setPadding(dp(7), dp(7), dp(7), dp(7))
+            contentDescription = context.getString(R.string.key_undo)
             visibility = View.GONE
         }
-        // A narrower dial than the old full-width one; the two corner keys
-        // keep their places on either side of the middle.
-        topControls.addView(
-            host,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                barHeight,
-                Gravity.CENTER,
-            ).apply {
-                marginStart = barHeight + dp(6)
-                marginEnd = barHeight + dp(6)
-            },
-        )
-        // The correction chip keeps the old wide band; it only shares the
-        // row with the dial for a moment and needs room for the words.
-        topControls.addView(
-            correctionChip,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                barHeight,
-                Gravity.CENTER,
-            ).apply {
-                marginStart = barHeight + dp(6)
-                marginEnd = barHeight + dp(6)
-            },
-        )
-        topControls.addView(
-            buildBrandButton(),
-            FrameLayout.LayoutParams(
-                barHeight,
-                barHeight,
-                Gravity.END or Gravity.CENTER_VERTICAL,
-            ),
+        bar.addView(
+            historyKey,
+            LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginStart = dp(3) },
         )
 
-        topHost.addView(
-            topControls,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-            ),
-        )
+        bar.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
 
-        // While recording, the controls step out and the top band carries
-        // the live transcript, the way the iOS caption does.
-        topCaptionScroll = ScrollView(context).apply {
-            isFillViewport = true
-            isVerticalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-            clipToPadding = false
-            setPadding(dp(4), dp(2), dp(4), dp(2))
-            visibility = View.GONE
-        }
-        val captionHost = LinearLayout(context).apply {
-            orientation = VERTICAL
-            gravity = Gravity.CENTER
-        }
-        topPartialText = TextView(context).apply {
-            textSize = if (compact) 14f else 16f
-            typeface = mediumTypeface
-            gravity = Gravity.CENTER
-            setTextColor(color(R.color.key_text))
-            includeFontPadding = false
-            letterSpacing = 0.01f
-            setLineSpacing(dp(3).toFloat(), 1f)
-            setPadding(dp(18), dp(1), dp(18), dp(1))
-            visibility = View.GONE
-        }
-        captionHost.addView(
-            topPartialText,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT),
-        )
-        topPlaceholderText = TextView(context).apply {
-            textSize = if (compact) 13f else 14f
-            typeface = mediumTypeface
-            gravity = Gravity.CENTER
-            setTextColor(color(R.color.transcript_placeholder))
-            includeFontPadding = false
-            letterSpacing = 0.01f
-            visibility = View.GONE
-        }
-        captionHost.addView(
-            topPlaceholderText,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT),
-        )
-        topCaptionScroll.addView(
-            captionHost,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-            ),
-        )
-        topHost.addView(
-            topCaptionScroll,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-            ),
-        )
-
-        // The transient send affordance overlays the caption band. It is
-        // independent of both the scrolling transcript and the mic row, so
-        // it cannot cover the recording disc.
-        sendButton = LinearLayout(context).apply {
+        val segmentTrack = LinearLayout(context).apply {
             orientation = HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(dp(14), 0, dp(16), 0)
-            setBackgroundResource(R.drawable.send_button_background)
-            elevation = dp(6).toFloat()
-            isClickable = true
-            isFocusable = true
-            visibility = View.GONE
-            alpha = 0f
-            scaleX = 0.82f
-            scaleY = 0.82f
-            contentDescription = context.getString(R.string.kb_send_release)
-            setOnClickListener {
-                tapFeedback()
-                listener?.onSendRecording()
-            }
-
-            val icon = ImageView(context).apply {
-                setImageResource(R.drawable.ic_send)
-                imageTintList = ColorStateList.valueOf(Color.WHITE)
-            }
-            addView(icon, LayoutParams(dp(16), dp(16)))
-            addView(
-                TextView(context).apply {
-                    text = context.getString(R.string.key_send)
-                    textSize = 13f
-                    typeface = mediumTypeface
-                    gravity = Gravity.CENTER
-                    includeFontPadding = false
-                    setTextColor(Color.WHITE)
-                },
-                LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT).apply {
-                    marginStart = dp(6)
-                },
-            )
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundResource(R.drawable.segment_track_background)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
         }
-        topHost.addView(
-            sendButton,
-            FrameLayout.LayoutParams(
-                dp(88),
-                dp(38),
-                Gravity.CENTER,
-            ),
-        )
-        return topHost
+        voiceSegment = buildSegmentItem(R.drawable.ic_mic, R.string.kb_panel_voice) {
+            showPanel(Panel.VOICE)
+        }
+        keysSegment = buildSegmentItem(R.drawable.ic_symbols, R.string.kb_panel_symbols) {
+            showPanel(Panel.SYMBOLS)
+        }
+        segmentTrack.addView(voiceSegment, LinearLayout.LayoutParams(dp(44), dp(32)))
+        segmentTrack.addView(keysSegment, LinearLayout.LayoutParams(dp(44), dp(32)))
+        bar.addView(segmentTrack, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        return bar
     }
 
-    private fun buildBrandButton(): View {
-        brandKey = FrameLayout(context).apply {
-            setBackgroundResource(R.drawable.side_key_background)
+    private fun buildSegmentItem(iconRes: Int, descriptionRes: Int, action: () -> Unit): FrameLayout {
+        val item = FrameLayout(context).apply {
             isClickable = true
             isFocusable = true
-            elevation = dp(2).toFloat()
-            contentDescription = context.getString(R.string.settings)
+            contentDescription = context.getString(descriptionRes)
             setOnClickListener {
                 tapFeedback()
-                listener?.onSettings()
+                action()
             }
         }
-        val glyph = ImageView(context).apply {
-            setImageResource(R.drawable.ic_mark_glyph)
-            imageTintList = ColorStateList.valueOf(color(R.color.ink))
-        }
-        brandKey.addView(
-            glyph,
-            FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER),
+        item.addView(
+            ImageView(context).apply {
+                setImageResource(iconRes)
+                imageTintList = ColorStateList.valueOf(color(R.color.ink_secondary))
+            },
+            FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER),
         )
-        val dot = ImageView(context).apply {
-            setImageResource(R.drawable.ic_mark_dot)
-        }
-        brandKey.addView(
-            dot,
-            FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER),
-        )
-        return brandKey
+        return item
     }
 
-    private fun buildCenter(): View {
-        // The mic row is pinned to the bottom of this area. Recording swaps
-        // the top controls for a taller caption, which changes the space
-        // above the mic; it must not change the mic row's anchor.
-        val center = FrameLayout(context).apply {
+    private fun buildPanelHost(): View {
+        panelHost = FrameLayout(context).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
+        panelHost.addView(
+            buildVoicePanel(),
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
+        )
+        panelHost.addView(
+            buildSymbolPanel(),
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
+        )
+        panelHost.addView(
+            buildEmojiPanel(),
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
+        )
+        return panelHost
+    }
+
+    private fun buildVoicePanel(): View {
+        voicePanel = LinearLayout(context).apply {
+            orientation = VERTICAL
             clipChildren = false
             clipToPadding = false
         }
@@ -846,7 +735,7 @@ class KeyboardView @JvmOverloads constructor(
         }
         clipboardBar.addView(
             pasteIcon,
-            LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(8) },
+            LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(8) },
         )
         clipboardLabel = TextView(context).apply {
             textSize = 13f
@@ -861,7 +750,7 @@ class KeyboardView @JvmOverloads constructor(
         }
         clipboardBar.addView(
             clipboardLabel,
-            LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
         )
         val clipboardClose = ImageButton(context).apply {
             setImageResource(R.drawable.ic_close)
@@ -874,17 +763,60 @@ class KeyboardView @JvmOverloads constructor(
                 hideClipboardSuggestion()
             }
         }
-        clipboardBar.addView(clipboardClose, LayoutParams(dp(36), dp(36)))
-        center.addView(
+        clipboardBar.addView(
+            clipboardClose,
+            LinearLayout.LayoutParams(dp(36), dp(36)),
+        )
+        voicePanel.addView(
             clipboardBar,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                dp(38),
-                Gravity.TOP,
-            ).apply {
-                topMargin = dp(4)
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(38)).apply {
+                bottomMargin = dp(6)
             },
         )
+
+        voiceCard = LinearLayout(context).apply {
+            orientation = VERTICAL
+        }
+        voiceCard.addView(
+            buildCaptionArea(),
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f),
+        )
+        voiceCard.addView(
+            buildMicStage(),
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, micFrameSize),
+        )
+        val voiceBody = FrameLayout(context).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
+        voiceBody.addView(
+            voiceCard,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ).apply {
+                bottomMargin = voiceActionBandHeight
+            },
+        )
+        voiceBody.addView(
+            buildVoiceActionOverlay().also { voiceActionOverlay = it },
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        voicePanel.addView(
+            voiceBody,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f),
+        )
+        return voicePanel
+    }
+
+    private fun buildCaptionArea(): View {
+        captionArea = FrameLayout(context).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
 
         transcriptScroll = ScrollView(context).apply {
             isFillViewport = true
@@ -910,9 +842,9 @@ class KeyboardView @JvmOverloads constructor(
         }
         textHost.addView(
             partialText,
-            LayoutParams(
-                LayoutParams.MATCH_PARENT,
-                LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
             ),
         )
         placeholderText = TextView(context).apply {
@@ -924,9 +856,9 @@ class KeyboardView @JvmOverloads constructor(
         }
         textHost.addView(
             placeholderText,
-            LayoutParams(
-                LayoutParams.MATCH_PARENT,
-                LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
             ),
         )
         transcriptScroll.addView(
@@ -936,116 +868,1230 @@ class KeyboardView @JvmOverloads constructor(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
             ),
         )
-        center.addView(
+        captionArea.addView(
             transcriptScroll,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                Gravity.TOP,
-            ).apply {
-                bottomMargin = micRowHeight
-            },
-        )
-
-        center.addView(
-            buildMicRow(),
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                micRowHeight,
-                Gravity.BOTTOM,
-            ),
-        )
-        return center
-    }
-
-    private fun buildMicRow(): View {
-        val row = FrameLayout(context).apply {
-            clipChildren = false
-            clipToPadding = false
-        }
-        val sideTop = (micFrameSize - sideKeyHeight) / 2
-
-        leftKey = SideKeyView(context)
-        row.addView(
-            leftKey,
-            FrameLayout.LayoutParams(
-                sideKeyWidth,
-                sideKeyHeight,
-                Gravity.START or Gravity.TOP,
-            ).apply { topMargin = sideTop },
-        )
-
-        row.addView(
-            buildMic(),
-            FrameLayout.LayoutParams(
-                micFrameSize,
-                micFrameSize,
-                Gravity.TOP or Gravity.CENTER_HORIZONTAL,
             ),
         )
 
-        // The hint and timer sit below the side keys and may use the whole
-        // row, so the timer never takes width away from the hint.
-        val caption = FrameLayout(context).apply {
-            setPadding(dp(4), 0, dp(4), 0)
+        correctionChip = TextView(context).apply {
+            textSize = 13f
+            typeface = mediumTypeface
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            letterSpacing = 0.01f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(16), 0, dp(16), 0)
+            setTextColor(color(R.color.ink))
+            setBackgroundResource(R.drawable.dial_background)
+            visibility = View.GONE
         }
+        captionArea.addView(
+            correctionChip,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                dp(32),
+                Gravity.CENTER,
+            ),
+        )
+
+        sendButton = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(14), 0, dp(16), 0)
+            setBackgroundResource(R.drawable.send_button_background)
+            elevation = dp(6).toFloat()
+            isClickable = true
+            isFocusable = true
+            visibility = View.GONE
+            alpha = 0f
+            scaleX = 0.82f
+            scaleY = 0.82f
+            contentDescription = context.getString(R.string.kb_send_release)
+            setOnClickListener {
+                tapFeedback()
+                listener?.onSendRecording()
+            }
+
+            val icon = ImageView(context).apply {
+                setImageResource(R.drawable.ic_send)
+                imageTintList = ColorStateList.valueOf(Color.WHITE)
+            }
+            addView(icon, LinearLayout.LayoutParams(dp(16), dp(16)))
+            addView(
+                TextView(context).apply {
+                    text = context.getString(R.string.key_send)
+                    textSize = 13f
+                    typeface = mediumTypeface
+                    gravity = Gravity.CENTER
+                    includeFontPadding = false
+                    setTextColor(Color.WHITE)
+                },
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT).apply {
+                    marginStart = dp(6)
+                },
+            )
+        }
+        captionArea.addView(
+            sendButton,
+            FrameLayout.LayoutParams(
+                dp(88),
+                dp(36),
+                Gravity.CENTER,
+            ),
+        )
         statusText = TextView(context).apply {
             textSize = 12f
             typeface = mediumTypeface
             letterSpacing = 0.01f
             gravity = Gravity.CENTER
-            maxLines = 1
+            maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
             setTextColor(color(R.color.ink_secondary))
             includeFontPadding = false
-            // Keep the centered hint clear of the right-side clock.
-            setPadding(dp(42), 0, dp(42), 0)
+            setPadding(dp(18), dp(1), dp(18), dp(3))
+            visibility = View.GONE
         }
-        caption.addView(
+        captionArea.addView(
             statusText,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                Gravity.CENTER,
-            ),
-        )
-        timerText = TextView(context).apply {
-            textSize = 12f
-            typeface = Typeface.MONOSPACE
-            setTextColor(color(R.color.ink_secondary))
-            includeFontPadding = false
-            visibility = View.GONE
-        }
-        caption.addView(
-            timerText,
-            FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                Gravity.END or Gravity.CENTER_VERTICAL,
+                Gravity.BOTTOM,
             ).apply {
-                marginEnd = dp(2)
+                bottomMargin = dp(2)
             },
         )
-        row.addView(
-            caption,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                micRowHeight - micFrameSize,
-                Gravity.TOP,
-            ).apply { topMargin = micFrameSize },
+        return captionArea
+    }
+
+    private fun buildMicStage(): View {
+        micStage = FrameLayout(context).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
+        micStage.addView(
+            buildMic(),
+            FrameLayout.LayoutParams(micFrameSize, micFrameSize, Gravity.CENTER),
         )
 
-        rightKey = SideKeyView(context)
-        row.addView(
+        leftKey = SideKeyView(context).apply { visibility = View.GONE }
+        micStage.addView(
+            leftKey,
+            FrameLayout.LayoutParams(
+                sideKeyWidth,
+                sideKeyHeight,
+                Gravity.START or Gravity.CENTER_VERTICAL,
+            ).apply { marginStart = dp(18) },
+        )
+
+        rightKey = SideKeyView(context).apply { visibility = View.GONE }
+        micStage.addView(
             rightKey,
             FrameLayout.LayoutParams(
                 sideKeyWidth,
                 sideKeyHeight,
-                Gravity.END or Gravity.TOP,
-            ).apply { topMargin = sideTop },
+                Gravity.END or Gravity.CENTER_VERTICAL,
+            ).apply { marginEnd = dp(18) },
+        )
+        return micStage
+    }
+
+    private fun buildVoiceActionOverlay(): FrameLayout {
+        val overlay = FrameLayout(context).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
+        val buttonSize = voiceActionButtonSize
+
+        val emojiButton = FrameLayout(context).apply {
+            setBackgroundResource(R.drawable.action_button_background)
+            isClickable = true
+            isFocusable = true
+            contentDescription = context.getString(R.string.kb_emoji)
+            addView(
+                ImageView(context).apply {
+                    setImageResource(R.drawable.ic_emoji)
+                    imageTintList = ColorStateList.valueOf(color(R.color.key_text))
+                },
+                FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER),
+            )
+            setOnClickListener {
+                tapFeedback()
+                showPanel(Panel.EMOJI)
+            }
+        }
+        overlay.addView(
+            emojiButton,
+            FrameLayout.LayoutParams(
+                buttonSize,
+                buttonSize,
+                Gravity.BOTTOM or Gravity.START,
+            ).apply {
+                marginStart = dp(10)
+                bottomMargin = dp(8)
+            },
+        )
+
+        val stack = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.BOTTOM
+        }
+        enterCell = FrameLayout(context).apply {
+            setBackgroundResource(R.drawable.action_button_background)
+            isClickable = true
+            isFocusable = true
+            contentDescription = context.getString(R.string.key_enter)
+            addView(
+                ImageView(context).apply {
+                    setImageResource(R.drawable.ic_return)
+                    imageTintList = ColorStateList.valueOf(color(R.color.key_text))
+                },
+                FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER),
+            )
+            setOnClickListener {
+                tapFeedback()
+                listener?.onEnter()
+            }
+            setOnLongClickListener {
+                if (AppSettings.keyHaptics(context)) {
+                    performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                }
+                listener?.onNewline()
+                true
+            }
+        }
+        stack.addView(
+            enterCell,
+            LinearLayout.LayoutParams(buttonSize, buttonSize).apply {
+                marginEnd = dp(8)
+            },
+        )
+
+        deleteCell = FrameLayout(context).apply {
+            setBackgroundResource(R.drawable.action_button_background)
+            isClickable = true
+            isFocusable = true
+            contentDescription = context.getString(R.string.kb_backspace)
+        }
+        deleteIcon = ImageView(context).apply {
+            setImageResource(R.drawable.ic_backspace)
+            imageTintList = ColorStateList.valueOf(color(R.color.key_text))
+        }
+        deleteCell.addView(
+            deleteIcon,
+            FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER),
+        )
+        voiceDeleteTouch = DeleteKeyTouch(allowClear = true) { armed ->
+            deleteCell.setBackgroundResource(
+                if (armed) R.drawable.action_button_armed else R.drawable.action_button_background,
+            )
+            deleteIcon.setImageResource(if (armed) R.drawable.ic_close else R.drawable.ic_backspace)
+            deleteIcon.imageTintList = ColorStateList.valueOf(
+                if (armed) Color.WHITE else color(R.color.key_text),
+            )
+        }
+        deleteCell.setOnTouchListener(voiceDeleteTouch)
+        stack.addView(deleteCell, LinearLayout.LayoutParams(buttonSize, buttonSize))
+
+        overlay.addView(
+            stack,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.END,
+            ).apply {
+                marginEnd = dp(10)
+                bottomMargin = dp(8)
+            },
+        )
+        return overlay
+    }
+
+    private fun buildSymbolPanel(): View {
+        symbolPanel = LinearLayout(context).apply {
+            orientation = VERTICAL
+            visibility = View.GONE
+        }
+        symbolGrid = LinearLayout(context).apply {
+            orientation = VERTICAL
+        }
+        symbolPanel.addView(
+            symbolGrid,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f),
+        )
+        renderSymbolKeys()
+        return symbolPanel
+    }
+
+    private fun renderSymbolKeys() {
+        if (!::symbolGrid.isInitialized) return
+        symbolDeleteTouch?.cancel()
+        symbolSpaceTouch?.cancel()
+        symbolGrid.removeAllViews()
+
+        val page = symbolPage.mod(KeyboardSymbols.PAGE_COUNT)
+        val fullWidth = AppSettings.fullWidthPunctuation(context)
+        val rows = KeyboardSymbols.charRows(page)
+        rows.forEachIndexed { index, keys ->
+            symbolGrid.addView(
+                symbolCharRow(keys),
+                rowParams(top = index > 0),
+            )
+        }
+
+        val punctuationRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+        }
+        val toggle = symbolTextKey(
+            context.getString(R.string.kb_symbols_panel),
+            textSize = 14f,
+        )
+        toggle.contentDescription = context.getString(R.string.kb_symbol_page)
+        toggle.setOnClickListener {
+            tapFeedback()
+            symbolPage = if (symbolPage == 0) 1 else 0
+            renderSymbolKeys()
+        }
+        punctuationRow.addView(toggle, symbolKeyParams(1.5f))
+        KeyboardSymbols.punctuation(page, fullWidth).forEach { mark ->
+            punctuationRow.addView(symbolCharKey(mark), symbolKeyParams(1f))
+        }
+        punctuationRow.addView(buildSymbolBackspace(), symbolKeyParams(1.35f))
+        symbolGrid.addView(punctuationRow, rowParams(top = true))
+        symbolGrid.addView(buildSymbolBottomRow(), rowParams(top = true))
+    }
+
+    private fun symbolCharRow(keys: List<String>): LinearLayout {
+        val row = LinearLayout(context).apply { orientation = HORIZONTAL }
+        keys.forEach { key ->
+            row.addView(symbolCharKey(key), symbolKeyParams(1f))
+        }
+        return row
+    }
+
+    private fun symbolCharKey(label: String): TextView = symbolTextKey(
+        label,
+        textSize = if (label.length > 1) 15f else 20f,
+    ).apply {
+        setOnClickListener {
+            tapFeedback()
+            listener?.onText(label)
+        }
+    }
+
+    private fun buildSymbolBackspace(): View {
+        val key = FrameLayout(context).apply {
+            setBackgroundResource(R.drawable.key_background)
+            isClickable = true
+            isFocusable = true
+            contentDescription = context.getString(R.string.kb_backspace)
+        }
+        val icon = ImageView(context).apply {
+            setImageResource(R.drawable.ic_backspace)
+            imageTintList = ColorStateList.valueOf(color(R.color.key_text))
+        }
+        key.addView(icon, FrameLayout.LayoutParams(dp(26), dp(24), Gravity.CENTER))
+        symbolDeleteTouch = DeleteKeyTouch(allowClear = false)
+        key.setOnTouchListener(symbolDeleteTouch)
+        return key
+    }
+
+    private fun buildSymbolBottomRow(): LinearLayout {
+        val row = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        row.addView(
+            buildBackKey(),
+            symbolKeyParams(1.2f),
+        )
+        row.addView(
+            symbolIconKey(R.drawable.ic_emoji, R.string.kb_emoji) {
+                showPanel(Panel.EMOJI)
+            },
+            symbolKeyParams(1f),
+        )
+        row.addView(buildSpaceKey(), symbolKeyParams(4.5f))
+        symbolEnterKey = symbolTextKey(
+            context.getString(enterLabelRes),
+            textSize = 14f,
+        )
+        symbolEnterKey.setOnClickListener {
+            tapFeedback()
+            listener?.onEnter()
+        }
+        symbolEnterKey.setOnLongClickListener {
+            if (AppSettings.keyHaptics(context)) {
+                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            }
+            listener?.onNewline()
+            true
+        }
+        row.addView(symbolEnterKey, symbolKeyParams(1.4f))
+        return row
+    }
+
+    private fun buildEmojiPanel(): View {
+        emojiPanel = LinearLayout(context).apply {
+            orientation = VERTICAL
+            visibility = View.GONE
+        }
+        emojiGrid = LinearLayout(context).apply {
+            orientation = VERTICAL
+        }
+        emojiPanel.addView(
+            emojiGrid,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                bottomMargin = dp(6)
+            },
+        )
+
+        val bottom = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        bottom.addView(buildBackKey(), symbolKeyParams(1.0f))
+
+        emojiCategoryBar = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        KeyboardEmoji.categories.forEachIndexed { index, category ->
+            val button = TextView(context).apply {
+                text = category.icon
+                textSize = 18f
+                gravity = Gravity.CENTER
+                includeFontPadding = false
+                setBackgroundResource(R.drawable.emoji_category_background)
+                isClickable = true
+                isFocusable = true
+                contentDescription = context.getString(category.labelRes)
+                setOnClickListener {
+                    tapFeedback()
+                    renderEmojiCategory(index)
+                }
+            }
+            emojiCategoryBar.addView(
+                button,
+                LinearLayout.LayoutParams(dp(38), dp(36)).apply {
+                    marginStart = dp(2)
+                    marginEnd = dp(2)
+                },
+            )
+        }
+        emojiCategoryScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            clipToPadding = false
+            isFillViewport = true
+            addView(
+                emojiCategoryBar,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                ),
+            )
+        }
+        bottom.addView(
+            emojiCategoryScroll,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 4.3f).apply {
+                marginStart = dp(3)
+                marginEnd = dp(3)
+            },
+        )
+
+        emojiEnterKey = symbolTextKey(
+            context.getString(enterLabelRes),
+            textSize = 14f,
+        )
+        emojiEnterKey.setOnClickListener {
+            tapFeedback()
+            listener?.onEnter()
+        }
+        bottom.addView(emojiEnterKey, symbolKeyParams(1.15f))
+        emojiPanel.addView(
+            bottom,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, emojiBottomRowHeight),
+        )
+        renderEmojiCategory(0)
+        return emojiPanel
+    }
+
+    private fun renderEmojiCategory(index: Int) {
+        if (!::emojiGrid.isInitialized) return
+        emojiCategoryIndex = index.coerceIn(0, KeyboardEmoji.categories.lastIndex)
+        val category = KeyboardEmoji.categories[emojiCategoryIndex]
+        emojiGrid.removeAllViews()
+        category.emojis.chunked(8).forEachIndexed { rowIndex, rowEmojis ->
+            val row = LinearLayout(context).apply { orientation = HORIZONTAL }
+            rowEmojis.forEach { emoji ->
+                val cell = TextView(context).apply {
+                    text = emoji
+                    textSize = 23f
+                    gravity = Gravity.CENTER
+                    includeFontPadding = false
+                    setBackgroundResource(R.drawable.emoji_cell_background)
+                    isClickable = true
+                    contentDescription = emoji
+                    setOnClickListener {
+                        tapFeedback()
+                        listener?.onText(emoji)
+                    }
+                }
+                row.addView(
+                    cell,
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f),
+                )
+            }
+            emojiGrid.addView(
+                row,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                    if (rowIndex > 0) topMargin = dp(4)
+                },
+            )
+        }
+        for (position in 0 until emojiCategoryBar.childCount) {
+            emojiCategoryBar.getChildAt(position).setBackgroundResource(
+                if (position == emojiCategoryIndex) {
+                    R.drawable.segment_active_background
+                } else {
+                    R.drawable.emoji_category_background
+                },
+            )
+        }
+        emojiCategoryScroll.post {
+            val chip = emojiCategoryBar.getChildAt(emojiCategoryIndex) ?: return@post
+            val centered = chip.left + chip.width / 2 - emojiCategoryScroll.width / 2
+            emojiCategoryScroll.smoothScrollTo(centered.coerceAtLeast(0), 0)
+        }
+    }
+
+    private fun buildBackKey(): View {
+        val key = FrameLayout(context).apply {
+            setBackgroundResource(R.drawable.key_white_background)
+            isClickable = true
+            isFocusable = true
+            contentDescription = context.getString(R.string.kb_panel_voice)
+            setOnClickListener {
+                tapFeedback()
+                showPanel(Panel.VOICE)
+            }
+        }
+        key.addView(
+            ImageView(context).apply {
+                setImageResource(R.drawable.ic_back)
+                imageTintList = ColorStateList.valueOf(color(R.color.key_white_text))
+            },
+            FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER),
+        )
+        return key
+    }
+
+    private fun symbolIconKey(iconRes: Int, descriptionRes: Int, action: () -> Unit): FrameLayout {
+        val key = FrameLayout(context).apply {
+            setBackgroundResource(R.drawable.key_background)
+            isClickable = true
+            isFocusable = true
+            contentDescription = context.getString(descriptionRes)
+            setOnClickListener {
+                tapFeedback()
+                action()
+            }
+        }
+        key.addView(
+            ImageView(context).apply {
+                setImageResource(iconRes)
+                imageTintList = ColorStateList.valueOf(color(R.color.key_text))
+            },
+            FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER),
+        )
+        return key
+    }
+
+    private fun symbolTextKey(label: String, textSize: Float): TextView =
+        TextView(context).apply {
+            text = label
+            this.textSize = textSize
+            typeface = regularTypeface
+            letterSpacing = 0.01f
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            setTextColor(color(R.color.key_text))
+            setBackgroundResource(R.drawable.key_background)
+            isClickable = true
+            isFocusable = true
+            contentDescription = label
+        }
+
+    private fun buildSpaceKey(): CenterGlyphTextView {
+        val key = CenterGlyphTextView(context).apply {
+            text = context.getString(R.string.key_space)
+            textSize = 13f
+            typeface = regularTypeface
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            setTextColor(color(R.color.ink_secondary))
+            setBackgroundResource(R.drawable.key_background)
+            isClickable = true
+            isFocusable = true
+            contentDescription = context.getString(R.string.key_space_trackpad)
+        }
+        val touch = SpaceKeyTouch(key)
+        symbolSpaceTouch = touch
+        key.setOnTouchListener(touch)
+        return key
+    }
+
+    private fun symbolKeyParams(weight: Float): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, weight).apply {
+            marginStart = dp(3)
+            marginEnd = dp(3)
+        }
+
+    private fun rowParams(top: Boolean): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+            if (top) topMargin = dp(7)
+        }
+
+    // MARK: - Mode menu
+
+    private fun handleBrandTouch(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                if (modeMenuLayer != null) {
+                    dismissModeMenu()
+                    brandTouchActive = false
+                    brandLongPressTriggered = false
+                    brandTouchCancelled = true
+                    return true
+                }
+                brandTouchActive = true
+                brandLongPressTriggered = false
+                brandTouchCancelled = false
+                brandDownX = event.rawX
+                brandDownY = event.rawY
+                brandButton.isPressed = true
+                repeatHandler.postDelayed(brandLongPress, BRAND_LONG_PRESS_MS)
+                return true
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                if (brandLongPressTriggered) {
+                    highlightModeAt(event.rawX, event.rawY)
+                    return true
+                }
+                if (!brandTouchActive) return true
+                if (kotlin.math.abs(event.rawX - brandDownX) > dp(10) ||
+                    kotlin.math.abs(event.rawY - brandDownY) > dp(10)
+                ) {
+                    brandTouchCancelled = true
+                    brandTouchActive = false
+                    brandButton.isPressed = false
+                    repeatHandler.removeCallbacks(brandLongPress)
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_UP -> {
+                repeatHandler.removeCallbacks(brandLongPress)
+                brandButton.isPressed = false
+                val longPressed = brandLongPressTriggered
+                val cancelled = brandTouchCancelled
+                if (longPressed) {
+                    val selected = highlightedModeIndex
+                    if (selected >= 0) {
+                        activateModeRow(selected)
+                    } else {
+                        setModeMenuHighlight(-1)
+                    }
+                } else if (!cancelled) {
+                    tapFeedback()
+                    showModeMenu()
+                }
+                resetBrandTouch()
+                return true
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
+                repeatHandler.removeCallbacks(brandLongPress)
+                brandButton.isPressed = false
+                resetBrandTouch()
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun resetBrandTouch() {
+        brandTouchActive = false
+        brandLongPressTriggered = false
+        brandTouchCancelled = false
+    }
+
+    private fun updateBrandLabel() {
+        if (!::brandModeLabel.isInitialized) return
+        val label = selectedMode.label(context)
+        brandModeLabel.text = label
+        brandButton.contentDescription =
+            context.getString(R.string.kb_mode_menu) + " · " + label
+    }
+
+    private fun showModeMenu() {
+        if (recording || processing || modeMenuLayer != null) return
+        if (!::panelHost.isInitialized) return
+
+        val layer = FrameLayout(context).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
+        val outsideTapCatcher = View(context).apply {
+            isClickable = true
+            setOnClickListener { dismissModeMenu() }
+        }
+        layer.addView(
+            outsideTapCatcher,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
+
+        val content = LinearLayout(context).apply {
+            orientation = VERTICAL
+        }
+        availableModes.forEachIndexed { index, mode ->
+            content.addView(buildModeRow(mode, index))
+        }
+        content.addView(
+            View(context).apply { setBackgroundColor(color(R.color.keyboard_divider)) },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply {
+                topMargin = dp(4)
+                bottomMargin = dp(4)
+            },
+        )
+        content.addView(
+            buildMenuActionRow(R.drawable.ic_gear, context.getString(R.string.settings)) {
+                dismissModeMenu()
+                listener?.onSettings()
+            },
+        )
+        content.addView(
+            buildMenuActionRow(
+                R.drawable.ic_keyboard_hide,
+                context.getString(R.string.key_hide_keyboard),
+            ) {
+                dismissModeMenu()
+                listener?.onHideKeyboard()
+            },
+        )
+
+        val menuWidth = dp(236)
+        content.measure(
+            View.MeasureSpec.makeMeasureSpec(menuWidth - dp(12), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+        )
+        val availableHeight = (panelHost.height.takeIf { it > 0 } ?: dp(300)) - dp(8)
+        val menuHeight = (content.measuredHeight + dp(12))
+            .coerceAtMost(availableHeight.coerceAtLeast(dp(160)))
+
+        val panel = FrameLayout(context).apply {
+            setBackgroundResource(R.drawable.mode_menu_background)
+            clipToOutline = true
+            elevation = dp(10).toFloat()
+            isClickable = true
+        }
+        val scroller = ScrollView(context).apply {
+            isVerticalScrollBarEnabled = true
+            overScrollMode = View.OVER_SCROLL_NEVER
+            clipToPadding = true
+            isFillViewport = true
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            addView(
+                content,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
+        panel.addView(
+            scroller,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        layer.addView(
+            panel,
+            FrameLayout.LayoutParams(
+                menuWidth,
+                menuHeight,
+                Gravity.TOP or Gravity.START,
+            ).apply {
+                marginStart = dp(2)
+                topMargin = dp(4)
+            },
+        )
+        modeMenuPanel = panel
+        modeMenuLayer = layer
+        panelHost.addView(
+            layer,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
+    }
+
+    private fun dismissModeMenu() {
+        repeatHandler.removeCallbacks(brandLongPress)
+        val layer = modeMenuLayer ?: return
+        modeMenuLayer = null
+        modeMenuPanel = null
+        modeMenuRows.clear()
+        highlightedModeIndex = -1
+        (layer.parent as? android.view.ViewGroup)?.removeView(layer)
+    }
+
+    private fun buildModeRow(mode: ModeDefinition, index: Int): View {
+        val row = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), 0, dp(12), 0)
+            setBackgroundResource(R.drawable.mode_menu_item_background)
+            isClickable = true
+            isFocusable = true
+        }
+        val label = TextView(context).apply {
+            text = mode.label(context)
+            textSize = 15f
+            typeface = regularTypeface
+            includeFontPadding = false
+            setTextColor(color(R.color.ink))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        row.addView(
+            label,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        val check = ImageView(context).apply {
+            setImageResource(R.drawable.ic_check)
+            imageTintList = ColorStateList.valueOf(color(R.color.accent_blue))
+            visibility = if (mode.id == selectedMode.id) View.VISIBLE else View.INVISIBLE
+        }
+        row.addView(check, LinearLayout.LayoutParams(dp(17), dp(17)))
+        row.alpha = if (!mode.usesTextModel || hasLlm) 1f else 0.4f
+        row.setOnClickListener { activateModeRow(index) }
+        row.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            dp(40),
+        )
+        modeMenuRows += ModeMenuRow(mode, row)
+        return row
+    }
+
+    private fun activateModeRow(index: Int) {
+        val item = modeMenuRows.getOrNull(index) ?: return
+        if (item.mode.usesTextModel && !hasLlm) {
+            Toast.makeText(context, R.string.mode_needs_text_model, Toast.LENGTH_SHORT).show()
+            return
+        }
+        setModeMenuHighlight(-1)
+        selectMode(item.mode)
+        dismissModeMenu()
+    }
+
+    private fun highlightModeAt(rawX: Float, rawY: Float) {
+        val panel = modeMenuPanel ?: return
+        val panelLocation = IntArray(2)
+        panel.getLocationOnScreen(panelLocation)
+        val insidePanel =
+            rawX >= panelLocation[0] &&
+                rawX <= panelLocation[0] + panel.width &&
+                rawY >= panelLocation[1] &&
+                rawY <= panelLocation[1] + panel.height
+        var found = -1
+        if (insidePanel) {
+            modeMenuRows.forEachIndexed { index, item ->
+                val location = IntArray(2)
+                item.view.getLocationOnScreen(location)
+                val top = location[1]
+                val bottom = top + item.view.height
+                if (rawY >= top && rawY <= bottom) found = index
+            }
+        }
+        setModeMenuHighlight(found)
+    }
+
+    private fun setModeMenuHighlight(index: Int) {
+        if (index == highlightedModeIndex) return
+        highlightedModeIndex = index
+        modeMenuRows.forEachIndexed { rowIndex, item ->
+            item.view.setBackgroundResource(
+                if (rowIndex == index) {
+                    R.drawable.mode_menu_item_highlight
+                } else {
+                    R.drawable.mode_menu_item_background
+                },
+            )
+        }
+    }
+
+    private fun buildMenuActionRow(iconRes: Int, label: String, action: () -> Unit): View {
+        val row = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), 0, dp(12), 0)
+            setBackgroundResource(R.drawable.mode_menu_item_background)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                tapFeedback()
+                action()
+            }
+        }
+        row.addView(
+            ImageView(context).apply {
+                setImageResource(iconRes)
+                imageTintList = ColorStateList.valueOf(color(R.color.ink_secondary))
+            },
+            LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(10) },
+        )
+        row.addView(
+            TextView(context).apply {
+                text = label
+                textSize = 15f
+                typeface = regularTypeface
+                includeFontPadding = false
+                setTextColor(color(R.color.ink))
+            },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        row.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            dp(40),
         )
         return row
     }
+
+    // MARK: - Touch keys
+
+    private inner class DeleteKeyTouch(
+        private val allowClear: Boolean,
+        private val onArmedChanged: (Boolean) -> Unit = {},
+    ) : View.OnTouchListener {
+        private var active = false
+        private var armed = false
+        private var repeated = false
+        private var downY = 0f
+        private var startedAt = 0L
+        private var pressedView: View? = null
+
+        private val start = object : Runnable {
+            override fun run() {
+                if (!active || armed) return
+                repeated = true
+                startedAt = SystemClock.uptimeMillis()
+                listener?.onDelete()
+                repeatHandler.postDelayed(repeat, repeatInterval(startedAt))
+            }
+        }
+
+        private val repeat = object : Runnable {
+            override fun run() {
+                if (!active || armed) return
+                listener?.onDelete()
+                repeatHandler.postDelayed(this, repeatInterval(startedAt))
+            }
+        }
+
+        override fun onTouch(view: View, event: MotionEvent): Boolean {
+            if (recording || processing) return false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    active = true
+                    armed = false
+                    repeated = false
+                    downY = event.rawY
+                    pressedView = view
+                    view.isPressed = true
+                    tapFeedback()
+                    listener?.onDelete()
+                    repeatHandler.postDelayed(start, KEY_REPEAT_DELAY_MS)
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    if (allowClear && !armed && event.rawY - downY < -dp(36)) {
+                        armed = true
+                        active = false
+                        repeatHandler.removeCallbacks(start)
+                        repeatHandler.removeCallbacks(repeat)
+                        onArmedChanged(true)
+                    }
+                }
+
+                MotionEvent.ACTION_UP -> {
+                    val wasArmed = armed
+                    cancel()
+                    if (wasArmed) listener?.onClear()
+                }
+
+                MotionEvent.ACTION_CANCEL -> cancel()
+            }
+            return true
+        }
+
+        fun cancel() {
+            active = false
+            armed = false
+            repeated = false
+            pressedView?.isPressed = false
+            pressedView = null
+            repeatHandler.removeCallbacks(start)
+            repeatHandler.removeCallbacks(repeat)
+            onArmedChanged(false)
+        }
+    }
+
+    private inner class SpaceKeyTouch(
+        private val key: CenterGlyphTextView,
+    ) : View.OnTouchListener {
+        private var pressed = false
+        private var tracking = false
+        private var repeated = false
+        private var downX = 0f
+        private var lastX = 0f
+        private var pendingTravel = 0f
+        private var startedAt = 0L
+
+        private val start = object : Runnable {
+            override fun run() {
+                if (!pressed || tracking) return
+                repeated = true
+                startedAt = SystemClock.uptimeMillis()
+                listener?.onSpace()
+                repeatHandler.postDelayed(repeat, repeatInterval(startedAt))
+            }
+        }
+
+        private val repeat = object : Runnable {
+            override fun run() {
+                if (!pressed || tracking) return
+                listener?.onSpace()
+                repeatHandler.postDelayed(this, repeatInterval(startedAt))
+            }
+        }
+
+        override fun onTouch(view: View, event: MotionEvent): Boolean {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    pressed = true
+                    tracking = false
+                    repeated = false
+                    downX = event.rawX
+                    lastX = downX
+                    pendingTravel = 0f
+                    repeatHandler.postDelayed(start, KEY_REPEAT_DELAY_MS)
+                    tapFeedback()
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    if (!pressed) return true
+                    if (!tracking && kotlin.math.abs(event.rawX - downX) > dp(12)) {
+                        tracking = true
+                        lastX = event.rawX
+                        pendingTravel = 0f
+                        repeatHandler.removeCallbacks(start)
+                        repeatHandler.removeCallbacks(repeat)
+                        key.text = null
+                        key.showGlyph(
+                            R.drawable.ic_cursor_move,
+                            dp(22),
+                            color(R.color.key_text),
+                        )
+                    }
+                    if (tracking) {
+                        val step = dp(CURSOR_STEP_DP).toFloat()
+                        pendingTravel += event.rawX - lastX
+                        lastX = event.rawX
+                        val steps = (pendingTravel / step).toInt().coerceIn(
+                            -MAX_CURSOR_STEPS_PER_EVENT,
+                            MAX_CURSOR_STEPS_PER_EVENT,
+                        )
+                        if (steps != 0) {
+                            listener?.onCursorMove(steps)
+                            pendingTravel = (pendingTravel - steps * step)
+                                .coerceIn(-step, step)
+                            detentFeedback()
+                        }
+                    }
+                }
+
+                MotionEvent.ACTION_UP -> {
+                    val wasTracking = tracking
+                    val wasRepeated = repeated
+                    cancel()
+                    if (!wasTracking && !wasRepeated) listener?.onSpace()
+                }
+
+                MotionEvent.ACTION_CANCEL -> cancel()
+            }
+            return true
+        }
+
+        fun cancel() {
+            pressed = false
+            tracking = false
+            repeated = false
+            repeatHandler.removeCallbacks(start)
+            repeatHandler.removeCallbacks(repeat)
+            key.clearGlyph()
+            key.text = context.getString(R.string.key_space)
+        }
+    }
+
+    private fun cancelDeleteRepeat() {
+        voiceDeleteTouch?.cancel()
+    }
+
+    private fun cancelSpaceRepeat() {
+        symbolSpaceTouch?.cancel()
+    }
+
+    private fun repeatInterval(startedAt: Long): Long =
+        KeyRepeatTiming.interval(SystemClock.uptimeMillis() - startedAt)
+
+    // MARK: - State helpers
+
+    private fun finishState() {
+        recording = false
+        processing = false
+        locked = false
+        cancelArmed = false
+        lockArmed = false
+        sendArmed = false
+        cancelDeleteRepeat()
+        restoreMic()
+        voiceActionOverlay.visibility = View.VISIBLE
+        setPartial("")
+        placeholderText.visibility = View.GONE
+        correctionAvailable = false
+        leftKey.visibility = View.GONE
+        rightKey.visibility = View.GONE
+        applyIdleChrome()
+        updateTranscript()
+        updateChrome()
+        updateMicDescription()
+    }
+
+    private fun applyIdleChrome() {
+        if (::brandButton.isInitialized) {
+            brandButton.alpha = 1f
+        }
+    }
+
+    private fun updateTranscript() {
+        val hasText = partialText.text.isNotBlank()
+        partialText.visibility = if (hasText) View.VISIBLE else View.GONE
+        placeholderText.visibility =
+            if (!hasText && processing) View.VISIBLE else View.GONE
+        val showCorrection = !recording && !processing && correctionAvailable
+        transcriptScroll.visibility =
+            if ((hasText || recording || processing) && !showCorrection) View.VISIBLE else View.GONE
+    }
+
+    private fun updateMicDescription() {
+        if (!::micFrame.isInitialized) return
+        micFrame.contentDescription = context.getString(
+            when {
+                processing -> R.string.kb_processing
+                recording && locked -> R.string.kb_locked
+                recording -> R.string.kb_recording
+                else -> R.string.kb_idle_ready
+            },
+        )
+    }
+
+    private fun restoreMic() {
+        if (::micGlyph.isInitialized) {
+            micGlyph.visibility = View.VISIBLE
+            micGlyph.iconTint = color(R.color.mic_icon)
+            micGlyph.stop()
+        }
+        if (::micProgress.isInitialized) micProgress.visibility = View.GONE
+        if (::sendButton.isInitialized) {
+            sendButton.visibility = View.GONE
+            sendButton.alpha = 0f
+            sendButton.scaleX = 0.82f
+            sendButton.scaleY = 0.82f
+        }
+        if (::micCircle.isInitialized) {
+            micCircle.setBackgroundResource(R.drawable.mic_circle)
+            micCircle.scaleX = 1f
+            micCircle.scaleY = 1f
+        }
+        if (::micFrame.isInitialized) micFrame.alpha = 1f
+        cancelArmed = false
+        lockArmed = false
+        sendArmed = false
+    }
+
+    private fun setMicRecordingAppearance() {
+        micCircle.visibility = View.VISIBLE
+        micCircle.setBackgroundResource(R.drawable.mic_circle_recording)
+        micGlyph.visibility = View.VISIBLE
+        micGlyph.iconTint = color(R.color.mic_record_icon)
+        micGlyph.start()
+        micProgress.visibility = View.GONE
+        updateMicLayerOrder()
+    }
+
+    private fun setMicProcessingAppearance() {
+        micCircle.visibility = View.VISIBLE
+        micCircle.setBackgroundResource(R.drawable.mic_circle_processing)
+        micGlyph.stop()
+        micGlyph.iconTint = color(R.color.mic_processing_icon)
+        micGlyph.visibility = View.VISIBLE
+        micProgress.indeterminateTintList =
+            ColorStateList.valueOf(color(R.color.mic_processing_spinner))
+        micProgress.visibility = View.VISIBLE
+        updateMicLayerOrder()
+    }
+
+    private fun updateMicLayerOrder() {
+        if (!::micCircle.isInitialized || !::micGlyph.isInitialized) {
+            return
+        }
+        micCircle.bringToFront()
+        if (::micProgress.isInitialized) micProgress.bringToFront()
+        micGlyph.bringToFront()
+    }
+
+    private fun tapFeedback() {
+        if (AppSettings.keyHaptics(context)) {
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        }
+        keySoundFeedback()
+    }
+
+    private fun detentFeedback() {
+        if (AppSettings.keyHaptics(context)) {
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        }
+    }
+
+    private fun keySoundFeedback() {
+        if (AppSettings.keySounds(context)) {
+            audioManager?.playSoundEffect(AudioManager.FX_KEYPRESS_STANDARD)
+        }
+    }
+
+    // MARK: - Mic
 
     private fun buildMic(): View {
         micFrame = FrameLayout(context).apply {
@@ -1139,270 +2185,6 @@ class KeyboardView @JvmOverloads constructor(
         return micFrame
     }
 
-    private fun buildBottomBar(): View {
-        val bar = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            // The keys keep their height, but sit this far above the bar's
-            // bottom edge so their drop shadow is fully visible.
-            setPadding(0, dp(1), 0, dp(11))
-            clipToPadding = false
-            // The outer keys sit on the bar's edges; their side shadows use
-            // the keyboard's horizontal padding.
-            clipChildren = false
-        }
-
-        globeKey = ImageButton(context).apply {
-            setImageResource(R.drawable.ic_globe)
-            imageTintList = ColorStateList.valueOf(color(R.color.key_text))
-            setBackgroundResource(R.drawable.side_key_background)
-            contentDescription = context.getString(R.string.key_globe)
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-            elevation = dp(2).toFloat()
-            setOnClickListener {
-                tapFeedback()
-                listener?.onGlobe()
-            }
-        }
-        bar.addView(globeKey, LayoutParams(dp(44), LayoutParams.MATCH_PARENT))
-
-        punctuationKey = styledTextKey(
-            TextView(context),
-            punctuationLabel(),
-            function = false,
-            onClick = null,
-        )
-        punctuationKey.contentDescription = context.getString(R.string.key_punctuation)
-        punctuationKey.setOnTouchListener(punctuationTouch())
-        bar.addView(punctuationKey, keyParams(1.0f))
-
-        spaceKey = styledTextKey(
-            CenterGlyphTextView(context),
-            spaceLabel,
-            function = false,
-            onClick = null,
-        )
-        spaceKey.contentDescription = context.getString(R.string.key_space_trackpad)
-        var spaceDownX = 0f
-        var lastX = 0f
-        var pendingTravel = 0f
-        spaceKey.setOnTouchListener { _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    spacePressed = true
-                    spaceTracking = false
-                    spaceRepeated = false
-                    spaceDownX = event.rawX
-                    lastX = spaceDownX
-                    pendingTravel = 0f
-                    startRepeat(spaceStart, spaceRepeat)
-                    tapFeedback()
-                }
-
-                MotionEvent.ACTION_MOVE -> {
-                    if (!spacePressed) return@setOnTouchListener true
-                    if (!spaceTracking && kotlin.math.abs(event.rawX - spaceDownX) > dp(12)) {
-                        spaceTracking = true
-                        lastX = event.rawX
-                        pendingTravel = 0f
-                        repeatHandler.removeCallbacks(spaceStart)
-                        repeatHandler.removeCallbacks(spaceRepeat)
-                        spaceKey.text = null
-                        spaceKey.showGlyph(
-                            R.drawable.ic_cursor_move,
-                            dp(22),
-                            color(R.color.key_text),
-                        )
-                    }
-                    if (spaceTracking) {
-                        val step = dp(CURSOR_STEP_DP).toFloat()
-                        pendingTravel += event.rawX - lastX
-                        lastX = event.rawX
-                        val steps = (pendingTravel / step).toInt().coerceIn(
-                            -MAX_CURSOR_STEPS_PER_EVENT,
-                            MAX_CURSOR_STEPS_PER_EVENT,
-                        )
-                        if (steps != 0) {
-                            listener?.onCursorMove(steps)
-                            pendingTravel = (pendingTravel - steps * step)
-                                .coerceIn(-step, step)
-                            detentFeedback()
-                        }
-                    }
-                }
-
-                MotionEvent.ACTION_UP -> {
-                    val wasTracking = spaceTracking
-                    val wasRepeated = spaceRepeated
-                    cancelSpaceRepeat()
-                    if (!wasTracking && !wasRepeated) listener?.onSpace()
-                }
-
-                MotionEvent.ACTION_CANCEL -> cancelSpaceRepeat()
-            }
-            true
-        }
-        bar.addView(spaceKey, keyParams(3.4f))
-
-        enterKey = textKey(context.getString(R.string.key_enter), function = true) {
-            tapFeedback()
-            listener?.onEnter()
-        }
-        // Fields that declare Send/Search/Done etc. still need a way to insert a line break.
-        enterKey.setOnLongClickListener {
-            if (AppSettings.keyHaptics(context)) {
-                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-            }
-            listener?.onNewline()
-            true
-        }
-        bar.addView(enterKey, keyParams(2.0f))
-
-        return bar
-    }
-
-    private fun restoreSpaceLabel() {
-        if (!::spaceKey.isInitialized) return
-        spaceKey.clearGlyph()
-        spaceKey.text = spaceLabel
-    }
-
-    private fun punctuationLabel(): String =
-        if (AppSettings.fullWidthPunctuation(context)) "，。" else ",."
-
-    private val spaceLabel: String
-        get() = context.getString(R.string.key_space)
-
-    private fun punctuationTouch(): View.OnTouchListener {
-        var downY = 0f
-        var flicked = false
-        var menuShown = false
-        val showMenu = Runnable {
-            if (flicked) return@Runnable
-            menuShown = true
-            showPunctuationMenu()
-        }
-        return View.OnTouchListener { _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downY = event.rawY
-                    flicked = false
-                    menuShown = false
-                    repeatHandler.postDelayed(showMenu, 360)
-                    tapFeedback()
-                }
-
-                MotionEvent.ACTION_MOVE -> {
-                    if (!flicked && event.rawY - downY < -dp(18)) {
-                        flicked = true
-                        repeatHandler.removeCallbacks(showMenu)
-                        punctuationKey.text = if (AppSettings.fullWidthPunctuation(context)) "。" else "."
-                        punctuationKey.alpha = 0.7f
-                    }
-                }
-
-                MotionEvent.ACTION_UP -> {
-                    repeatHandler.removeCallbacks(showMenu)
-                    punctuationKey.alpha = 1f
-                    punctuationKey.text = punctuationLabel()
-                    if (flicked) {
-                        listener?.onPunctuation(if (AppSettings.fullWidthPunctuation(context)) "。" else ".")
-                    } else if (!menuShown) {
-                        listener?.onPunctuation(if (AppSettings.fullWidthPunctuation(context)) "，" else ",")
-                    }
-                }
-
-                MotionEvent.ACTION_CANCEL -> {
-                    repeatHandler.removeCallbacks(showMenu)
-                    punctuationKey.alpha = 1f
-                    punctuationKey.text = punctuationLabel()
-                }
-            }
-            true
-        }
-    }
-
-    private fun showPunctuationMenu() {
-        val fullWidth = AppSettings.fullWidthPunctuation(context)
-        val marks = if (fullWidth) listOf("。", "？", "！", "、") else listOf(".", "?", "!", "'")
-        val menu = PopupMenu(context, punctuationKey)
-        marks.forEachIndexed { index, mark -> menu.menu.add(0, index, index, mark) }
-        menu.menu.add(0, marks.size, marks.size, context.getString(R.string.key_punctuation_width))
-        menu.setOnMenuItemClickListener { item ->
-            if (item.itemId == marks.size) {
-                listener?.onTogglePunctuationWidth()
-                punctuationKey.text = punctuationLabel()
-            } else {
-                listener?.onPunctuation(marks[item.itemId])
-            }
-            true
-        }
-        menu.show()
-    }
-
-    private fun textKey(label: String, function: Boolean, onClick: () -> Unit): TextView =
-        styledTextKey(TextView(context), label, function, onClick)
-
-    private fun <T : TextView> styledTextKey(
-        view: T,
-        label: String,
-        function: Boolean,
-        onClick: (() -> Unit)?,
-    ): T = view.apply {
-        text = label
-        textSize = 16f
-        typeface = regularTypeface
-        letterSpacing = 0.01f
-        gravity = Gravity.CENTER
-        includeFontPadding = false
-        setTextColor(color(R.color.key_text))
-        setBackgroundResource(
-            if (function) R.drawable.key_function_background else R.drawable.key_background,
-        )
-        // A soft drop shadow lifts the key off the keyboard surface.
-        elevation = dp(2).toFloat()
-        isClickable = true
-        isFocusable = true
-        onClick?.let { action -> setOnClickListener { action() } }
-    }
-
-    private fun keyParams(weight: Float): LayoutParams =
-        LayoutParams(0, LayoutParams.MATCH_PARENT, weight).apply {
-            marginStart = dp(6)
-        }
-
-    // MARK: - Side keys
-
-    private fun applyIdleSideKeys(interactive: Boolean = true) {
-        if (!::leftKey.isInitialized) return
-        val redo = canRedo
-        leftKey.setContent(
-            if (redo) R.drawable.ic_redo else R.drawable.ic_undo,
-            if (redo) R.string.key_redo else R.string.key_undo,
-        )
-        leftKey.setDanger(false)
-        leftKey.setEnabledState(interactive && (canUndo || canRedo))
-        leftKey.setOnClickListener {
-            if (!interactive) return@setOnClickListener
-            tapFeedback()
-            if (canRedo) listener?.onRedo() else listener?.onUndo()
-        }
-        leftKey.setOnTouchListener(null)
-
-        // Undo state is refreshed after every deletion; leave the pressed key
-        // and its armed swipe-up state alone until the finger lifts.
-        if (deletePressed) return
-        rightKey.setContent(R.drawable.ic_delete, R.string.key_delete)
-        rightKey.setDanger(false)
-        rightKey.setEnabledState(interactive)
-        rightKey.setOnClickListener {
-            if (!interactive) return@setOnClickListener
-            tapFeedback()
-            listener?.onDelete()
-        }
-        rightKey.setOnTouchListener(if (interactive) deleteTouch() else null)
-    }
-
     private fun applyRecordingSideKeys() {
         if (!::leftKey.isInitialized) return
         leftKey.setContent(R.drawable.ic_close, R.string.key_cancel)
@@ -1433,289 +2215,44 @@ class KeyboardView @JvmOverloads constructor(
         rightKey.setOnTouchListener(null)
     }
 
-    private fun applyProcessingSideKeys() {
-        if (!::leftKey.isInitialized) return
-        applyIdleSideKeys(interactive = false)
-        rightKey.setEnabledState(false)
-        rightKey.setOnTouchListener(null)
-    }
-
-    private fun deleteTouch(): View.OnTouchListener =
-        View.OnTouchListener { _, event ->
-            if (recording || processing) return@OnTouchListener false
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    deletePressed = true
-                    rightKey.isPressed = true
-                    deleteArmed = false
-                    deleteRepeated = false
-                    deleteDownY = event.rawY
-                    startRepeat(deleteStart, repeatDelete)
-                    tapFeedback()
-                }
-
-                MotionEvent.ACTION_MOVE -> {
-                    if (!deleteArmed && event.rawY - deleteDownY < -dp(36)) {
-                        deleteArmed = true
-                        repeatingDelete = false
-                        repeatHandler.removeCallbacks(deleteStart)
-                        repeatHandler.removeCallbacks(repeatDelete)
-                        rightKey.setContent(R.drawable.ic_close, R.string.key_clear)
-                        rightKey.setDanger(true)
-                        rightKey.scaleX = 1.08f
-                        rightKey.scaleY = 1.08f
-                    }
-                }
-
-                MotionEvent.ACTION_UP -> {
-                    repeatHandler.removeCallbacks(deleteStart)
-                    repeatHandler.removeCallbacks(repeatDelete)
-                    repeatingDelete = false
-                    deletePressed = false
-                    rightKey.isPressed = false
-                    val armed = deleteArmed
-                    val repeated = deleteRepeated
-                    resetDeleteVisual()
-                    if (armed) listener?.onClear() else if (!repeated) listener?.onDelete()
-                }
-
-                MotionEvent.ACTION_CANCEL -> {
-                    repeatHandler.removeCallbacks(deleteStart)
-                    repeatHandler.removeCallbacks(repeatDelete)
-                    repeatingDelete = false
-                    deletePressed = false
-                    rightKey.isPressed = false
-                    resetDeleteVisual()
-                }
-            }
-            true
-        }
-
-    private fun startRepeat(start: Runnable, repeat: Runnable) {
-        repeatHandler.removeCallbacks(start)
-        repeatHandler.removeCallbacks(repeat)
-        repeatHandler.postDelayed(start, KEY_REPEAT_DELAY_MS)
-    }
-
-    private fun cancelDeleteRepeat() {
-        repeatingDelete = false
-        deleteArmed = false
-        deletePressed = false
-        repeatHandler.removeCallbacks(deleteStart)
-        repeatHandler.removeCallbacks(repeatDelete)
-        resetDeleteVisual()
-    }
-
-    private fun cancelSpaceRepeat() {
-        spacePressed = false
-        spaceTracking = false
-        spaceRepeated = false
-        repeatHandler.removeCallbacks(spaceStart)
-        repeatHandler.removeCallbacks(spaceRepeat)
-        restoreSpaceLabel()
-    }
-
-    private fun repeatInterval(startedAt: Long): Long =
-        KeyRepeatTiming.interval(SystemClock.uptimeMillis() - startedAt)
-
-    // MARK: - Helpers
-
-    private fun finishState() {
-        recording = false
-        processing = false
-        locked = false
-        cancelArmed = false
-        lockArmed = false
-        sendArmed = false
-        cancelDeleteRepeat()
-        restoreMic()
-        setPartial("")
-        placeholderText.visibility = View.GONE
-        correctionAvailable = false
-        applyIdleSideKeys()
-        updateTranscript()
-        updateTopBar()
-        updateMicDescription()
-    }
-
-    private fun updateTranscript() {
-        val hasText = partialText.text.isNotBlank()
-        partialText.visibility = if (hasText) View.VISIBLE else View.GONE
-        placeholderText.visibility =
-            if (!hasText && (recording || processing)) View.VISIBLE else View.GONE
-        // Kept in the layout while recording so its weight still holds the
-        // mic row against the bottom keys; the live words are up top now.
-        transcriptScroll.visibility =
-            if (recording || processing) View.INVISIBLE else View.VISIBLE
-    }
-
-    private fun updateTopBar() {
-        if (!::modeDial.isInitialized || !::topHost.isInitialized) return
-        val idle = !recording && !processing
-        val showCorrection = idle && correctionAvailable
-        modeDial.visibility = if (idle && !showCorrection) View.VISIBLE else View.GONE
-        correctionChip.visibility = if (showCorrection) View.VISIBLE else View.GONE
-        topControls.visibility = if (idle) View.VISIBLE else View.GONE
-        topCaptionScroll.visibility = if (idle) View.GONE else View.VISIBLE
-
-        // The caption band is taller than the button bar: with the controls
-        // gone it can hold three lines of live text. The mic row sits below
-        // it and does not move when the band grows.
-        val target = if (idle) topBarHeight else topCaptionHeight
-        val params = topHost.layoutParams
-        if (params.height != target) {
-            params.height = target
-            topHost.layoutParams = params
-        }
-    }
-
-    private fun updateMicDescription() {
-        if (!::micFrame.isInitialized) return
-        micFrame.contentDescription = context.getString(
-            when {
-                processing -> R.string.kb_processing
-                recording && locked -> R.string.kb_locked
-                recording -> R.string.kb_recording
-                else -> R.string.kb_idle_ready
-            },
-        )
-    }
-
-    private fun restoreMic() {
-        if (::micGlyph.isInitialized) {
-            micGlyph.visibility = View.VISIBLE
-            micGlyph.iconTint = color(R.color.mic_icon)
-            micGlyph.stop()
-        }
-        if (::micProgress.isInitialized) micProgress.visibility = View.GONE
-        if (::sendButton.isInitialized) {
-            sendButton.visibility = View.GONE
-            sendButton.alpha = 0f
-            sendButton.scaleX = 0.82f
-            sendButton.scaleY = 0.82f
-        }
-        if (::micCircle.isInitialized) {
-            micCircle.setBackgroundResource(R.drawable.mic_circle)
-            micCircle.scaleX = 1f
-            micCircle.scaleY = 1f
-        }
-        if (::micFrame.isInitialized) micFrame.alpha = 1f
-        cancelArmed = false
-        lockArmed = false
-        sendArmed = false
-    }
-
-    private fun setMicRecordingAppearance() {
-        // Keep the disc mounted and use a complete palette swap so crossing a
-        // gesture zone can never leave the control half-painted.
-        micCircle.visibility = View.VISIBLE
-        micCircle.setBackgroundResource(R.drawable.mic_circle_recording)
-        micGlyph.visibility = View.VISIBLE
-        micGlyph.iconTint = color(R.color.mic_record_icon)
-        micGlyph.start()
-        micProgress.visibility = View.GONE
-        updateMicLayerOrder()
-    }
-
-    private fun setMicProcessingAppearance() {
-        micCircle.visibility = View.VISIBLE
-        micCircle.setBackgroundResource(R.drawable.mic_circle_processing)
-        micGlyph.stop()
-        micGlyph.iconTint = color(R.color.mic_processing_icon)
-        micGlyph.visibility = View.VISIBLE
-        micProgress.indeterminateTintList =
-            ColorStateList.valueOf(color(R.color.mic_processing_spinner))
-        micProgress.visibility = View.VISIBLE
-        updateMicLayerOrder()
-    }
-
-    private fun updateMicLayerOrder() {
-        if (!::micCircle.isInitialized || !::micGlyph.isInitialized) {
-            return
-        }
-        // The progress ring sits behind the mic so the familiar recording
-        // glyph remains readable while transcription is running.
-        micCircle.bringToFront()
-        if (::micProgress.isInitialized) micProgress.bringToFront()
-        micGlyph.bringToFront()
-    }
-
-    private fun resetDeleteVisual() {
-        if (!::rightKey.isInitialized || recording || processing) return
-        rightKey.setContent(R.drawable.ic_delete, R.string.key_delete)
-        rightKey.setDanger(false)
-        rightKey.scaleX = 1f
-        rightKey.scaleY = 1f
-    }
-
-    private fun tapFeedback() {
-        if (AppSettings.keyHaptics(context)) {
-            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-        }
-        keySoundFeedback()
-    }
-
-    private fun detentFeedback() {
-        if (AppSettings.keyHaptics(context)) {
-            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-        }
-    }
-
-    private fun keySoundFeedback() {
-        if (AppSettings.keySounds(context)) {
-            audioManager?.playSoundEffect(AudioManager.FX_KEYPRESS_STANDARD)
-        }
-    }
-
-    private fun formatDuration(seconds: Int): String {
-        val minutes = seconds / 60
-        val remainder = seconds % 60
-        return "%02d:%02d".format(minutes, remainder)
-    }
-
     // MARK: - Metrics
 
     private val compact: Boolean
         get() = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
     private val topBarHeight: Int
-        get() = dp(if (compact) 38 else 42)
+        get() = dp(if (compact) 40 else 48)
 
-    /** Room for three lines of live text while the controls step aside. */
-    private val topCaptionHeight: Int
-        get() = dp(if (compact) 64 else 78)
+    private val emojiBottomRowHeight: Int
+        get() = dp(if (compact) 36 else 46)
 
-    /** The touch target plus a compact one-line caption underneath. */
-    private val micRowHeight: Int
-        get() = micFrameSize + dp(if (compact) 24 else 28)
+    private val voiceActionButtonSize: Int
+        get() = dp(if (compact) 36 else 44)
 
-    private val bottomBarHeight: Int
-        get() = dp(if (compact) 50 else 54)
+    private val voiceActionBandHeight: Int
+        get() = dp(if (compact) 44 else 54)
 
     private val micFrameSize: Int
-        get() = dp(if (compact) 76 else 96)
+        get() = dp(if (compact) 68 else 96)
 
     private val micCircleSize: Int
-        get() = dp(if (compact) 64 else 80)
+        get() = dp(if (compact) 58 else 80)
 
     private val micIconSize: Int
-        get() = dp(if (compact) 25 else 31)
+        get() = dp(if (compact) 23 else 31)
 
     private val sideKeyWidth: Int
-        get() = dp(if (compact) 50 else 60)
+        get() = dp(if (compact) 46 else 60)
 
     private val sideKeyHeight: Int
-        get() = dp(if (compact) 44 else 58)
+        get() = dp(if (compact) 42 else 58)
 
     private fun bodyHeightPx(): Int {
         val config = resources.configuration
         val height = if (compact) {
-            (config.screenHeightDp * 0.55f).coerceIn(230f, 300f)
+            (config.screenHeightDp * 0.55f).coerceIn(215f, 290f)
         } else {
-            // The whole IME window is about 35% of the screen. The nav
-            // inset lives inside that budget, so only give back the part
-            // above a typical gesture bar.
-            (config.screenHeightDp * 0.38f).coerceIn(290f, 370f)
+            (config.screenHeightDp * 0.39f).coerceIn(280f, 370f)
         }
         return dp(height.toInt())
     }
@@ -1725,18 +2262,18 @@ class KeyboardView @JvmOverloads constructor(
         val params = layoutParams as? FrameLayout.LayoutParams
             ?: FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                bodyHeightPx() + extraNav,
+                bodyHeightPx() + dp(BOTTOM_GAP_DP) + extraNav,
             )
-        params.height = bodyHeightPx() + extraNav
+        params.height = bodyHeightPx() + dp(BOTTOM_GAP_DP) + extraNav
         layoutParams = params
     }
 
     private fun applyInsetPadding() {
         setPadding(
-            dp(14),
-            dp(4),
-            dp(14),
-            dp(8) + navigationInset + dp(SYSTEM_TOOLS_ROOM_DP),
+            dp(12),
+            dp(2),
+            dp(12),
+            dp(6) + navigationInset + dp(SYSTEM_TOOLS_ROOM_DP),
         )
     }
 
@@ -1746,7 +2283,13 @@ class KeyboardView @JvmOverloads constructor(
 
     private companion object {
         /** Free strip under the keys for the system's own keyboard switcher. */
-        const val SYSTEM_TOOLS_ROOM_DP = 14
+        const val SYSTEM_TOOLS_ROOM_DP = 22
+
+        /** Extra window height that keeps the keys clear of the system switcher. */
+        const val BOTTOM_GAP_DP = 12
+
+        /** Hold this long on the mode chip to open the mode menu for dragging. */
+        const val BRAND_LONG_PRESS_MS = 320L
 
         /** Hold this long before delete or space starts repeating. */
         const val KEY_REPEAT_DELAY_MS = 400L
@@ -1754,19 +2297,5 @@ class KeyboardView @JvmOverloads constructor(
         /** One character per this much sideways travel on the space bar. */
         const val CURSOR_STEP_DP = 18
         const val MAX_CURSOR_STEPS_PER_EVENT = 3
-    }
-}
-
-/** A frame that asks for its parent's width but refuses to grow past a cap. */
-@SuppressLint("ViewConstructor")
-private class CappedFrameLayout(context: Context) : FrameLayout(context) {
-    var maxWidth: Int = Int.MAX_VALUE
-
-    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val width = minOf(MeasureSpec.getSize(widthMeasureSpec), maxWidth)
-        super.onMeasure(
-            MeasureSpec.makeMeasureSpec(width, MeasureSpec.AT_MOST),
-            heightMeasureSpec,
-        )
     }
 }
