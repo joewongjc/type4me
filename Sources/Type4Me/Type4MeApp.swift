@@ -169,6 +169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSLog("[Type4Me] applicationDidFinishLaunching")
+        LoginItemRegistrationPolicy.prepareForLaunch()
         // Restore system volume if previous session crashed while volume was lowered
         SystemVolumeManager.restoreIfNeeded()
         #if HAS_CLOUD_SUBSCRIPTION

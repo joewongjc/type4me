@@ -284,12 +284,17 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
 
     private var launchAtLoginRow: some View {
         let isSupported = LoginItemRegistrationPolicy.supportsCurrentProcess
+        #if TYPE4ME_DEV_BUILD
+        let subtitle = L("开发版不会添加到登录项", "Disabled for developer builds")
+        #else
+        let subtitle = isSupported ? nil : L(
+            "仅在 Type4Me 以 App 形式运行时可用",
+            "Available only when Type4Me runs as an app"
+        )
+        #endif
         return settingsToggleRow(
             L("开机自动启动", "Launch at Startup"),
-            subtitle: isSupported ? nil : L(
-                "仅在 Type4Me 以 App 形式运行时可用",
-                "Available only when Type4Me runs as an app"
-            ),
+            subtitle: subtitle,
             isOn: $launchAtLogin,
             isEnabled: isSupported
         )
