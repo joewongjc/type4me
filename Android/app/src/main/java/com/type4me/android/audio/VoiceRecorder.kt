@@ -11,6 +11,7 @@ import android.media.MediaRecorder
 import android.os.Process
 import androidx.core.content.ContextCompat
 import com.type4me.android.data.AppPrefs
+import com.type4me.android.data.Diagnostics
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
@@ -173,6 +174,8 @@ class VoiceRecorder(
             .putBoolean(PREF_DUCKING_MUSIC, true)
             .apply()
         runCatching { manager.setStreamVolume(AudioManager.STREAM_MUSIC, ducked, 0) }
+            .exceptionOrNull()
+            ?.let { Diagnostics.add(context, "媒体静音失败：${it.message ?: it.javaClass.simpleName}") }
     }
 
     private fun restoreMediaVolume() {
@@ -188,7 +191,8 @@ class VoiceRecorder(
             .apply()
         runCatching {
             audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, saved, 0)
-        }
+        }.exceptionOrNull()
+            ?.let { Diagnostics.add(context, "媒体音量恢复失败：${it.message ?: it.javaClass.simpleName}") }
     }
 
     private fun levelOf(buffer: ByteArray, length: Int): Float {
