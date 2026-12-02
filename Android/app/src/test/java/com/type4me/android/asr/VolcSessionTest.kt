@@ -69,4 +69,57 @@ class VolcSessionTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun partialTextSurvivesConnectionFailureAndFinishReportsIt() {
+        val partials = CopyOnWriteArrayList<String>()
+        val failure = AtomicReference<Throwable?>(null)
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) = Unit
+
+                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                    val header = VolcProtocol.decodeHeader(bytes.toByteArray())
+                    if (header.messageType == 1) {
+                        webSocket.send(volcServerFrame("你好", final = false).toByteString())
+                    } else {
+                        // Drop the transport once audio starts flowing: the
+                        // client already has the partial text, then loses the
+                        // connection before the final packet.
+                        webSocket.cancel()
+                    }
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) = Unit
+            }),
+        )
+        server.start()
+        try {
+            val session = VolcSession(
+                onPartial = { partials += it },
+                onError = { failure.set(it) },
+                endpoint = server.url("/").toString(),
+            )
+            val thrown = runCatching {
+                runBlocking {
+                    session.connect(
+                        AsrConfig(
+                            kind = AsrKind.VOLCANO,
+                            apiKey = "secret",
+                            resourceId = Presets.VOLC_RESOURCE_SEED,
+                        ),
+                        emptyList(),
+                    )
+                    session.send(ByteArray(3_200))
+                    session.finish()
+                }
+            }.exceptionOrNull()
+            assertTrue(partials.any { it == "你好" })
+            assertTrue(failure.get() != null)
+            assertTrue(thrown is AsrException)
+        } finally {
+            server.shutdown()
+        }
+    }
 }

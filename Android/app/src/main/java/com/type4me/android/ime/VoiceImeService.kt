@@ -453,20 +453,23 @@ class VoiceImeService : InputMethodService(), KeyboardView.Listener {
 
         work?.cancel()
         work = scope.launch {
+            var degraded = false
             try {
                 val pcm = withContext(Dispatchers.IO) { record.stop() }
                 val raw = if (config.isStreaming) {
                     channel?.close()
                     val joined = withTimeoutOrNull(12_000) { sender?.join(); Unit } != null
                     if (!joined) sender?.cancel()
-                    val text = try {
+                    val finished = try {
                         withTimeoutOrNull(15_000) { session?.finish() }
                     } catch (error: Exception) {
                         streamError = error
                         null
-                    } ?: streamPartial
-                    if (text.isBlank()) throw streamError ?: AsrException(getString(R.string.kb_no_speech))
-                    text.trim()
+                    }
+                    val result = StreamFallback.resolve(finished, streamPartial)
+                        ?: throw streamError ?: AsrException(getString(R.string.kb_no_speech))
+                    degraded = result.degraded
+                    result.text.trim()
                 } else {
                     if (pcm.size < 4_000) throw AsrException(getString(R.string.kb_too_short))
                     BatchAsr.transcribe(
@@ -490,7 +493,7 @@ class VoiceImeService : InputMethodService(), KeyboardView.Listener {
                         mode.punctuation,
                     )
                     val delivered = deliver(output)
-                    if (delivered && sendAfterDelivery) performSendAction()
+                    if (delivered && sendAfterDelivery && !degraded) performSendAction()
                     withContext(Dispatchers.IO) {
                         HistoryStore.add(
                             this@VoiceImeService,
@@ -503,11 +506,19 @@ class VoiceImeService : InputMethodService(), KeyboardView.Listener {
                         )
                     }
                     keyboard?.showDone(
-                        if (delivered) note else getString(R.string.kb_copied),
+                        when {
+                            degraded -> getString(R.string.kb_stream_incomplete)
+                            delivered -> note
+                            else -> getString(R.string.kb_copied)
+                        },
                     )
                     Diagnostics.add(
                         this@VoiceImeService,
-                        "识别完成 ${output.length} 字，${if (delivered) "已插入" else "已复制"}",
+                        if (degraded) {
+                            "识别中断，使用部分结果 ${output.length} 字，${if (delivered) "已插入" else "已复制"}"
+                        } else {
+                            "识别完成 ${output.length} 字，${if (delivered) "已插入" else "已复制"}"
+                        },
                     )
                 }
                 phase = Phase.IDLE
@@ -1272,5 +1283,21 @@ internal object DeleteCapture {
             }
         }
         return null
+    }
+}
+
+/** Picks between the settled streaming transcript and the live partial one. */
+internal object StreamFallback {
+    data class Result(val text: String, val degraded: Boolean)
+
+    /**
+     * Prefers the settled [finished] transcript. A null [finished] means the
+     * session failed or timed out, so the partial text is all that was heard:
+     * it is still delivered, but marked degraded so it is not sent unattended.
+     */
+    fun resolve(finished: String?, partial: String): Result? {
+        val text = finished ?: partial
+        if (text.isBlank()) return null
+        return Result(text = text, degraded = finished == null)
     }
 }

@@ -166,6 +166,7 @@
     <string name="kb_llm_fallback">润色失败，已用原文</string>
     <string name="kb_translation_fallback">翻译结果不是目标语言，已用原文</string>
     <string name="kb_no_speech">没有听到内容</string>
+    <string name="kb_stream_incomplete">识别中断，结果可能不完整</string>
     <string name="kb_password_field">密码输入框不支持语音输入</string>
     <string name="kb_too_short">说话时间太短</string>
     <string name="kb_mic_denied">请先在 Type4Me 里授权麦克风</string>

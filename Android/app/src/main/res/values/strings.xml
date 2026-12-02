@@ -166,6 +166,7 @@
     <string name="kb_llm_fallback">Polishing failed, original words used</string>
     <string name="kb_translation_fallback">The translation wasn’t in the target language, so your words were used</string>
     <string name="kb_no_speech">Did not hear anything</string>
+    <string name="kb_stream_incomplete">Recognition interrupted, the result may be incomplete</string>
     <string name="kb_password_field">Voice input is off in password fields</string>
     <string name="kb_too_short">That was too short</string>
     <string name="kb_mic_denied">Allow the microphone in Type4Me first</string>
