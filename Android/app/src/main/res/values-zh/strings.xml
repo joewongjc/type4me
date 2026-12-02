@@ -114,13 +114,14 @@
     <string name="kb_emoji">表情</string>
     <string name="kb_backspace">退格</string>
     <string name="emoji_category_smileys">表情</string>
-    <string name="emoji_category_gestures">手势</string>
-    <string name="emoji_category_hearts">爱心</string>
+    <string name="emoji_category_people">人物</string>
     <string name="emoji_category_animals">动物</string>
     <string name="emoji_category_food">食物</string>
     <string name="emoji_category_activities">活动</string>
     <string name="emoji_category_travel">旅行</string>
     <string name="emoji_category_objects">物品</string>
+    <string name="emoji_category_symbols">符号</string>
+    <string name="emoji_category_flags">旗帜</string>
     <string name="kb_symbol_page">切换符号页</string>
     <string name="key_cancel">取消</string>
     <string name="key_lock">锁定</string>

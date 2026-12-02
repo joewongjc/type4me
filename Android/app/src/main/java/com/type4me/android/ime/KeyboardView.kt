@@ -121,6 +121,7 @@ class KeyboardView @JvmOverloads constructor(
     private lateinit var emojiCategoryScroll: HorizontalScrollView
     private lateinit var emojiCategoryBar: LinearLayout
     private lateinit var emojiEnterKey: TextView
+    private lateinit var emojiDeleteKey: FrameLayout
     private var emojiCategoryIndex = 0
 
     private var availableModes: List<ModeDefinition> = listOf(ModeDefinition.builtIn(Mode.QUICK))
@@ -155,6 +156,7 @@ class KeyboardView @JvmOverloads constructor(
     private val audioManager by lazy { context.getSystemService(AudioManager::class.java) }
     private var voiceDeleteTouch: DeleteKeyTouch? = null
     private var symbolDeleteTouch: DeleteKeyTouch? = null
+    private var emojiDeleteTouch: DeleteKeyTouch? = null
     private var symbolSpaceTouch: SpaceKeyTouch? = null
 
     private data class ModeMenuRow(val mode: ModeDefinition, val view: View)
@@ -216,6 +218,7 @@ class KeyboardView @JvmOverloads constructor(
         dismissModeMenu()
         voiceDeleteTouch?.cancel()
         symbolDeleteTouch?.cancel()
+        emojiDeleteTouch?.cancel()
         symbolSpaceTouch?.cancel()
         super.onDetachedFromWindow()
     }
@@ -278,6 +281,9 @@ class KeyboardView @JvmOverloads constructor(
         }
         if (::symbolPanel.isInitialized) renderSymbolKeys()
         if (::emojiEnterKey.isInitialized) emojiEnterKey.text = res.getString(enterLabelRes)
+        if (::emojiDeleteKey.isInitialized) {
+            emojiDeleteKey.contentDescription = res.getString(R.string.kb_backspace)
+        }
         if (::emojiCategoryBar.isInitialized) {
             KeyboardEmoji.categories.forEachIndexed { index, category ->
                 emojiCategoryBar.getChildAt(index)?.contentDescription =
@@ -1200,6 +1206,24 @@ class KeyboardView @JvmOverloads constructor(
         return key
     }
 
+    private fun buildEmojiBackspace(): FrameLayout {
+        val key = FrameLayout(context).apply {
+            setBackgroundResource(R.drawable.key_background)
+            isClickable = true
+            isFocusable = true
+            contentDescription = context.getString(R.string.kb_backspace)
+        }
+        val icon = ImageView(context).apply {
+            setImageResource(R.drawable.ic_backspace)
+            imageTintList = ColorStateList.valueOf(color(R.color.key_text))
+        }
+        key.addView(icon, FrameLayout.LayoutParams(dp(26), dp(24), Gravity.CENTER))
+        val touch = DeleteKeyTouch(allowClear = false)
+        emojiDeleteTouch = touch
+        key.setOnTouchListener(touch)
+        return key
+    }
+
     private fun buildSymbolBottomRow(): LinearLayout {
         val row = LinearLayout(context).apply {
             orientation = HORIZONTAL
@@ -1304,6 +1328,9 @@ class KeyboardView @JvmOverloads constructor(
             },
         )
 
+        emojiDeleteKey = buildEmojiBackspace()
+        bottom.addView(emojiDeleteKey, symbolKeyParams(1.15f))
+
         emojiEnterKey = symbolTextKey(
             context.getString(enterLabelRes),
             textSize = 14f,
@@ -1326,6 +1353,7 @@ class KeyboardView @JvmOverloads constructor(
         emojiCategoryIndex = index.coerceIn(0, KeyboardEmoji.categories.lastIndex)
         val category = KeyboardEmoji.categories[emojiCategoryIndex]
         emojiGrid.removeAllViews()
+        val gridContent = LinearLayout(context).apply { orientation = VERTICAL }
         category.emojis.chunked(8).forEachIndexed { rowIndex, rowEmojis ->
             val row = LinearLayout(context).apply { orientation = HORIZONTAL }
             rowEmojis.forEach { emoji ->
@@ -1347,13 +1375,27 @@ class KeyboardView @JvmOverloads constructor(
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f),
                 )
             }
-            emojiGrid.addView(
+            gridContent.addView(
                 row,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    emojiCellHeight,
+                ).apply {
                     if (rowIndex > 0) topMargin = dp(4)
                 },
             )
         }
+        emojiGrid.addView(
+            ScrollView(context).apply {
+                isVerticalScrollBarEnabled = false
+                overScrollMode = View.OVER_SCROLL_NEVER
+                addView(gridContent)
+            },
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
         for (position in 0 until emojiCategoryBar.childCount) {
             emojiCategoryBar.getChildAt(position).setBackgroundResource(
                 if (position == emojiCategoryIndex) {
@@ -1957,6 +1999,7 @@ class KeyboardView @JvmOverloads constructor(
 
     private fun cancelDeleteRepeat() {
         voiceDeleteTouch?.cancel()
+        emojiDeleteTouch?.cancel()
     }
 
     private fun cancelSpaceRepeat() {
@@ -2225,6 +2268,9 @@ class KeyboardView @JvmOverloads constructor(
 
     private val emojiBottomRowHeight: Int
         get() = dp(if (compact) 36 else 46)
+
+    private val emojiCellHeight: Int
+        get() = dp(if (compact) 38 else 46)
 
     private val voiceActionButtonSize: Int
         get() = dp(if (compact) 36 else 44)

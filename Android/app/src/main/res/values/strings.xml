@@ -114,13 +114,14 @@
     <string name="kb_emoji">Emoji</string>
     <string name="kb_backspace">Backspace</string>
     <string name="emoji_category_smileys">Smileys</string>
-    <string name="emoji_category_gestures">Gestures</string>
-    <string name="emoji_category_hearts">Hearts</string>
+    <string name="emoji_category_people">People</string>
     <string name="emoji_category_animals">Animals</string>
     <string name="emoji_category_food">Food</string>
     <string name="emoji_category_activities">Activities</string>
     <string name="emoji_category_travel">Travel</string>
     <string name="emoji_category_objects">Objects</string>
+    <string name="emoji_category_symbols">Symbols</string>
+    <string name="emoji_category_flags">Flags</string>
     <string name="kb_symbol_page">Switch symbol page</string>
     <string name="key_cancel">Cancel</string>
     <string name="key_lock">Lock</string>
