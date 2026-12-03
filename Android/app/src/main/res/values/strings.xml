@@ -115,10 +115,10 @@
     <string name="kb_backspace">Backspace</string>
     <string name="emoji_category_smileys">Smileys</string>
     <string name="emoji_category_people">People</string>
-    <string name="emoji_category_animals">Animals</string>
-    <string name="emoji_category_food">Food</string>
-    <string name="emoji_category_activities">Activities</string>
-    <string name="emoji_category_travel">Travel</string>
+    <string name="emoji_category_animals">Animals &amp; Nature</string>
+    <string name="emoji_category_food">Food &amp; Drink</string>
+    <string name="emoji_category_activities">Activity</string>
+    <string name="emoji_category_travel">Travel &amp; Places</string>
     <string name="emoji_category_objects">Objects</string>
     <string name="emoji_category_symbols">Symbols</string>
     <string name="emoji_category_flags">Flags</string>

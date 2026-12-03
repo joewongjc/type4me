@@ -8,8 +8,15 @@ import org.junit.Test
 class KeyboardEmojiTest {
 
     @Test
+    fun categoriesMatchEmojipediaOrder() {
+        assertEquals(
+            listOf("😀", "👍", "🐻", "🍔", "⚽", "🚗", "💡", "💕", "🚩"),
+            KeyboardEmoji.categories.map { it.icon },
+        )
+    }
+
+    @Test
     fun categoriesCoverFullEmojiSet() {
-        assertEquals(9, KeyboardEmoji.categories.size)
         val all = mutableListOf<String>()
         KeyboardEmoji.categories.forEach { category ->
             assertTrue(category.icon.isNotEmpty())
@@ -17,8 +24,31 @@ class KeyboardEmojiTest {
             assertTrue(category.emojis.all { it.isNotEmpty() })
             all.addAll(category.emojis)
         }
-        assertTrue("expected a full palette, got ${all.size}", all.size >= 1800)
+        assertEquals(1907, all.size)
         assertEquals(all.size, all.toSet().size)
+    }
+
+    @Test
+    fun smileysDropTheUnsupportedNewFaceAndSymbolsOwnTheHearts() {
+        val smileys = KeyboardEmoji.categories[0]
+        val symbols = KeyboardEmoji.categories[7]
+        assertFalse(smileys.emojis.contains("🫫"))
+        assertEquals("🙂", smileys.emojis[8])
+        assertTrue(symbols.emojis.contains("❤️"))
+        assertFalse(smileys.emojis.contains("❤️"))
+    }
+
+    @Test
+    fun gridRowsAlwaysUseTheConfiguredColumnCount() {
+        for (count in 1..KeyboardEmoji.COLUMNS) {
+            val row = KeyboardEmoji.gridRow(List(count) { "$it" })
+            assertEquals(KeyboardEmoji.COLUMNS, row.size)
+            assertEquals(List(count) { "$it" }, row.take(count))
+            assertTrue(row.drop(count).all { it.isEmpty() })
+        }
+        val fullRow = List(KeyboardEmoji.COLUMNS) { "$it" }
+        assertEquals(fullRow, KeyboardEmoji.gridRow(fullRow))
+        assertTrue(KeyboardEmoji.gridRow(emptyList()).isEmpty())
     }
 
     @Test

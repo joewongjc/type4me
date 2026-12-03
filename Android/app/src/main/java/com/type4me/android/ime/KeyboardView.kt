@@ -123,6 +123,7 @@ class KeyboardView @JvmOverloads constructor(
     private lateinit var emojiEnterKey: TextView
     private lateinit var emojiDeleteKey: FrameLayout
     private var emojiCategoryIndex = 0
+    private val emojiGlyphSupport = mutableMapOf<String, Boolean>()
 
     private var availableModes: List<ModeDefinition> = listOf(ModeDefinition.builtIn(Mode.QUICK))
     private var selectedMode = ModeDefinition.builtIn(Mode.QUICK)
@@ -1354,37 +1355,44 @@ class KeyboardView @JvmOverloads constructor(
         val category = KeyboardEmoji.categories[emojiCategoryIndex]
         emojiGrid.removeAllViews()
         val gridContent = LinearLayout(context).apply { orientation = VERTICAL }
-        category.emojis.chunked(8).forEachIndexed { rowIndex, rowEmojis ->
-            val row = LinearLayout(context).apply { orientation = HORIZONTAL }
-            rowEmojis.forEach { emoji ->
-                val cell = TextView(context).apply {
-                    text = emoji
-                    textSize = 23f
-                    gravity = Gravity.CENTER
-                    includeFontPadding = false
-                    setBackgroundResource(R.drawable.emoji_cell_background)
-                    isClickable = true
-                    contentDescription = emoji
-                    setOnClickListener {
-                        tapFeedback()
-                        listener?.onText(emoji)
+        category.emojis
+            .filter(::emojiStartsWithGlyph)
+            .chunked(KeyboardEmoji.COLUMNS)
+            .forEachIndexed { rowIndex, rowEmojis ->
+                val row = LinearLayout(context).apply { orientation = HORIZONTAL }
+                KeyboardEmoji.gridRow(rowEmojis).forEach { emoji ->
+                    val cell = if (emoji.isEmpty()) {
+                        View(context)
+                    } else {
+                        TextView(context).apply {
+                            text = emoji
+                            textSize = 23f
+                            gravity = Gravity.CENTER
+                            includeFontPadding = false
+                            setBackgroundResource(R.drawable.emoji_cell_background)
+                            isClickable = true
+                            contentDescription = emoji
+                            setOnClickListener {
+                                tapFeedback()
+                                listener?.onText(emoji)
+                            }
+                        }
                     }
+                    row.addView(
+                        cell,
+                        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f),
+                    )
                 }
-                row.addView(
-                    cell,
-                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f),
+                gridContent.addView(
+                    row,
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        emojiCellHeight,
+                    ).apply {
+                        if (rowIndex > 0) topMargin = dp(4)
+                    },
                 )
             }
-            gridContent.addView(
-                row,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    emojiCellHeight,
-                ).apply {
-                    if (rowIndex > 0) topMargin = dp(4)
-                },
-            )
-        }
         emojiGrid.addView(
             ScrollView(context).apply {
                 isVerticalScrollBarEnabled = false
@@ -1411,6 +1419,19 @@ class KeyboardView @JvmOverloads constructor(
             emojiCategoryScroll.smoothScrollTo(centered.coerceAtLeast(0), 0)
         }
     }
+
+    private fun emojiStartsWithGlyph(emoji: String): Boolean =
+        emojiGlyphSupport.getOrPut(emoji) {
+            try {
+                val paint = android.text.TextPaint().apply {
+                    typeface = regularTypeface
+                    textSize = 64f
+                }
+                paint.hasGlyph(emoji)
+            } catch (_: Exception) {
+                false
+            }
+        }
 
     private fun buildBackKey(): View {
         val key = FrameLayout(context).apply {
