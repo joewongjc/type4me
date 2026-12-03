@@ -9,12 +9,14 @@ final class AssemblyAIASRConfigTests: XCTestCase {
         ]))
 
         XCTAssertEqual(config.model, AssemblyAIASRConfig.defaultModel)
-        XCTAssertEqual(config.model, "universal-3-6-pro")
+        XCTAssertEqual(config.model, "assemblyai-stt-3-7-realtime")
         XCTAssertTrue(config.isValid)
     }
 
-    func testSupportedModelsExposeUniversal36ProFirst() {
-        XCTAssertEqual(AssemblyAIASRConfig.supportedModels.first, "universal-3-6-pro")
+    func testSupportedModelsExposeAssemblyAI37RealtimeFirst() {
+        XCTAssertEqual(AssemblyAIASRConfig.supportedModels.first, "assemblyai-stt-3-7-realtime")
+        XCTAssertTrue(AssemblyAIASRConfig.supportedModels.contains("assemblyai-stt-3-7-realtime-agent"))
+        XCTAssertTrue(AssemblyAIASRConfig.supportedModels.contains("universal-3-6-pro"))
         XCTAssertTrue(AssemblyAIASRConfig.supportedModels.contains("u3-rt-pro"))
         XCTAssertTrue(AssemblyAIASRConfig.supportedModels.contains("universal-streaming-multilingual"))
     }

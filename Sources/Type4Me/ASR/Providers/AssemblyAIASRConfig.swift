@@ -4,8 +4,10 @@ struct AssemblyAIASRConfig: ASRProviderConfig, Sendable {
 
     static let provider = ASRProvider.assemblyai
     static let displayName = "AssemblyAI"
-    static let defaultModel = "universal-3-6-pro"
+    static let defaultModel = "assemblyai-stt-3-7-realtime"
     static let supportedModels = [
+        "assemblyai-stt-3-7-realtime",
+        "assemblyai-stt-3-7-realtime-agent",
         "universal-3-6-pro",
         "universal-3-6",
         "universal-3-5-pro",
