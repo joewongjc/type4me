@@ -15,6 +15,7 @@ struct RecordingTarget: Identifiable {
     let initialKeyCode: Int?
     let initialModifiers: UInt64?
     let initialStyle: ProcessingMode.HotkeyStyle
+    var initialReleaseAllKeys = false
     var isManualInput = false
 }
 
@@ -210,10 +211,13 @@ enum ModeHotkeyEditing {
         keyCode code: Int,
         modifiers mods: UInt64?,
         style: ProcessingMode.HotkeyStyle,
+        releaseAllKeys: Bool = false,
         to modes: inout [ProcessingMode],
         for target: RecordingTarget
     ) {
         let style = ProcessingMode.HotkeyStyle.isAvailable(style, forKeyCode: code, modifiers: mods) ? style : .toggle
+        let releaseAllKeys = releaseAllKeys && style == .hold
+            && ModeBinding.supportsReleaseAllKeys(keyCode: code, modifiers: mods)
         removeConflictingBindings(
             keyCode: code, modifiers: mods, from: &modes, excludingModeID: target.modeId
         )
@@ -223,9 +227,10 @@ enum ModeHotkeyEditing {
                 modes[idx].hotkeyBindings[bIdx].keyCode = code
                 modes[idx].hotkeyBindings[bIdx].modifiers = mods
                 modes[idx].hotkeyBindings[bIdx].style = style
+                modes[idx].hotkeyBindings[bIdx].releaseAllKeys = releaseAllKeys
             } else {
                 modes[idx].hotkeyBindings.append(
-                    HotkeyBinding(keyCode: code, modifiers: mods, style: style)
+                    HotkeyBinding(keyCode: code, modifiers: mods, style: style, releaseAllKeys: releaseAllKeys)
                 )
             }
         }
