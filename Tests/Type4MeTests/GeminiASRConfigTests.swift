@@ -79,10 +79,41 @@ final class GeminiASRConfigTests: XCTestCase {
 
     func testInit_usesDefaultModelWhenMissingOrBlank() throws {
         let missing = try XCTUnwrap(GeminiASRConfig(credentials: ["apiKey": "k"]))
-        XCTAssertEqual(missing.model, "gemini-3.5-transcribe-live")
+        XCTAssertEqual(missing.model, "gemini-transcribe-live-1")
+        XCTAssertEqual(missing.batchModel, "gemini-transcribe-1")
 
-        let blank = try XCTUnwrap(GeminiASRConfig(credentials: ["apiKey": "k", "model": "  \n "]))
-        XCTAssertEqual(blank.model, "gemini-3.5-transcribe-live")
+        let blank = try XCTUnwrap(GeminiASRConfig(credentials: [
+            "apiKey": "k",
+            "model": "  \n ",
+            "batchModel": " \t "
+        ]))
+        XCTAssertEqual(blank.model, "gemini-transcribe-live-1")
+        XCTAssertEqual(blank.batchModel, "gemini-transcribe-1")
+    }
+
+    func testSupportedModels_listTranscribe1FirstAndRetainLegacy() {
+        XCTAssertEqual(
+            GeminiASRConfig.supportedModels.map(\.id),
+            ["gemini-transcribe-live-1", "gemini-3.5-transcribe-live"]
+        )
+        XCTAssertEqual(
+            GeminiASRConfig.supportedBatchModels.map(\.id),
+            ["gemini-transcribe-1", "gemini-3.5-transcribe"]
+        )
+    }
+
+    func testInit_preservesSavedLegacyModelsWithoutMigration() throws {
+        let config = try XCTUnwrap(GeminiASRConfig(credentials: [
+            "apiKey": "k",
+            "model": "gemini-3.5-transcribe-live",
+            "batchModel": "gemini-3.5-transcribe",
+        ]))
+        XCTAssertEqual(config.model, "gemini-3.5-transcribe-live")
+        XCTAssertEqual(config.batchModel, "gemini-3.5-transcribe")
+
+        let roundTripped = config.toCredentials()
+        XCTAssertEqual(roundTripped["model"], "gemini-3.5-transcribe-live")
+        XCTAssertEqual(roundTripped["batchModel"], "gemini-3.5-transcribe")
     }
 
     func testInit_acceptsExplicitModel() throws {
@@ -103,6 +134,18 @@ final class GeminiASRConfigTests: XCTestCase {
         XCTAssertEqual(
             field.options.map(\.value),
             GeminiASRConfig.supportedModels.map(\.id)
+        )
+    }
+
+    func testCredentialFields_exposeBatchModelPickerWithCustomInput() throws {
+        let field = try XCTUnwrap(GeminiASRConfig.credentialFields.first { $0.key == "batchModel" })
+        XCTAssertFalse(field.isSecure)
+        XCTAssertTrue(field.isOptional)
+        XCTAssertTrue(field.allowCustomInput)
+        XCTAssertEqual(field.defaultValue, GeminiASRConfig.defaultBatchModel)
+        XCTAssertEqual(
+            field.options.map(\.value),
+            GeminiASRConfig.supportedBatchModels.map(\.id)
         )
     }
 

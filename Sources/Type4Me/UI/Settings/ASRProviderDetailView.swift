@@ -131,8 +131,11 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
                 (L("API Key", "API Key"), L("获取", "get"), URL(string: "https://elevenlabs.io/app/settings/api-keys")!),
             ]
         case .gemini:
+            let docsURL = draftRecognitionMode == .batch
+                ? "https://ai.google.dev/gemini-api/docs/speech-to-text"
+                : "https://ai.google.dev/gemini-api/docs/live-api/live-transcribe"
             return [
-                (L("官方文档", "Docs"), L("查看", "view"), URL(string: "https://ai.google.dev/gemini-api/docs/live-api/live-transcribe")!),
+                (L("官方文档", "Docs"), L("查看", "view"), URL(string: docsURL)!),
                 ("API Key", L("获取", "get"), URL(string: "https://aistudio.google.com/app/apikey")!),
                 (L("定价与限制", "Pricing & Limits"), L("查看", "view"), URL(string: "https://ai.google.dev/gemini-api/docs/pricing")!),
             ]

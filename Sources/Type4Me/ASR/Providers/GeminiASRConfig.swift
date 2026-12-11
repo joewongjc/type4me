@@ -13,13 +13,15 @@ struct GeminiASRConfig: ASRRecognitionModeConfigurable, Sendable {
     /// Models exposed under the Gemini provider. Add new entries here as Google
     /// ships more transcription models; the provider itself stays "Gemini".
     static let supportedModels: [(id: String, label: String)] = [
+        ("gemini-transcribe-live-1", "Gemini Transcribe Live 1"),
         ("gemini-3.5-transcribe-live", "Gemini 3.5 Transcribe (Live)"),
     ]
-    static let defaultModel = "gemini-3.5-transcribe-live"
+    static let defaultModel = "gemini-transcribe-live-1"
     static let supportedBatchModels: [(id: String, label: String)] = [
+        ("gemini-transcribe-1", "Gemini Transcribe 1"),
         ("gemini-3.5-transcribe", "Gemini 3.5 Transcribe"),
     ]
-    static let defaultBatchModel = "gemini-3.5-transcribe"
+    static let defaultBatchModel = "gemini-transcribe-1"
 
     static let webSocketBaseURL = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 
