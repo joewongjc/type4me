@@ -264,21 +264,24 @@ struct HotkeyBinding: Codable, Identifiable, Equatable, Hashable {
     var keyCode: Int
     var modifiers: UInt64?
     var style: ProcessingMode.HotkeyStyle
+    var releaseAllKeys: Bool
 
     init(
         id: UUID = UUID(),
         keyCode: Int,
         modifiers: UInt64? = nil,
-        style: ProcessingMode.HotkeyStyle? = nil
+        style: ProcessingMode.HotkeyStyle? = nil,
+        releaseAllKeys: Bool = false
     ) {
         self.id = id
         self.keyCode = keyCode
         self.modifiers = modifiers
         self.style = style ?? ProcessingMode.defaultHotkeyStyle
+        self.releaseAllKeys = releaseAllKeys
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, keyCode, modifiers, style, doubleTap
+        case id, keyCode, modifiers, style, doubleTap, releaseAllKeys
     }
 
     /// Double-tap is persisted as `style: "toggle"` plus `doubleTap: true`.
@@ -292,6 +295,7 @@ struct HotkeyBinding: Codable, Identifiable, Equatable, Hashable {
         let decodedStyle = try container.decode(ProcessingMode.HotkeyStyle.self, forKey: .style)
         let doubleTap = try container.decodeIfPresent(Bool.self, forKey: .doubleTap) ?? false
         style = doubleTap ? .doubleTap : decodedStyle
+        releaseAllKeys = try container.decodeIfPresent(Bool.self, forKey: .releaseAllKeys) ?? false
     }
 
     func encode(to encoder: Encoder) throws {
@@ -302,6 +306,9 @@ struct HotkeyBinding: Codable, Identifiable, Equatable, Hashable {
         try container.encode(style == .doubleTap ? .toggle : style, forKey: .style)
         if style == .doubleTap {
             try container.encode(true, forKey: .doubleTap)
+        }
+        if releaseAllKeys {
+            try container.encode(true, forKey: .releaseAllKeys)
         }
     }
 }

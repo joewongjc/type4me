@@ -35,7 +35,7 @@ struct ManualInputSettingsSection: View, SettingsCardHelpers {
                 checkConflict: ModeHotkeyEditing.makeConflictCheck(in: modes, target: target),
                 checkDuplicateInMode: ModeHotkeyEditing.makeDuplicateCheck(in: modes, target: target),
                 checkPrefixConflict: ModeHotkeyEditing.makePrefixConflictCheck(in: modes, target: target),
-                onConfirm: { code, mods, _ in
+                onConfirm: { code, mods, _, _ in
                     guard ModeHotkeyEditing.makeReservedConflictCheck(for: target)(code, mods) == nil else { return }
                     var updatedModes = ModeStorage().load()
                     let transferred = ModeHotkeyEditing.removeConflictingBindings(

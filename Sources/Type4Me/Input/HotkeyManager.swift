@@ -24,6 +24,7 @@ struct ModeBinding: Sendable {
     let keyCode: CGKeyCode
     let modifiers: CGEventFlags  // .maskCommand etc. Use [] for no modifiers
     let style: HotkeyStyle
+    let releaseAllKeys: Bool
     let onStart: @Sendable () -> Void
     let onStop: @Sendable () -> Void
     let onAbort: @Sendable () -> Void
@@ -35,6 +36,7 @@ struct ModeBinding: Sendable {
         keyCode: CGKeyCode,
         modifiers: CGEventFlags,
         style: HotkeyStyle,
+        releaseAllKeys: Bool = false,
         onStart: @escaping @Sendable () -> Void,
         onStop: @escaping @Sendable () -> Void,
         onAbort: (@Sendable () -> Void)? = nil,
@@ -47,6 +49,8 @@ struct ModeBinding: Sendable {
         // A double-tap saved on anything but a single modifier runs as toggle.
         self.style = HotkeyStyle.isAvailable(style, forKeyCode: Int(keyCode), modifiers: modifiers.rawValue)
             ? style : .toggle
+        self.releaseAllKeys = releaseAllKeys && self.style == .hold
+            && Self.supportsReleaseAllKeys(keyCode: Int(keyCode), modifiers: modifiers.rawValue)
         self.onStart = onStart
         self.onStop = onStop
         self.onAbort = onAbort ?? { @Sendable in }
@@ -59,6 +63,7 @@ struct ModeBinding: Sendable {
         keyCode: CGKeyCode,
         modifiers: CGEventFlags,
         style: HotkeyStyle,
+        releaseAllKeys: Bool = false,
         onStart: @escaping @Sendable () -> Void,
         onStop: @escaping @Sendable () -> Void,
         onAbort: (@Sendable () -> Void)? = nil,
@@ -70,6 +75,7 @@ struct ModeBinding: Sendable {
             keyCode: keyCode,
             modifiers: modifiers,
             style: style,
+            releaseAllKeys: releaseAllKeys,
             onStart: onStart,
             onStop: onStop,
             onAbort: onAbort,
@@ -272,6 +278,14 @@ struct ModeBinding: Sendable {
         return fullModifierFlags(keyCode: keyCode, modifiers: modifiers) == ownFlag
     }
 
+    static func supportsReleaseAllKeys(keyCode: Int, modifiers: UInt64?) -> Bool {
+        guard !isMouseKeyCode(keyCode), !isMediaKeyCode(keyCode) else { return false }
+        if isModifierKeyCode(keyCode) {
+            return !isSingleModifierHotkey(keyCode: keyCode, modifiers: modifiers)
+        }
+        return !normalizedModifierFlags(CGEventFlags(rawValue: modifiers ?? 0), forKeyCode: keyCode).isEmpty
+    }
+
     static func modifierBindingIsPrefix(
         modifierKeyCode: Int,
         modifierModifiers: UInt64?,
@@ -364,6 +378,43 @@ final class HotkeyManager: NSObject {
     /// (stop) from cross-mode (switch) presses.
     private var activeRecordingModeId: UUID?
     private var activeRecordingOwner: HotkeyOwner?
+    private var releaseAllHold: ReleaseAllHold?
+
+    /// Keeps the keys from the original press. Device flags identify the actual
+    /// left/right modifiers whenever available, so unrelated keys cannot extend the hold.
+    private struct ReleaseAllHold {
+        let modifierKeys: Set<Int>
+        let unsidedModifiers: CGEventFlags
+        var regularKeyIsDown: Bool
+
+        init(binding: ModeBinding, heldModifiers: Set<Int>) {
+            let primaryModifier = ModeBinding.modifierEventFlag(for: Int(binding.keyCode))
+            var remaining = ModeBinding.normalizedModifierFlags(binding.modifiers, forKeyCode: Int(binding.keyCode))
+            var keys: Set<Int> = []
+            if let primaryModifier {
+                keys.insert(Int(binding.keyCode))
+                remaining.remove(primaryModifier)
+            }
+            for key in heldModifiers {
+                guard let flag = ModeBinding.modifierEventFlag(for: key), remaining.contains(flag) else { continue }
+                keys.insert(key)
+            }
+            for key in keys {
+                if let flag = ModeBinding.modifierEventFlag(for: key) {
+                    remaining.remove(flag)
+                }
+            }
+            modifierKeys = keys
+            unsidedModifiers = remaining
+            regularKeyIsDown = primaryModifier == nil
+        }
+
+        func hasKeysDown(modifierFlags: CGEventFlags) -> Bool {
+            regularKeyIsDown
+                || !unsidedModifiers.intersection(modifierFlags).isEmpty
+                || modifierKeys.contains { ModeBinding.isModifierPressed(keyCode: $0, flags: modifierFlags) }
+        }
+    }
     var onBusyConflict: (() -> Void)?
     /// An open typed composer consumes mode presses without starting audio.
     var onManualModePress: ((UUID) -> Bool)?
@@ -854,6 +905,19 @@ final class HotkeyManager: NSObject {
             // otherwise abort a recording started by a modifier-only hold.
             guard enabled else { return Unmanaged.passUnretained(event) }
         }
+        // A regular key's release still belongs to the recording after its
+        // modifiers change, so handle it before matching the original chord.
+        if type == .keyDown || type == .keyUp,
+           var hold = releaseAllHold, let binding = activeRecordingBinding(),
+           binding.keyCode == keyCode, !isModifierKeyCode(keyCode) {
+            hold.regularKeyIsDown = type == .keyDown
+            releaseAllHold = hold
+            if !hold.hasKeysDown(modifierFlags: event.flags) {
+                handleHoldRelease(binding: binding)
+            }
+            return nil
+        }
+
         if type == .keyDown {
             let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
             if !isModifierKeyCode(keyCode) {
@@ -899,7 +963,12 @@ final class HotkeyManager: NSObject {
                 if type == .keyDown {
                     let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat)
                     if isRepeat != 0 { return nil }
-                    handleBindingEvent(binding: binding, pressed: true)
+                    let heldModifiers = ModeBinding.modifierKeyCodes(
+                        forRawFlags: event.flags.rawValue, standardFlags: currentMods
+                    ).union(heldModifierKeyCodes.filter {
+                        ModeBinding.isModifierPressed(keyCode: $0, flags: event.flags)
+                    })
+                    handleHoldPress(binding: binding, heldModifiers: heldModifiers)
                 } else if type == .keyUp {
                     handleBindingEvent(binding: binding, pressed: false)
                 }
@@ -993,7 +1062,7 @@ final class HotkeyManager: NSObject {
     }
 
     /// A hold binding went down.
-    private func handleHoldPress(binding: ModeBinding) {
+    private func handleHoldPress(binding: ModeBinding, heldModifiers: Set<Int> = []) {
         if case .mode(let id) = binding.owner, onManualModePress?(id) == true { return }
         if isProcessing {
             binding.onBusyConflict?() ?? onBusyConflict?()
@@ -1023,9 +1092,7 @@ final class HotkeyManager: NSObject {
         }
 
         // Idle: begin hold recording.
-        holdState[bindingId] = true
-        startSafetyTimer(for: binding)
-        startRecording(with: binding)
+        startHoldRecording(with: binding, heldModifiers: heldModifiers)
     }
 
     /// A hold binding was released.
@@ -1045,6 +1112,15 @@ final class HotkeyManager: NSObject {
     }
 
     // MARK: - Active recording lifecycle
+
+    private func startHoldRecording(with binding: ModeBinding, heldModifiers: Set<Int>) {
+        holdState[binding.bindingId] = true
+        if binding.releaseAllKeys {
+            releaseAllHold = ReleaseAllHold(binding: binding, heldModifiers: heldModifiers)
+        }
+        startSafetyTimer(for: binding)
+        startRecording(with: binding)
+    }
 
     private func startRecording(with binding: ModeBinding) {
         activeRecordingBindingId = binding.bindingId
@@ -1093,6 +1169,7 @@ final class HotkeyManager: NSObject {
         activeRecordingBindingId = nil
         activeRecordingModeId = nil
         activeRecordingOwner = nil
+        releaseAllHold = nil
     }
 
     private func activeRecordingBinding() -> ModeBinding? {
@@ -1243,6 +1320,23 @@ final class HotkeyManager: NSObject {
         // Double-tap bindings let every tap reach the system: a single tap of the
         // modifier keeps its normal behavior, and press/release stay balanced.
         let shouldSwallow = matched.map { $0.style != .doubleTap } ?? false
+        let isBuilding = !previous.isEmpty && current != previous && !current.isStrictSubset(of: previous)
+
+        if let hold = releaseAllHold, let binding = activeRecordingBinding() {
+            let flags = CGEventFlags(rawValue: rawFlags ?? currentFlags.rawValue)
+            if !hold.hasKeysDown(modifierFlags: flags) {
+                gestureState = current.isEmpty ? .idle : .settling
+                handleHoldRelease(binding: binding)
+                return false
+            }
+
+            // Let the existing transition arm a registered, longer shortcut
+            // when the user adds keys while still holding the original combination.
+            guard case .activeHold(_, let expected) = gestureState,
+                  isBuilding, expected.isSubset(of: previous),
+                  expected.isStrictSubset(of: current), matched != nil
+            else { return matched?.bindingId == binding.bindingId && shouldSwallow }
+        }
 
         if current.isEmpty {
             cancelCandidateTimer()
@@ -1283,8 +1377,6 @@ final class HotkeyManager: NSObject {
         if gestureState == .settling {
             return false
         }
-
-        let isBuilding = !previous.isEmpty && current != previous && !current.isStrictSubset(of: previous)
 
         switch gestureState {
         case .idle:
@@ -1425,9 +1517,7 @@ final class HotkeyManager: NSObject {
 
         cancelCandidateTimer()
         gestureState = .activeHold(bindingId: bindingId, expected: expected)
-        holdState[bindingId] = true
-        startSafetyTimer(for: binding)
-        startRecording(with: binding)
+        startHoldRecording(with: binding, heldModifiers: heldModifierKeyCodes)
     }
 
     private func cancelCandidateTimer() {
@@ -1582,7 +1672,12 @@ final class HotkeyManager: NSObject {
             if binding.isMouseButton || binding.isMediaKey { continue }
 
             let stillDown: Bool
-            if isModifierKeyCode(binding.keyCode) {
+            if var hold = releaseAllHold, activeRecordingBindingId == id {
+                hold.regularKeyIsDown = !isModifierKeyCode(binding.keyCode)
+                    && CGEventSource.keyState(.combinedSessionState, key: binding.keyCode)
+                releaseAllHold = hold
+                stillDown = hold.hasKeysDown(modifierFlags: currentFlags)
+            } else if isModifierKeyCode(binding.keyCode) {
                 stillDown = isModifierPressed(keyCode: binding.keyCode, flags: currentFlags)
             } else {
                 stillDown = CGEventSource.keyState(.combinedSessionState, key: binding.keyCode)

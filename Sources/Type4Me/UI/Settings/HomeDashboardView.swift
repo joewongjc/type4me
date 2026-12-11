@@ -71,10 +71,10 @@ struct HomeDashboardView: View {
                 checkConflict: ModeHotkeyEditing.makeConflictCheck(in: modes, target: target),
                 checkDuplicateInMode: ModeHotkeyEditing.makeDuplicateCheck(in: modes, target: target),
                 checkPrefixConflict: ModeHotkeyEditing.makePrefixConflictCheck(in: modes, target: target),
-                onConfirm: { code, mods, style in
+                onConfirm: { code, mods, style, releaseAllKeys in
                     ModeHotkeyEditing.applyBinding(
                         keyCode: code, modifiers: mods, style: style,
-                        to: &modes, for: target
+                        releaseAllKeys: releaseAllKeys, to: &modes, for: target
                     )
                     persistHomeModes()
                     recordingTarget = nil
@@ -386,7 +386,8 @@ struct HomeDashboardView: View {
             editingBindingId: binding.id,
             initialKeyCode: binding.keyCode,
             initialModifiers: binding.modifiers,
-            initialStyle: binding.style
+            initialStyle: binding.style,
+            initialReleaseAllKeys: binding.releaseAllKeys
         )
     }
 
