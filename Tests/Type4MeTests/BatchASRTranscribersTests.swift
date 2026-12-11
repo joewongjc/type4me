@@ -126,7 +126,7 @@ final class BatchASRTranscribersTests: XCTestCase {
 
         XCTAssertEqual(
             request.url?.absoluteString,
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-transcribe:generateContent"
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-transcribe-1:generateContent"
         )
         XCTAssertEqual(request.value(forHTTPHeaderField: "x-goog-api-key"), "g-key")
         XCTAssertFalse(request.url?.absoluteString.contains("g-key") ?? true, "API key must not be in the URL")
@@ -142,6 +142,23 @@ final class BatchASRTranscribersTests: XCTestCase {
         let part = try XCTUnwrap((content["parts"] as? [[String: Any]])?.first)
         let inline = try XCTUnwrap(part["inlineData"] as? [String: Any])
         XCTAssertEqual(inline["mimeType"] as? String, "audio/wav")
+    }
+
+    func testGemini_explicitLegacyBatchModelTargetsConfiguredEndpoint() throws {
+        let config = try XCTUnwrap(GeminiASRConfig(credentials: [
+            "apiKey": "g-key",
+            "recognitionMode": "batch",
+            "batchModel": "gemini-3.5-transcribe",
+        ]))
+        let request = try GeminiBatchTranscriber().makeRequest(
+            pcmData: pcm,
+            config: config,
+            options: ASRRequestOptions()
+        )
+        XCTAssertEqual(
+            request.url?.absoluteString,
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-transcribe:generateContent"
+        )
     }
 
     func testGemini_autoLanguageOmitsLanguageCodes() throws {

@@ -30,7 +30,7 @@ final class GeminiTranscribeProtocolTests: XCTestCase {
         let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(setupJSON.utf8)) as? [String: Any])
         let setup = try XCTUnwrap(root["setup"] as? [String: Any])
 
-        XCTAssertEqual(setup["model"] as? String, "models/gemini-3.5-transcribe-live")
+        XCTAssertEqual(setup["model"] as? String, "models/gemini-transcribe-live-1")
 
         let genConfig = try XCTUnwrap(setup["generationConfig"] as? [String: Any])
         XCTAssertEqual(genConfig["responseModalities"] as? [String], ["TEXT"])
@@ -281,10 +281,18 @@ final class GeminiTranscribeProtocolTests: XCTestCase {
 
     func testQualifiedModelName_normalizesUserInput() {
         XCTAssertEqual(
+            GeminiTranscribeProtocol.qualifiedModelName("gemini-transcribe-live-1"),
+            "models/gemini-transcribe-live-1"
+        )
+        // Users may paste the fully qualified name; it must not be doubled up.
+        XCTAssertEqual(
+            GeminiTranscribeProtocol.qualifiedModelName("models/gemini-transcribe-live-1"),
+            "models/gemini-transcribe-live-1"
+        )
+        XCTAssertEqual(
             GeminiTranscribeProtocol.qualifiedModelName("gemini-3.5-transcribe-live"),
             "models/gemini-3.5-transcribe-live"
         )
-        // Users may paste the fully qualified name; it must not be doubled up.
         XCTAssertEqual(
             GeminiTranscribeProtocol.qualifiedModelName("models/gemini-3.5-transcribe-live"),
             "models/gemini-3.5-transcribe-live"

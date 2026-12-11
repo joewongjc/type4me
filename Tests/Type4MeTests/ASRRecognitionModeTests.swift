@@ -95,8 +95,12 @@ final class ASRRecognitionModeTests: XCTestCase {
             "ElevenLabs · scribe_v2"
         )
         XCTAssertEqual(
+            label(.gemini, GeminiASRConfig.self, ["apiKey": "k"]),
+            "Gemini · gemini-transcribe-live-1"
+        )
+        XCTAssertEqual(
             label(.gemini, GeminiASRConfig.self, ["apiKey": "k", "recognitionMode": "batch"]),
-            "Gemini · gemini-3.5-transcribe"
+            "Gemini · gemini-transcribe-1"
         )
         XCTAssertEqual(
             label(.stepfun, StepFunASRConfig.self, ["apiKey": "k", "recognitionMode": "batch"]),
