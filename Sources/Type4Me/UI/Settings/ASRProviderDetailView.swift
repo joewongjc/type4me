@@ -202,6 +202,16 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
                 (L("接入文档", "Setup guide"), L("查看", "view"), stepFunRealtimeDocsURL),
                 ("API Key", L("获取", "get"), stepFunPlatformURL.appendingPathComponent("interface-key")),
             ]
+        case .deepseek:
+            let docsURL = L(
+                "https://api-docs.deepseek.com/zh-cn/guides/asr/",
+                "https://api-docs.deepseek.com/guides/asr/"
+            )
+            return [
+                ("API Key", L("获取", "get"), URL(string: "https://platform.deepseek.com/api_keys")!),
+                (L("文档", "Docs"), L("查看", "view"), URL(string: docsURL)!),
+                (L("定价", "Pricing"), L("查看", "view"), URL(string: docsURL + "#billing")!),
+            ]
         case .mimo:
             return [
                 (L("接入文档", "Setup guide"), L("查看", "view"), URL(string: "https://mimo.mi.com/docs/zh-CN/api/audio/Speech-Recognition")!),
@@ -283,6 +293,11 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
             return L(
                 "实时流式识别使用开放平台按量付费 API Key；可选择中国站或全球站，使用 StepAudio 2.5 流式模型。",
                 "Real-time streaming recognition uses a standard pay-as-you-go API key. Choose the China or Global site; uses StepAudio 2.5 streaming model."
+            )
+        case .deepseek:
+            return L(
+                "结束录音后提交完整音频，不支持边说边出字。自动识别中、粤、英、日、韩等 21 种语言，单次录音最长 2 分钟（最大 8 MiB），暂不支持热词参数。",
+                "Submits the complete recording when you stop; live transcription is not supported. Automatically detects 21 languages (including Mandarin, Cantonese, English, Japanese, and Korean), up to 2 minutes (8 MiB) per recording. Hotwords are not supported."
             )
         case .mimo:
             return L(

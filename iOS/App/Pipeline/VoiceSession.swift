@@ -60,6 +60,7 @@ final class VoiceSession: ObservableObject {
         var correction: CorrectionRequest?
         var pumpTask: Task<Void, Never>?
         var eventsTask: Task<Void, Never>?
+        var maxDurationTask: Task<Void, Never>?
 
         init(requestID: UUID, mode: DictationMode) {
             self.requestID = requestID
@@ -320,6 +321,18 @@ final class VoiceSession: ObservableObject {
             liveText = L("录音中 · 松手后识别", "Recording · text when you let go")
             state.liveText = liveText
         }
+        if let limit = variant.maxRecordingDuration?(config) {
+            run.maxDurationTask = Task { [weak self, weak run] in
+                try? await Task.sleep(for: .seconds(limit))
+                guard !Task.isCancelled, let self, let run else { return }
+                guard self.current === run, self.status == .recording else { return }
+                self.log.add(L(
+                    "已达最大录音时长（\(Int(limit)) 秒），自动结束录音",
+                    "Reached the \(Int(limit))s recording limit; stopping automatically"
+                ))
+                self.finishDictation(run)
+            }
+        }
         run.pumpTask = Task { [weak self] in
             do {
                 try await client.connect(config: config, options: options)
@@ -352,8 +365,14 @@ final class VoiceSession: ObservableObject {
                 switch event {
                 case .transcript(let transcript):
                     let text = transcript.displayText
-                    // Blank interim frames would flash the live text empty.
-                    if !text.isEmpty { run.transcript = text }
+                    guard !ASRRecognitionMode.isBatchRecordingPlaceholder(text) else {
+                        break
+                    }
+                    // Blank interim frames would flash the live text empty; a final
+                    // empty batch result clears any earlier provisional text.
+                    if !text.isEmpty || (!run.isStreaming && transcript.isFinal) {
+                        run.transcript = text
+                    }
                     run.latestIsFinal = transcript.isFinal
                     if self.current === run, !text.isEmpty {
                         self.liveText = text
@@ -380,6 +399,9 @@ final class VoiceSession: ObservableObject {
     }
 
     private func finishDictation(_ run: Run) {
+        guard current === run, status == .recording else { return }
+        run.maxDurationTask?.cancel()
+        run.maxDurationTask = nil
         let tail = microphone.endForwarding()
         if !tail.isEmpty { run.chunks?.yield(tail) }
         run.chunks?.finish()
@@ -409,7 +431,8 @@ final class VoiceSession: ObservableObject {
     private func complete(_ run: Run) async {
         guard current === run else { return }
         await run.client?.disconnect()
-        let raw = run.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveTranscript = (!run.isStreaming && !run.latestIsFinal) ? "" : run.transcript
+        let raw = effectiveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if raw.isEmpty {
             let message = run.asrError ?? L("没有听到内容", "Didn't hear anything")
@@ -553,6 +576,8 @@ final class VoiceSession: ObservableObject {
     private func cancelCurrent(reason: String?) {
         guard let run = current else { return }
         _ = microphone.endForwarding()
+        run.maxDurationTask?.cancel()
+        run.maxDurationTask = nil
         run.chunks?.finish()
         run.pumpTask?.cancel()
         run.eventsTask?.cancel()

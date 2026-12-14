@@ -84,6 +84,7 @@ final class ModelSettingsTabTests: XCTestCase {
     func testProviderIcons() {
         XCTAssertEqual(ModelSettingsHelpers.icon(for: ASRProvider.apple), "apple.logo")
         XCTAssertEqual(ModelSettingsHelpers.icon(for: ASRProvider.volcano), "flame.fill")
+        XCTAssertEqual(ModelSettingsHelpers.icon(for: ASRProvider.deepseek), "brain.fill")
         XCTAssertEqual(ModelSettingsHelpers.icon(for: LLMProvider.doubao), "sparkles")
         XCTAssertEqual(ModelSettingsHelpers.icon(for: LLMProvider.deepseek), "brain.fill")
     }

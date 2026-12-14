@@ -291,6 +291,155 @@ final class BatchASRTranscribersTests: XCTestCase {
         XCTAssertEqual(fields.last?.name, "file")
     }
 
+    // MARK: - DeepSeek
+
+    func testDeepSeekConfig_validatesAPIKeyAndOptionalEndpointOverride() {
+        XCTAssertNil(DeepSeekASRConfig(credentials: [:]))
+        XCTAssertNil(DeepSeekASRConfig(credentials: ["apiKey": "   \n\t "]))
+
+        let config = DeepSeekASRConfig(credentials: ["apiKey": "  sk-ds-test  "])
+        XCTAssertNotNil(config)
+        XCTAssertEqual(config?.apiKey, "sk-ds-test")
+        XCTAssertEqual(config?.endpointURL?.absoluteString, "https://api.deepseek.com/v1/tools/asr")
+        XCTAssertEqual(config?.toCredentials(), ["apiKey": "sk-ds-test"])
+        XCTAssertEqual(config?.isValid, true)
+
+        let fields = DeepSeekASRConfig.credentialFields
+        XCTAssertEqual(fields.count, 1)
+        XCTAssertEqual(fields[0].key, "apiKey")
+        XCTAssertTrue(fields[0].isSecure)
+        XCTAssertFalse(fields[0].isOptional)
+        XCTAssertEqual(fields[0].defaultValue, "")
+
+        let hostBase = DeepSeekASRConfig(credentials: ["apiKey": "sk", "baseURL": "https://api.deepseek.com/"])
+        XCTAssertEqual(hostBase?.endpointURL?.absoluteString, "https://api.deepseek.com/v1/tools/asr")
+
+        let v1Base = DeepSeekASRConfig(credentials: ["apiKey": "sk", "baseURL": "https://api.deepseek.com/v1/"])
+        XCTAssertEqual(v1Base?.endpointURL?.absoluteString, "https://api.deepseek.com/v1/tools/asr")
+    }
+
+    func testDeepSeek_buildsMultipartWAVWithBearerAuthAndOnlyFileField() throws {
+        let config = try XCTUnwrap(DeepSeekASRConfig(credentials: ["apiKey": "sk-deepseek-key"]))
+        let request = try DeepSeekBatchTranscriber().makeRequest(
+            pcmData: pcm,
+            config: config,
+            options: ASRRequestOptions(hotwords: ["Type4Me", "DeepSeek"])
+        )
+
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.url?.absoluteString, "https://api.deepseek.com/v1/tools/asr")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer sk-deepseek-key")
+        XCTAssertEqual(request.timeoutInterval, BatchASRHTTP.requestTimeout)
+        XCTAssertTrue(request.value(forHTTPHeaderField: "Content-Type")?.hasPrefix("multipart/form-data; boundary=Type4Me-") ?? false)
+
+        let body = try XCTUnwrap(request.httpBody)
+        let prefixText = String(decoding: body.prefix(240), as: UTF8.self)
+        XCTAssertTrue(prefixText.contains("Content-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\n"))
+        XCTAssertTrue(prefixText.contains("Content-Type: audio/wav\r\n\r\nRIFF"))
+        XCTAssertFalse(prefixText.contains("name=\"model\""))
+        XCTAssertFalse(prefixText.contains("name=\"language\""))
+
+        let riffRange = try XCTUnwrap(body.range(of: Data("RIFF".utf8)))
+        let wavHeader = Data(body[riffRange.lowerBound..<riffRange.lowerBound + 44])
+        let formatCode = UInt16(wavHeader[20]) | (UInt16(wavHeader[21]) << 8)
+        let channels = UInt16(wavHeader[22]) | (UInt16(wavHeader[23]) << 8)
+        let sampleRate = UInt32(wavHeader[24]) | (UInt32(wavHeader[25]) << 8) | (UInt32(wavHeader[26]) << 16) | (UInt32(wavHeader[27]) << 24)
+        let bitsPerSample = UInt16(wavHeader[34]) | (UInt16(wavHeader[35]) << 8)
+        let dataBytes = UInt32(wavHeader[40]) | (UInt32(wavHeader[41]) << 8) | (UInt32(wavHeader[42]) << 16) | (UInt32(wavHeader[43]) << 24)
+        XCTAssertEqual(formatCode, 1)
+        XCTAssertEqual(channels, 1)
+        XCTAssertEqual(sampleRate, 16_000)
+        XCTAssertEqual(bitsPerSample, 16)
+        XCTAssertEqual(dataBytes, UInt32(pcm.count))
+    }
+
+    func testDeepSeek_parsesResponsesAndRejectsOver120Seconds() async throws {
+        let transcriber = DeepSeekBatchTranscriber()
+        let options = ASRRequestOptions()
+        XCTAssertEqual(
+            try transcriber.parseTranscript(
+                from: Data(#"{"request_id":"req_1","text":" 上海今天天气怎么样？ ","duration_ms":3200}"#.utf8),
+                options: options
+            ),
+            "上海今天天气怎么样？"
+        )
+        XCTAssertEqual(
+            try transcriber.parseTranscript(
+                from: Data(#"{"request_id":"req_2","text":"","duration_ms":1000}"#.utf8),
+                options: options
+            ),
+            ""
+        )
+        XCTAssertThrowsError(try transcriber.parseTranscript(from: Data(#"{"request_id":"x"}"#.utf8), options: options))
+
+        let config = try XCTUnwrap(DeepSeekASRConfig(credentials: ["apiKey": "sk-ds"]))
+        let overTwoMinutes = Data(count: BatchASRHTTP.bytesPerSecond * 121)
+        do {
+            _ = try await BatchASRHTTP.transcribe(
+                pcmData: overTwoMinutes,
+                with: transcriber,
+                config: config,
+                options: options,
+                session: URLSession(configuration: .ephemeral)
+            )
+            XCTFail("Expected recordingTooLong")
+        } catch let error as BatchASRError {
+            XCTAssertEqual(
+                error,
+                .recordingTooLong(provider: "DeepSeek", maxSeconds: 120, suggestsRealtimeFallback: false, hint: nil)
+            )
+        }
+    }
+
+    func testDeepSeek_skipsSilentDictationUploadAndValidatesCredentialsWithProbe() async throws {
+        let testID = UUID().uuidString
+        var requestCount = 0
+        MockBatchURLProtocol.setHandler(for: testID) { request in
+            requestCount += 1
+            XCTAssertEqual(request.url?.absoluteString, "https://api.deepseek.com/v1/tools/asr")
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(#"{"request_id":"r1","text":"语音转写成功","duration_ms":500}"#.utf8))
+        }
+        defer { MockBatchURLProtocol.removeHandler(for: testID) }
+
+        let config = try XCTUnwrap(DeepSeekASRConfig(credentials: ["apiKey": "sk-ds"]))
+        let options = MockBatchURLProtocol.options(testID: testID)
+
+        // Pure silence is skipped during dictation
+        let silentClient = BufferedBatchASRClient(transcriber: DeepSeekBatchTranscriber())
+        try await silentClient.connect(config: config, options: options)
+        try await silentClient.sendAudio(Data(count: BatchASRHTTP.bytesPerSecond))
+        try await silentClient.endAudio()
+        XCTAssertEqual(requestCount, 0)
+        await silentClient.disconnect()
+
+        // Audible 440 Hz tone uploads and emits final transcript
+        let sampleCount = 8_000
+        var samples = [Int16](repeating: 0, count: sampleCount)
+        for i in 0..<sampleCount {
+            samples[i] = Int16(sin(2.0 * Double.pi * 440.0 * Double(i) / 16_000.0) * 12_000.0)
+        }
+        let audiblePCM = samples.withUnsafeBufferPointer { Data(buffer: $0) }
+
+        let speechClient = BufferedBatchASRClient(transcriber: DeepSeekBatchTranscriber())
+        try await speechClient.connect(config: config, options: options)
+        try await speechClient.sendAudio(audiblePCM)
+        try await speechClient.endAudio()
+        var finalText: String?
+        for await event in await speechClient.events {
+            if case .transcript(let t) = event, t.isFinal {
+                finalText = t.authoritativeText
+            }
+        }
+        XCTAssertEqual(requestCount, 1)
+        XCTAssertEqual(finalText, "语音转写成功")
+        await speechClient.disconnect()
+
+        // Connection test ("Test" button) probes the real endpoint even with silent audio
+        try await ASRProviderRegistry.validateCredentials(for: .deepseek, config: config, options: options)
+        XCTAssertEqual(requestCount, 2)
+    }
+
     // MARK: - Shared HTTP handling
 
     func testTranscribe_rejectsRecordingsAboveProviderLimitWithoutNetwork() async throws {

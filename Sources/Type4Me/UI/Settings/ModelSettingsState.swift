@@ -206,6 +206,7 @@ enum ModelSettingsHelpers {
         case .mistral:     return "wind"
         case .tencent:     return "cloud.bolt.fill"
         case .stepfun:     return "bolt.horizontal.fill"
+        case .deepseek:    return "brain.fill"
         case .mimo:        return "message.and.waveform.fill"
         case .bailian:     return "cloud.fill"
         case .baidu:       return "pawprint.fill"

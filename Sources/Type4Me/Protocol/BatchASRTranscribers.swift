@@ -497,3 +497,61 @@ struct GroqBatchTranscriber: BatchASRTranscriber {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
+
+// MARK: - DeepSeek
+
+/// DeepSeek synchronous speech recognition (`POST https://api.deepseek.com/v1/tools/asr`).
+/// Accepts 16-bit PCM WAV or Ogg Opus up to 120 seconds / 8 MiB and auto-detects language.
+struct DeepSeekBatchTranscriber: BatchASRTranscriber {
+    static let endpoint = DeepSeekASRConfig.defaultEndpoint
+    static let maxUploadBytes = 8 * 1024 * 1024
+
+    let providerName = "DeepSeek"
+    /// Official DeepSeek ASR duration cap is 120 seconds.
+    let maxDuration: TimeInterval? = 120
+    let suggestsRealtimeFallback = false
+    /// Avoid uploading pure silence/background hum during dictation (billed per second).
+    let skipsSilentAudio = true
+
+    func makeRequest(pcmData: Data, config: any ASRProviderConfig, options: ASRRequestOptions) throws -> URLRequest {
+        guard let config = config as? DeepSeekASRConfig,
+              let url = config.endpointURL
+        else {
+            throw BatchASRError.invalidConfig(provider: providerName)
+        }
+
+        let wavData = WAVEncoder.encode(pcmData: pcmData)
+        guard wavData.count <= Self.maxUploadBytes else {
+            throw BatchASRError.recordingTooLong(
+                provider: providerName,
+                maxSeconds: 120,
+                suggestsRealtimeFallback: false
+            )
+        }
+
+        var form = MultipartFormBody()
+        form.append(name: "file", filename: "speech.wav", mimeType: "audio/wav", fileData: wavData)
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue(form.contentType, forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = BatchASRHTTP.requestTimeout
+        request.httpBody = form.finalized()
+        return request
+    }
+
+    func parseTranscript(from data: Data, options: ASRRequestOptions) throws -> String {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw BatchASRError.invalidResponse(provider: providerName)
+        }
+        if let text = root["text"] as? String {
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if root["text"] is NSNull, root["request_id"] != nil {
+            return ""
+        }
+        throw BatchASRError.invalidResponse(provider: providerName)
+    }
+}
+

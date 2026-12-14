@@ -94,6 +94,7 @@ struct BrandIconView: View {
             case .tencent:     return "tencent"
             case .metaMuse:    return "meta"
             case .stepfun:     return "stepfun"
+            case .deepseek:    return "deepseek"
             case .mimo:        return "mimo"
             case .bailian:     return "bailian"
             case .baidu:       return "baidu"

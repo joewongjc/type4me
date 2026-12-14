@@ -23,6 +23,7 @@ enum ASRProvider: String, CaseIterable, Codable, Sendable {
     case metaMuse
     // China
     case volcano
+    case deepseek
     case stepfun
     case mimo
     case aliyun
@@ -57,6 +58,7 @@ enum ASRProvider: String, CaseIterable, Codable, Sendable {
         case .soniox:   return "Soniox"
         case .metaMuse: return "Meta Muse"
         case .volcano:  return L("火山引擎", "Volcengine")
+        case .deepseek: return "DeepSeek"
         case .stepfun:  return L("阶跃星辰", "StepFun")
         case .mimo:     return L("小米 MiMo", "Xiaomi MiMo")
         case .aliyun:   return L("阿里云", "Alibaba Cloud")
