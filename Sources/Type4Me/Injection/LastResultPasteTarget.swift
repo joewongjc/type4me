@@ -19,6 +19,52 @@ struct LastResultPasteTarget: @unchecked Sendable {
         return Self(pid: pid, field: field)
     }
 
+    /// Check field identity and editability without reading field contents.
+    static func returnFocusCheck(in pid: pid_t) -> (() -> Bool)? {
+        guard pid != ProcessInfo.processInfo.processIdentifier else { return nil }
+        var target = returnTarget(focusedField(in: pid), in: pid)
+        if case .unavailable = target {
+            // Chromium may expose only a container until enhanced accessibility is enabled.
+            guard AXIsProcessTrusted(),
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+            else { return nil }
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, 0.05)
+            AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, true as CFTypeRef)
+            target = returnTarget(focusedField(in: pid), in: pid)
+        }
+        guard case .editable(let field) = target else { return nil }
+        return {
+            guard case .editable = returnTarget(field, in: pid) else { return false }
+            return matchesFocusedField(field, in: pid)
+        }
+    }
+
+    private enum ReturnTarget {
+        case editable(AXUIElement), unavailable, blocked
+    }
+
+    private static func returnTarget(_ field: AXUIElement?, in pid: pid_t) -> ReturnTarget {
+        guard let field else { return .unavailable }
+        var owner: pid_t = 0
+        var role: CFTypeRef?
+        var subrole: CFTypeRef?
+        guard AXUIElementGetPid(field, &owner) == .success, owner == pid,
+              AXUIElementCopyAttributeValue(field, kAXRoleAttribute as CFString, &role) == .success,
+              let role = role as? String
+        else { return .blocked }
+        let status = AXUIElementCopyAttributeValue(field, kAXSubroleAttribute as CFString, &subrole)
+        guard [.success, .attributeUnsupported, .noValue].contains(status),
+              !TextInjectionEngine.isSecureTextRole(role: role, subrole: subrole as? String)
+        else { return .blocked }
+        let nativeTextRole = [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, "AXSearchField"].contains(role)
+        guard nativeTextRole || SystemReviseAccessibilityClient.shared.isAttributeSettable(
+            kAXSelectedTextAttribute as CFString, on: field
+        )
+        else { return .unavailable }
+        return .editable(field)
+    }
+
     func insert(_ text: String) -> LastResultPasteOutcome {
         let client = SystemReviseAccessibilityClient.shared
         guard Self.matchesFocusedField(field, in: pid),

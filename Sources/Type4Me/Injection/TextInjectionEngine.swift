@@ -102,13 +102,36 @@ final class TextInjectionEngine: @unchecked Sendable {
     /// clipboard that existed before injection.
     var clipboardRetention: ClipboardRetention = .restoreOriginal
     private var pendingClipboardRestore: PendingClipboardRestore?
+    private let pasteboard: NSPasteboard
+    private let frontmostApplication: () -> NSRunningApplication?
+    private let insertIntoOwnView: (String) -> Bool
+    private let returnFocusCheck: (pid_t) -> (() -> Bool)?
+    private let postKeyPair: (CGEvent, CGEvent) -> Bool
+
+    init(
+        pasteboard: NSPasteboard = .general,
+        frontmostApplication: @escaping () -> NSRunningApplication? = { NSWorkspace.shared.frontmostApplication },
+        insertIntoOwnView: @escaping (String) -> Bool = TextInjectionEngine.insertIntoOwnFocusedTextView,
+        returnFocusCheck: @escaping (pid_t) -> (() -> Bool)? = LastResultPasteTarget.returnFocusCheck,
+        postKeyPair: @escaping (CGEvent, CGEvent) -> Bool = { down, up in
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+            return true
+        }
+    ) {
+        self.pasteboard = pasteboard
+        self.frontmostApplication = frontmostApplication
+        self.insertIntoOwnView = insertIntoOwnView
+        self.returnFocusCheck = returnFocusCheck
+        self.postKeyPair = postKeyPair
+    }
 
     /// Inject text into the currently focused input field.
     /// Returns the outcome as soon as the paste is dispatched.
     /// Call ``finishClipboardRestore()`` afterward to restore the original clipboard.
-    func inject(_ text: String) -> InjectionOutcome {
+    func inject(_ text: String, pressReturn: Bool = false) -> InjectionOutcome {
         guard !text.isEmpty else { return .inserted }
-        return injectViaClipboard(text, trackingMetadata: nil).outcome
+        return injectViaClipboard(text, pressReturn: pressReturn, trackingMetadata: nil).outcome
     }
 
     /// Inject text while capturing enough Accessibility context to observe a
@@ -118,6 +141,7 @@ final class TextInjectionEngine: @unchecked Sendable {
         sourceText: String,
         sourceRecordID: String,
         modeID: UUID,
+        pressReturn: Bool = false,
         shouldCaptureApp: @Sendable (String?) -> Bool
     ) -> TrackedInjectionResult {
         guard !text.isEmpty else {
@@ -125,6 +149,7 @@ final class TextInjectionEngine: @unchecked Sendable {
         }
         return injectViaClipboard(
             text,
+            pressReturn: pressReturn,
             trackingMetadata: (
                 sourceText: sourceText,
                 sourceRecordID: sourceRecordID,
@@ -142,12 +167,12 @@ final class TextInjectionEngine: @unchecked Sendable {
         // Electron apps (VS Code, Slack, Notion, Feishu) may need 200-500ms
         // to read the clipboard after Cmd+V.
         usleep(300_000)
-        pending.snapshot.restore(expectedChangeCount: pending.changeCount)
+        pending.snapshot.restore(to: pasteboard, expectedChangeCount: pending.changeCount)
     }
 
     /// Copy text to the system clipboard (used at session end).
     func copyToClipboard(_ text: String, transient: Bool = false) {
-        let pb = NSPasteboard.general
+        let pb = pasteboard
         pb.clearContents()
         pb.setString(text, forType: .string)
         if transient {
@@ -157,20 +182,21 @@ final class TextInjectionEngine: @unchecked Sendable {
 
     private func injectViaClipboard(
         _ text: String,
+        pressReturn: Bool,
         trackingMetadata: (sourceText: String, sourceRecordID: String, modeID: UUID)?,
         authorizeCapture: (String?) -> Bool = { _ in false }
     ) -> TrackedInjectionResult {
         let shouldRestoreClipboard = Self.shouldRestoreClipboard(retention: clipboardRetention)
-        let savedClipboard = shouldRestoreClipboard ? ClipboardSnapshot.capture() : nil
+        let savedClipboard = shouldRestoreClipboard ? ClipboardSnapshot.capture(from: pasteboard) : nil
 
         let deliveryTarget = Self.resolveDeliveryTarget(
-            frontmost: NSWorkspace.shared.frontmostApplication
+            frontmost: frontmostApplication()
         )
-        guard case .app = deliveryTarget else {
+        guard case .app(let app) = deliveryTarget else {
             // Type4Me itself is frontmost (e.g. Settings → About → Report an Issue).
             // Insert in-process into our own focused text view instead of posting
             // Cmd+V, so we never paste into another app and never touch the clipboard.
-            if Self.insertIntoOwnFocusedTextView(text) {
+            if insertIntoOwnView(text) {
                 if !shouldRestoreClipboard {
                     copyToClipboard(text, transient: false)
                 }
@@ -186,15 +212,16 @@ final class TextInjectionEngine: @unchecked Sendable {
             return TrackedInjectionResult(outcome: .copiedToClipboard, observationContext: nil)
         }
 
+        let stillFocused = pressReturn ? returnFocusCheck(app.processIdentifier) : nil
         let before = trackingMetadata != nil
             ? captureFocusedElementSnapshot(isPrePaste: true, authorize: authorizeCapture)
             : nil
 
         copyToClipboard(text, transient: shouldRestoreClipboard)
-        let postWriteChangeCount = NSPasteboard.general.changeCount
+        let postWriteChangeCount = pasteboard.changeCount
         usleep(50_000)
 
-        guard simulatePaste() else {
+        guard simulateKey(9, flags: .maskCommand) else { // Cmd+V
             // Delivery fallback: paste event creation failed. Always preserve text in the clipboard.
             copyToClipboard(text, transient: false)
             pendingClipboardRestore = nil
@@ -206,6 +233,9 @@ final class TextInjectionEngine: @unchecked Sendable {
         let after = trackingMetadata != nil
             ? captureFocusedElementSnapshot(isPrePaste: false, authorize: authorizeCapture)
             : nil
+        if stillFocused?() == true {
+            _ = simulateKey(36, flags: []) // Return
+        }
         let outcome: InjectionOutcome = .inserted
 
         if let savedClipboard {
@@ -235,21 +265,17 @@ final class TextInjectionEngine: @unchecked Sendable {
     }
 
 
-    private func simulatePaste() -> Bool {
-        let vKeyCode: CGKeyCode = 9 // 'v'
-
-        guard let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: vKeyCode, keyDown: true),
-              let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: vKeyCode, keyDown: false)
+    private func simulateKey(_ keyCode: CGKeyCode, flags: CGEventFlags) -> Bool {
+        guard let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false)
         else { return false }
 
-        keyDown.flags = .maskCommand
-        keyUp.flags = .maskCommand
+        keyDown.flags = flags
+        keyUp.flags = flags
         Self.markAsSyntheticInput(keyDown)
         Self.markAsSyntheticInput(keyUp)
 
-        keyDown.post(tap: .cghidEventTap)
-        keyUp.post(tap: .cghidEventTap)
-        return true
+        return postKeyPair(keyDown, keyUp)
     }
 
     private func enableEnhancedAX(for app: NSRunningApplication) {
@@ -267,7 +293,7 @@ final class TextInjectionEngine: @unchecked Sendable {
         isPrePaste: Bool,
         authorize: (String?) -> Bool
     ) -> FocusedElementSnapshot? {
-        let frontmostApp = NSWorkspace.shared.frontmostApplication
+        let frontmostApp = frontmostApplication()
         let frontmostBundleID = frontmostApp?.bundleIdentifier
         return Self.authorizedSnapshot(
             bundleIdentifier: frontmostBundleID,
@@ -591,7 +617,7 @@ final class TextInjectionEngine: @unchecked Sendable {
         return read()
     }
 
-    private static func isSecureTextRole(role: String?, subrole: String?) -> Bool {
+    static func isSecureTextRole(role: String?, subrole: String?) -> Bool {
         [role, subrole]
             .compactMap { $0?.lowercased() }
             .contains { $0.contains("secure") || $0.contains("password") }
