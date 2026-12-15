@@ -38,6 +38,32 @@ final class AskAnythingCoordinatorTests: XCTestCase {
         XCTAssertEqual(persisted, active)
     }
 
+    func testMainWindowNewQuestionStartsWithoutSelectionAskPanel() throws {
+        var startedContexts: [SelectionAskRequestContext] = []
+        coordinator.configureRuntime(
+            onStartFollowUp: { _ in false },
+            onStartNewQuestion: { context in
+                startedContexts.append(context)
+                return true
+            },
+            onFinishFollowUp: {},
+            onCancelFollowUp: {}
+        )
+
+        coordinator.createEmptyDraftForMainWindow()
+        XCTAssertTrue(coordinator.startNewQuestionRecording())
+        XCTAssertEqual(startedContexts.count, 1)
+        XCTAssertNil(startedContexts[0].sessionID)
+        XCTAssertTrue(coordinator.isRecordingFollowUp)
+        XCTAssertEqual(coordinator.presentation, .mainWindow)
+
+        // A recording error reported without a selection-ask panel must still
+        // release the coordinator, or both page buttons stay inert.
+        coordinator.recordingDidEnd(.cancel)
+        XCTAssertFalse(coordinator.isRecordingFollowUp)
+        XCTAssertTrue(coordinator.startNewQuestionRecording())
+    }
+
     func testFollowUpAppendsToSameConversationWithPreparedRequestID() async throws {
         let firstID = UUID()
         coordinator.begin(requestID: firstID, question: "First", selectedText: "Context")

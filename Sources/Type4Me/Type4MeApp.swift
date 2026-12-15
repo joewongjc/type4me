@@ -141,7 +141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var selectionAskController: SelectionAskController?
     private lazy var recordingControlCoordinator = RecordingControlCoordinator(
         onFollowUpAction: { [weak self] action in
-            self?.selectionAskController?.handleActiveRecordingAction(action) == true
+            self?.handleAskAnythingRecordingAction(action) == true
         }
     ) { [weak self] action in
         self?.performStandardRecordingAction(action)
@@ -214,6 +214,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.startDataBackupScheduler()
         }
         Task { await askAnythingCoordinator.restoreAfterLaunch() }
+        // The Ask Anything page starts recordings through the coordinator before
+        // the selection-ask panel has ever been created, so wire its runtime now.
+        configureAskAnythingRuntime()
         let appState = self.appState
 
         SoundFeedback.warmUp()
@@ -313,7 +316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     case .transcript(let transcript):
                         appState.setLiveTranscript(transcript)
                     case .completed:
-                        self.selectionAskController?.recordingDidEnd(.finish)
+                        self.askAnythingRecordingDidEnd(.finish)
                         if await session.stoppedByMaxDuration {
                             appState.stopRecording(reason: .maxDuration)
                         } else {
@@ -401,7 +404,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         self.safeResetHotkeyState()
                     case .error(let error):
                         appState.showError(self.userFacingMessage(for: error))
-                        self.selectionAskController?.recordingDidEnd(.cancel)
+                        self.askAnythingRecordingDidEnd(.cancel)
                         self.hotkeyManager.isProcessing = false
                         self.safeResetHotkeyState()
                     }
@@ -857,6 +860,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         askAnythingCoordinator.updateFollowUpShortcutHint(hint)
     }
 
+    private func configureAskAnythingRuntime() {
+        askAnythingCoordinator.configureRuntime(
+            onStartFollowUp: { [weak self] requestContext in
+                self?.startSelectionAskFollowUp(requestContext: requestContext) ?? false
+            },
+            onStartNewQuestion: { [weak self] requestContext in
+                self?.startSelectionAskFollowUp(requestContext: requestContext) ?? false
+            },
+            onFinishFollowUp: { [weak self] in
+                self?.finishSelectionAskFollowUp()
+            },
+            onCancelFollowUp: { [weak self] in
+                self?.cancelSelectionAskFollowUp()
+            }
+        )
+    }
+
+    /// Finishes or cancels an Ask Anything recording through the shared
+    /// coordinator, which also owns recordings started from the main window
+    /// while no selection-ask panel exists.
+    private func handleAskAnythingRecordingAction(_ action: RecordingControlAction) -> Bool {
+        switch action {
+        case .finish: askAnythingCoordinator.finishActiveFollowUp()
+        case .cancel: askAnythingCoordinator.cancelActiveFollowUp()
+        }
+    }
+
+    private func askAnythingRecordingDidEnd(_ action: RecordingControlAction) {
+        if let selectionAskController {
+            selectionAskController.recordingDidEnd(action)
+        } else {
+            askAnythingCoordinator.recordingDidEnd(action)
+        }
+    }
+
     @discardableResult
     private func ensureSelectionAskController() -> SelectionAskController {
         if let selectionAskController { return selectionAskController }
@@ -1083,7 +1121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if capturedMode.executionKind == .selectionAsk,
                    MainActor.assumeIsolated({ self.askAnythingCoordinator.isRecordingFollowUp }) {
                     _ = MainActor.assumeIsolated {
-                        self.selectionAskController?.handleActiveRecordingAction(.finish)
+                        self.handleAskAnythingRecordingAction(.finish)
                     }
                     return
                 }
@@ -1336,7 +1374,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.askAnythingCoordinator.isRecordingFollowUp
             }) {
                 return MainActor.assumeIsolated {
-                    self.selectionAskController?.handleActiveRecordingAction(.cancel) == true
+                    self.handleAskAnythingRecordingAction(.cancel)
                 }
             }
             let phase = appState.barPhase
