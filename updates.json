@@ -1,6 +1,17 @@
 {
-  "latest": "3.2.0",
+  "latest": "3.3.0",
   "releases": [
+    {
+      "version": "3.3.0",
+      "date": "2026-12-14",
+      "notes": "本次更新为 Mac 版带来「粘贴上一条结果」等快捷键选项，新增 DeepSeek 语音识别，并更新多家识别模型。\n\n- **粘贴上一条结果 (#421)**：在「通用 → 系统集成」可设置快捷键，把最近一条听写结果（包括之后应用的修订）插入当前输入框。默认不设置；不支持的输入框可继续用菜单栏的「复制上一条结果」。\n- **Esc 取消听写可关闭 (#419)**：通用设置新增「Esc 取消录音或转写」开关，默认开启。关闭后 Esc 交给当前应用，听写继续进行。\n- **按住说话可等所有键松开 (#424)**：按住说话的组合快捷键可单独开启「松开所有按键后结束录音」，默认关闭。\n- **快速模式粘贴后自动回车 (#431)**：快速模式听写粘贴后可选自动按回车，默认关闭；粘贴失败、焦点已变或在密码框中时不会按回车。\n- **随便问页面录音修复 (#432)**：在主窗口的随便问页面直接录音提问时，结束、取消和出错都能正确收尾，按钮不再失灵。\n- **Codex CLI 超时清理 (#417)**：超时或取消时先发中断信号，1 秒后仍未退出再强制结束；连接测试的超时提示更准确。\n- **Ollama 关闭思考生效 (#410)**：改为发送 `reasoning_effort: none`，本地思考模型开启「禁用思考」后不再继续思考。\n\n- **新增 DeepSeek 语音识别 (#430)**：批量识别，单次最长 120 秒；Mac 上录到 118 秒自动停止。\n- **Soniox 升级到 v6 (#422)**：实时识别使用 `stt-rt-v6`，批量识别使用 `stt-async-v6`；之前保存旧模型的配置自动改用 v6。\n- **Gemini 默认模型更新 (#425)**：实时默认 Gemini Transcribe Live 1，批量默认 Gemini Transcribe 1，原 3.5 系列模型仍可选择。\n- **AssemblyAI STT 3.7 (#423)**：新增 STT 3.7 实时模型并设为默认，原有模型仍可选择。\n- **ElevenLabs Scribe v3 Live (#409)**：实时识别默认改为 Scribe v3 Live，可切回 Scribe v2；批量识别仍使用 Scribe v2。\n- **阿里云百炼新模型 (#412)**：新增 `qwen-audio-3.1-asr-flash-message`，流式模式下可开启千问原生口语润色；默认模型不变。\n- **火山引擎自动选择 (#418, #420)**：「自动」选项说明改为默认使用 2.0。测试连接改用一小段音频验证，2.0 不可用时再测试 1.0，两者都失败时分别显示错误。",
+      "cloud_dmg_url": "https://github.com/joewongjc/type4me/releases/download/v3.3.0/Type4Me-v3.3.0-cloud.dmg",
+      "cloud_dmg_size": 17684039,
+      "cloud_dmg_sha256": "ec4f2103d6d6575ae3df5fdcd8592cd6e4db0e02cf01099f02b9a176eb6f065f",
+      "local_dmg_url": "https://github.com/joewongjc/type4me/releases/download/v3.3.0/Type4Me-v3.3.0-local-apple-silicon.dmg",
+      "local_dmg_size": 719181086,
+      "local_dmg_sha256": "a5d7dc7bca8b08e752c8c9844dfb55cd8675d80546b49a149d17009a25625de8"
+    },
     {
       "version": "3.2.0",
       "date": "2026-11-07",
