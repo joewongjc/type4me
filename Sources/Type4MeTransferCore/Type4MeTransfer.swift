@@ -467,7 +467,7 @@ public enum Type4MeTransferSupport {
     /// The first few are the Mac's recommended ones, in its order.
     public static let asrProviders: [String] = [
         "volcano", "mimo", "bailian", "soniox",
-        "assemblyai", "azure", "cartesia", "deepgram", "elevenlabs", "gemini",
+        "assemblyai", "azure", "cartesia", "deepgram", "deepseek", "elevenlabs", "gemini",
         "grok", "groq", "metaMuse", "mistral", "openai", "stepfun", "tencent", "custom",
     ]
 

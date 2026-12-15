@@ -4,7 +4,7 @@ import XCTest
 final class ASRProviderRegistryTests: XCTestCase {
 
     func testAvailableProvidersSupportDirectMode() {
-        for provider in [ASRProvider.volcano, .stepfun, .mimo, .baidu, .bailian, .deepgram, .gemini, .assemblyai, .soniox, .metaMuse, .openai] {
+        for provider in [ASRProvider.volcano, .deepseek, .stepfun, .mimo, .baidu, .bailian, .deepgram, .gemini, .assemblyai, .soniox, .metaMuse, .openai] {
             XCTAssertTrue(ASRProviderRegistry.supports(.direct, for: provider))
         }
     }
@@ -96,7 +96,7 @@ final class ASRProviderRegistryTests: XCTestCase {
 
     func testCapabilities_distinguishRealtimeAndNonRealtimeProviders() {
         // Non-realtime (batch audio submission after hotkey release)
-        for nonRealtime in [ASRProvider.openai, .mimo, .groq, .mistral] {
+        for nonRealtime in [ASRProvider.openai, .mimo, .deepseek, .groq, .mistral] {
             let caps = ASRProviderRegistry.capabilities(for: nonRealtime)
             XCTAssertTrue(caps.isAvailable)
             XCTAssertFalse(caps.isStreaming)
@@ -118,6 +118,7 @@ final class ASRProviderRegistryTests: XCTestCase {
     func testProviderDisplayNames_areCleanWithoutBatchSuffix() {
         XCTAssertEqual(ASRProvider.stepfun.displayName, L("阶跃星辰", "StepFun"))
         XCTAssertEqual(ASRProvider.mimo.displayName, L("小米 MiMo", "Xiaomi MiMo"))
+        XCTAssertEqual(ASRProvider.deepseek.displayName, "DeepSeek")
         XCTAssertEqual(ASRProvider.openai.displayName, "OpenAI")
     }
 
@@ -128,7 +129,7 @@ final class ASRProviderRegistryTests: XCTestCase {
             XCTAssertEqual(fields.first?.key, ASRRecognitionMode.credentialKey, "\(provider)")
             XCTAssertEqual(fields.first?.defaultValue, ASRRecognitionMode.streaming.rawValue, "\(provider)")
         }
-        for provider in [ASRProvider.volcano, .deepgram, .soniox, .openai, .mimo, .baidu, .groq, .mistral] {
+        for provider in [ASRProvider.volcano, .deepgram, .soniox, .openai, .mimo, .deepseek, .baidu, .groq, .mistral] {
             XCTAssertFalse(ASRProviderRegistry.supportsRecognitionModeSelection(for: provider), "\(provider)")
         }
     }

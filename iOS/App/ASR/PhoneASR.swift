@@ -7,25 +7,56 @@ import Type4MeTransferCore
 enum PhoneASR {
     typealias Validator = @Sendable (any ASRProviderConfig, ASRRequestOptions) async throws -> Void
 
+    /// Safety margin so auto-stop finishes below a provider's hard duration cap.
+    private static let autoStopSafetyMargin: TimeInterval = 2
+
     struct Variant: Sendable {
         let createClient: @Sendable () -> any SpeechRecognizer
         /// False when the whole recording is uploaded after the user lets go.
         let isStreaming: Bool
         let validate: Validator?
+        let maxRecordingDuration: (@Sendable (any ASRProviderConfig) -> TimeInterval?)?
 
-        static func streaming(_ create: @escaping @Sendable () -> any SpeechRecognizer, validate: Validator? = nil) -> Variant {
-            Variant(createClient: create, isStreaming: true, validate: validate)
+        static func streaming(
+            _ create: @escaping @Sendable () -> any SpeechRecognizer,
+            validate: Validator? = nil,
+            maxRecordingDuration: (@Sendable (any ASRProviderConfig) -> TimeInterval?)? = nil
+        ) -> Variant {
+            Variant(
+                createClient: create,
+                isStreaming: true,
+                validate: validate,
+                maxRecordingDuration: maxRecordingDuration
+            )
         }
 
-        static func batch(_ create: @escaping @Sendable () -> any SpeechRecognizer, validate: Validator? = nil) -> Variant {
-            Variant(createClient: create, isStreaming: false, validate: validate)
+        static func batch(
+            _ create: @escaping @Sendable () -> any SpeechRecognizer,
+            validate: Validator? = nil,
+            maxRecordingDuration: (@Sendable (any ASRProviderConfig) -> TimeInterval?)? = nil
+        ) -> Variant {
+            Variant(
+                createClient: create,
+                isStreaming: false,
+                validate: validate,
+                maxRecordingDuration: maxRecordingDuration
+            )
         }
 
         /// The shared buffered client; credentials are tested with one second of silence.
         static func buffered(_ transcriber: any BatchASRTranscriber) -> Variant {
-            .batch({ BufferedBatchASRClient(transcriber: transcriber) }, validate: { config, options in
-                try await BatchASRHTTP.validate(with: transcriber, config: config, options: options)
-            })
+            .batch(
+                { BufferedBatchASRClient(transcriber: transcriber) },
+                validate: { config, options in
+                    try await BatchASRHTTP.validate(with: transcriber, config: config, options: options)
+                },
+                maxRecordingDuration: { config in
+                    guard let limit = transcriber.maxDuration(for: config), limit > 0 else {
+                        return nil
+                    }
+                    return max(1, limit - autoStopSafetyMargin)
+                }
+            )
         }
     }
 
@@ -70,6 +101,7 @@ enum PhoneASR {
                   batch: .buffered(GrokBatchTranscriber())),
             entry(.groq, GroqASRConfig.self, .buffered(GroqBatchTranscriber())),
             entry(.mistral, MistralASRConfig.self, .buffered(MistralBatchTranscriber())),
+            entry(.deepseek, DeepSeekASRConfig.self, .buffered(DeepSeekBatchTranscriber())),
             entry(.soniox, SonioxASRConfig.self, .streaming({ SonioxASRClient() })),
             entry(.metaMuse, MetaMuseASRConfig.self, .streaming({ MetaMuseASRClient() })),
             entry(.bailian, BailianASRConfig.self, .streaming({ BailianASRClient() }),

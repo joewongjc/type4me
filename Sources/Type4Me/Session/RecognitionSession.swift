@@ -422,6 +422,8 @@ actor RecognitionSession {
             return "https://stt-rt.soniox.com"
         case .deepgram:
             return "https://api.deepgram.com"
+        case .deepseek:
+            return "https://api.deepseek.com"
         case .gemini:
             return "https://generativelanguage.googleapis.com"
         case .metaMuse:
@@ -608,8 +610,16 @@ actor RecognitionSession {
     /// "已达最大时长" hint) instead of losing the tail to a server-side close.
     private let geminiMaxRecordingDuration: TimeInterval = 570  // 9m30s
 
+    /// DeepSeek ASR rejects recordings over 120 seconds. Auto-stopping with a small
+    /// margin preserves a continuous 2-minute dictation instead of failing on upload.
+    private let deepseekMaxRecordingDuration: TimeInterval = 118  // 1m58s
+
     private func maxRecordingDuration(for provider: ASRProvider) -> TimeInterval {
-        provider == .gemini ? geminiMaxRecordingDuration : maxRecordingDuration
+        switch provider {
+        case .gemini:   return geminiMaxRecordingDuration
+        case .deepseek: return deepseekMaxRecordingDuration
+        default:        return maxRecordingDuration
+        }
     }
 
     private var currentTranscript: RecognitionTranscript = .empty

@@ -158,6 +158,14 @@ enum ASRProviderRegistry {
                     try await MiMoASRProtocol.validateCredentials(config: mimoConfig, options: options)
                 }
             ),
+            .deepseek: ProviderEntry(
+                configType: DeepSeekASRConfig.self,
+                createClient: { BufferedBatchASRClient(transcriber: DeepSeekBatchTranscriber()) },
+                capabilities: .batch(),
+                validateCredentials: { config, options in
+                    try await BatchASRHTTP.validate(with: DeepSeekBatchTranscriber(), config: config, options: options)
+                }
+            ),
             .deepgram: ProviderEntry(
                 configType: DeepgramASRConfig.self,
                 createClient: { DeepgramASRClient() },
