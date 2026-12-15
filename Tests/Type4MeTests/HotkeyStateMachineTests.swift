@@ -120,6 +120,144 @@ final class HotkeyStateMachineTests: XCTestCase {
         manager.resetActiveState()
     }
 
+    func testModifierChordReleaseInEitherOrderWithOptionOnAndOff() {
+        let option = CGEventFlags.maskAlternate
+        let command = CGEventFlags.maskCommand
+        let chord = option.union(command)
+
+        for enabled in [false, true] {
+            for releaseOptionFirst in [false, true] {
+                let manager = makeManager()
+                let counters = BindingCounters()
+                let started = expectation(description: "The complete Command + Left Option chord starts recording")
+                let quick = ModeBinding(
+                    bindingId: UUID(), modeId: UUID(), keyCode: 58,
+                    modifiers: command, style: .hold, releaseAllKeys: enabled,
+                    onStart: { started.fulfill() }, onStop: { counters.recordStop() }
+                )
+                manager.registerBindings([quick])
+                manager.simulateModifierFlags(command, keyCode: 55)
+                XCTAssertFalse(manager.hasPendingCandidateTimer())
+                manager.simulateModifierFlags(chord, keyCode: 58)
+                wait(for: [started], timeout: 2)
+
+                manager.simulateModifierFlags(releaseOptionFirst ? command : option, keyCode: releaseOptionFirst ? 58 : 55)
+                XCTAssertEqual(counters.stopCount, enabled ? 0 : 1)
+                XCTAssertEqual(manager.hasPendingSafetyTimer(for: quick.bindingId), enabled)
+                manager.simulateModifierFlags([], keyCode: releaseOptionFirst ? 55 : 58)
+                XCTAssertEqual(counters.stopCount, 1)
+                XCTAssertFalse(manager.isHoldActive(for: quick.bindingId))
+                XCTAssertFalse(manager.hasPendingSafetyTimer(for: quick.bindingId))
+            }
+        }
+    }
+
+    func testReleaseAllStopsWithUnrelatedModifierStillDown() {
+        let manager = makeManager()
+        let counters = BindingCounters()
+        let started = expectation(description: "Left Option and Left Command start recording")
+        let command = CGEventFlags.maskCommand
+        let chord = CGEventFlags([.maskCommand, .maskAlternate])
+        let quick = ModeBinding(
+            bindingId: UUID(), modeId: UUID(), keyCode: 58,
+            modifiers: command, style: .hold, releaseAllKeys: true,
+            onStart: { started.fulfill() }, onStop: { counters.recordStop() }
+        )
+        manager.registerBindings([quick])
+        manager.simulateModifierFlags(command, rawFlags: command.rawValue | ModeBinding.deviceLeftCommandMask, keyCode: 55)
+        manager.simulateModifierFlags(
+            chord, rawFlags: chord.rawValue | ModeBinding.deviceLeftCommandMask | ModeBinding.deviceLeftOptionMask, keyCode: 58
+        )
+        wait(for: [started], timeout: 2)
+
+        let leftAndRightCommand = command.rawValue | ModeBinding.deviceLeftCommandMask | ModeBinding.deviceRightCommandMask
+        manager.simulateModifierFlags(chord, rawFlags: leftAndRightCommand | CGEventFlags.maskAlternate.rawValue | ModeBinding.deviceLeftOptionMask, keyCode: 54)
+        manager.simulateModifierFlags(command, rawFlags: leftAndRightCommand, keyCode: 58)
+        XCTAssertEqual(counters.stopCount, 0)
+        manager.simulateModifierFlags(command, rawFlags: command.rawValue | ModeBinding.deviceRightCommandMask, keyCode: 55)
+        XCTAssertEqual(counters.stopCount, 1)
+        manager.simulateModifierFlags([], keyCode: 54)
+        XCTAssertEqual(counters.stopCount, 1)
+    }
+
+    func testReleaseAllRetainsLongerModifierShortcut() {
+        for extendBeforeRecording in [false, true] {
+            let manager = makeManager()
+            let shortCounters = BindingCounters()
+            let longCounters = BindingCounters()
+            let shortStarted = expectation(description: "Wait for Quick Mode to start if extending an active hold")
+            let longStarted = expectation(description: "The added Control key starts the longer shortcut")
+            let chord = CGEventFlags([.maskCommand, .maskAlternate])
+            let longChord = chord.union(.maskControl)
+            let quick = ModeBinding(
+                bindingId: UUID(), modeId: UUID(), keyCode: 58, modifiers: .maskCommand,
+                style: .hold, releaseAllKeys: true,
+                onStart: { shortCounters.recordStart(); shortStarted.fulfill() },
+                onStop: { shortCounters.recordStop() }
+            )
+            let fine = ModeBinding(
+                bindingId: UUID(), modeId: UUID(), keyCode: 55, modifiers: [.maskAlternate, .maskControl],
+                style: .hold, releaseAllKeys: true,
+                onStart: { longCounters.recordStart(); longStarted.fulfill() },
+                onStop: { longCounters.recordStop() }
+            )
+            manager.registerBindings([quick, fine])
+            manager.simulateModifierFlags(.maskCommand, keyCode: 55)
+            manager.simulateModifierFlags(chord, keyCode: 58)
+            if !extendBeforeRecording { wait(for: [shortStarted], timeout: 2) }
+            manager.simulateModifierFlags(longChord, keyCode: 59)
+            wait(for: [longStarted], timeout: 2)
+
+            manager.simulateModifierFlags(chord, keyCode: 59)
+            manager.simulateModifierFlags(.maskCommand, keyCode: 58)
+            XCTAssertTrue(manager.isActiveRecordingBinding(fine.bindingId))
+            XCTAssertEqual(longCounters.stopCount, 0)
+            XCTAssertEqual(shortCounters.startCount, extendBeforeRecording ? 0 : 1)
+            XCTAssertEqual(shortCounters.stopCount, extendBeforeRecording ? 0 : 1)
+
+            manager.simulateModifierFlags([], keyCode: 55)
+            XCTAssertEqual(longCounters.stopCount, 1)
+            XCTAssertFalse(manager.hasPendingCandidateTimer())
+            if extendBeforeRecording {
+                shortStarted.isInverted = true
+                wait(for: [shortStarted], timeout: 0.05)
+            }
+        }
+    }
+
+    func testRegularChordReleaseInEitherOrder() throws {
+        let key: CGKeyCode = 49
+        let option = CGEventFlags.maskAlternate
+        for releaseRegularKeyFirst in [false, true] {
+            let manager = makeManager()
+            let counters = BindingCounters()
+            let binding = ModeBinding(
+                bindingId: UUID(), modeId: UUID(), keyCode: key, modifiers: option,
+                style: .hold, releaseAllKeys: true,
+                onStart: { counters.recordStart() }, onStop: { counters.recordStop() }
+            )
+            manager.registerBindings([binding])
+            let press = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: true))
+            let release = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false))
+            press.flags = option
+            release.flags = releaseRegularKeyFirst ? option : []
+            manager.simulateModifierFlags(option, keyCode: 58)
+            XCTAssertNil(manager.handleKeyboardEvent(type: .keyDown, event: press))
+            XCTAssertEqual(counters.startCount, 1)
+            if releaseRegularKeyFirst {
+                XCTAssertNil(manager.handleKeyboardEvent(type: .keyUp, event: release))
+                XCTAssertEqual(counters.stopCount, 0)
+                manager.simulateModifierFlags([], keyCode: 58)
+            } else {
+                manager.simulateModifierFlags([], keyCode: 58)
+                XCTAssertEqual(counters.stopCount, 0)
+                XCTAssertNil(manager.handleKeyboardEvent(type: .keyUp, event: release))
+            }
+            XCTAssertEqual(counters.stopCount, 1)
+            XCTAssertFalse(manager.hasPendingSafetyTimer(for: binding.bindingId))
+        }
+    }
+
     // MARK: - Fixtures
 
     private func makeManager() -> HotkeyManager {

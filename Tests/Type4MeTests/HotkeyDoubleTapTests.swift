@@ -320,10 +320,12 @@ final class HotkeyDoubleTapTests: XCTestCase {
     func testStyleOptionsAlwaysListAllThreeInBothLanguages() {
         UserDefaults.standard.set("zh", forKey: "tf_language")
         XCTAssertEqual(HotkeyRecordingSheet.styleOptions.map(\.label), ["按住说话", "按一下开关", "按两下开关"])
+        XCTAssertEqual(HotkeyRecordingSheet.releaseAllKeysLabel, "松开所有按键后结束录音")
         XCTAssertEqual(HotkeyRecordingSheet.styleDescription(.toggle), "按一下开始录音，再按一下结束")
 
         UserDefaults.standard.set("en", forKey: "tf_language")
         XCTAssertEqual(HotkeyRecordingSheet.styleOptions.map(\.label), ["Hold to talk", "Press once", "Press twice"])
+        XCTAssertEqual(HotkeyRecordingSheet.releaseAllKeysLabel, "Stop recording when all shortcut keys are released")
         XCTAssertEqual(HotkeyRecordingSheet.styleOptions.map(\.value), ["hold", "toggle", "doubleTap"])
         XCTAssertEqual(HotkeyRecordingSheet.styleDescription(.hold), "Hold the key to record; release to stop.")
     }

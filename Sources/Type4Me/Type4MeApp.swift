@@ -1194,6 +1194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     keyCode: CGKeyCode(hk.keyCode),
                     modifiers: CGEventFlags(rawValue: hk.modifiers ?? 0),
                     style: hk.style,
+                    releaseAllKeys: hk.releaseAllKeys,
                     onStart: onStart,
                     onStop: onStop,
                     onAbort: onAbort
