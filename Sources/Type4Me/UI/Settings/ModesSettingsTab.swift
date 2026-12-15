@@ -429,7 +429,10 @@ struct ModesSettingsTab: View, SettingsCardHelpers {
             VStack(alignment: .leading, spacing: 18) {
                 builtinModeDetail(mode)
                 if mode.supportsOutputFormatting {
-                    PunctuationModeSection(selection: punctuationModeBinding(for: mode.id))
+                    PunctuationModeSection(
+                        selection: punctuationModeBinding(for: mode.id),
+                        showsAutoReturn: mode.id == ProcessingMode.directId
+                    )
                 }
                 HotkeySectionView(
                     bindings: mode.hotkeyBindings,
@@ -1529,6 +1532,7 @@ struct HotkeyRecordingSheet: View {
 
 private struct PunctuationModeSection: View, SettingsCardHelpers {
     @Binding var selection: ModePunctuationMode
+    var showsAutoReturn = false
 
     private let options: [(value: String, label: String)] = [
         (ModePunctuationMode.inherit.rawValue, L("跟随通用设置", "Follow General Settings")),
@@ -1556,7 +1560,34 @@ private struct PunctuationModeSection: View, SettingsCardHelpers {
                     options: options
                 )
             }
+            if showsAutoReturn {
+                SettingsDivider()
+                QuickModeAutoReturnRow()
+            }
         }
+    }
+}
+
+struct QuickModeAutoReturnRow: View, SettingsCardHelpers {
+    @AppStorage var isEnabled: Bool
+    @AppStorage private var language: AppLanguage
+
+    init(store: UserDefaults = .standard) {
+        _isEnabled = AppStorage(wrappedValue: false, "tf_quickModeAutoReturn", store: store)
+        _language = AppStorage(wrappedValue: AppLanguage.current, "tf_language", store: store)
+    }
+
+    var copy: (label: String, warning: String) {
+        switch language {
+        case .zh:
+            return ("粘贴后自动按回车", "此设置适用于所有应用。按回车可能会立即发送消息或提交命令。")
+        case .en:
+            return ("Press Return after pasting", "Applies in every app. Pressing Return may immediately send a message or submit a command.")
+        }
+    }
+
+    var body: some View {
+        settingsToggleRow(copy.label, subtitle: copy.warning, isOn: $isEnabled)
     }
 }
 

@@ -1,7 +1,74 @@
+import AppKit
 import XCTest
 @testable import Type4Me
 
 final class TextInjectionOutcomeTests: XCTestCase {
+
+    func testAutoReturnFollowsPasteAndTrackingExactlyOnce() {
+        for tracked in [false, true] {
+            let fixture = PasteFixture()
+            let engine = fixture.engine()
+            XCTAssertEqual(fixture.inject(using: engine, tracked: tracked), .inserted)
+            XCTAssertEqual(fixture.focusChecks, 1)
+            XCTAssertEqual(fixture.appReadsAtReturn, tracked ? 3 : 1)
+            XCTAssertEqual(fixture.events.map { $0.getIntegerValueField(.keyboardEventKeycode) }, [9, 9, 36, 36])
+            XCTAssertEqual(fixture.events.map(\.type), [.keyDown, .keyUp, .keyDown, .keyUp])
+            XCTAssertEqual(fixture.events.map(\.flags), [.maskCommand, .maskCommand, [], []])
+            XCTAssertTrue(fixture.events.allSatisfy(TextInjectionEngine.isSyntheticInput))
+            XCTAssertEqual(fixture.pasteboard.string(forType: .string), "hello")
+            engine.finishClipboardRestore()
+            XCTAssertEqual(fixture.pasteboard.string(forType: .string), "original")
+        }
+    }
+
+    func testAutoReturnSkipsUnavailableOrChangedFocusAndFailedPaste() {
+        for tracked in [false, true] {
+            for focus in [PasteFixture.Focus.unavailable, .changed] {
+                let fixture = PasteFixture()
+                fixture.focus = focus
+                XCTAssertEqual(fixture.inject(using: fixture.engine(), tracked: tracked), .inserted)
+                XCTAssertEqual(fixture.events.map { $0.getIntegerValueField(.keyboardEventKeycode) }, [9, 9])
+            }
+            let failed = PasteFixture()
+            failed.pasteSucceeds = false
+            XCTAssertEqual(failed.inject(using: failed.engine(), tracked: tracked), .copiedToClipboard)
+            XCTAssertEqual(failed.events.map { $0.getIntegerValueField(.keyboardEventKeycode) }, [9, 9])
+            XCTAssertEqual(failed.focusChecks, 0)
+            XCTAssertEqual(failed.pasteboard.string(forType: .string), "hello")
+        }
+    }
+
+    func testAutoReturnSkipsInternalInsertionAndClipboardFallback() {
+        for tracked in [false, true] {
+            for internalInsertion in [true, false] {
+                let fixture = PasteFixture()
+                fixture.app = nil
+                fixture.internalInsertion = internalInsertion
+                let outcome = fixture.inject(using: fixture.engine(), tracked: tracked)
+                XCTAssertEqual(outcome, internalInsertion ? .inserted : .copiedToClipboard)
+                XCTAssertEqual(fixture.pasteboard.string(forType: .string), internalInsertion ? "original" : "hello")
+                XCTAssertEqual(fixture.focusCaptures, 0)
+                XCTAssertTrue(fixture.events.isEmpty)
+            }
+        }
+    }
+
+    func testEmptyAndDefaultInjectionsDoNotCheckReturnFocus() {
+        let fixture = PasteFixture()
+        let engine = fixture.engine()
+        XCTAssertEqual(engine.inject("", pressReturn: true), .inserted)
+        XCTAssertTrue(fixture.events.isEmpty)
+        XCTAssertEqual(engine.inject("recovery"), .inserted)
+        XCTAssertEqual(fixture.events.map { $0.getIntegerValueField(.keyboardEventKeycode) }, [9, 9])
+        fixture.events.removeAll()
+        let tracked = engine.injectTracked(
+            "hello", sourceText: "hello", sourceRecordID: "test", modeID: ProcessingMode.directId,
+            shouldCaptureApp: { _ in false }
+        )
+        XCTAssertEqual(tracked.outcome, .inserted)
+        XCTAssertEqual(fixture.events.map { $0.getIntegerValueField(.keyboardEventKeycode) }, [9, 9])
+        XCTAssertEqual(fixture.focusCaptures, 0)
+    }
 
     func testShouldRestoreClipboardMatchesPolicy() {
         XCTAssertTrue(TextInjectionEngine.shouldRestoreClipboard(retention: .restoreOriginal))
@@ -222,7 +289,67 @@ final class TextInjectionOutcomeTests: XCTestCase {
     }
 }
 
-private final class StubRunningApplication: NSRunningApplication {
+private final class PasteFixture {
+    enum Focus { case unchanged, unavailable, changed }
+
+    let pasteboard = NSPasteboard(name: .init("Type4MeTests.paste.\(UUID())"))
+    var app: NSRunningApplication? = StubRunningApplication(bundleIdentifier: "com.test.editor", isTerminated: false)
+    var internalInsertion = false
+    var focus = Focus.unchanged
+    var pasteSucceeds = true
+    var focusCaptures = 0
+    var focusChecks = 0
+    var appReads = 0
+    var appReadsAtReturn = 0
+    var events: [CGEvent] = []
+
+    init() {
+        pasteboard.clearContents()
+        pasteboard.setString("original", forType: .string)
+    }
+
+    deinit { pasteboard.releaseGlobally() }
+
+    func engine() -> TextInjectionEngine {
+        TextInjectionEngine(
+            pasteboard: pasteboard,
+            frontmostApplication: {
+                self.appReads += 1
+                return self.app
+            },
+            insertIntoOwnView: { _ in self.internalInsertion },
+            returnFocusCheck: { pid in
+                XCTAssertEqual(pid, self.app?.processIdentifier)
+                self.focusCaptures += 1
+                guard self.focus != .unavailable else { return nil }
+                return {
+                    self.focusChecks += 1
+                    XCTAssertEqual(self.events.count, 2)
+                    return self.focus == .unchanged
+                }
+            },
+            postKeyPair: { down, up in
+                self.events += [down, up]
+                if down.getIntegerValueField(.keyboardEventKeycode) == 36 {
+                    self.appReadsAtReturn = self.appReads
+                }
+                return self.pasteSucceeds
+            }
+        )
+    }
+
+    func inject(using engine: TextInjectionEngine, tracked: Bool) -> InjectionOutcome {
+        if tracked {
+            return engine.injectTracked(
+                "hello", sourceText: "hello", sourceRecordID: "test", modeID: ProcessingMode.directId,
+                pressReturn: true, shouldCaptureApp: { _ in false }
+            ).outcome
+        }
+        return engine.inject("hello", pressReturn: true)
+    }
+}
+
+private final class StubRunningApplication: NSRunningApplication, @unchecked Sendable {
     private let testBundleIdentifier: String
     private let testIsTerminated: Bool
 
@@ -234,4 +361,5 @@ private final class StubRunningApplication: NSRunningApplication {
 
     override var bundleIdentifier: String? { testBundleIdentifier }
     override var isTerminated: Bool { testIsTerminated }
+    override var processIdentifier: pid_t { 1234 }
 }

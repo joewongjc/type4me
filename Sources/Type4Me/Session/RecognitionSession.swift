@@ -842,6 +842,19 @@ actor RecognitionSession {
     /// Ordinary user input writes to the current keyboard focus without switching apps.
     private var isAutomationTarget: Bool = false
 
+    static func shouldPressReturnAfterPaste(
+        modeID: UUID,
+        text: String,
+        cancelled: Bool,
+        manualInput: Bool,
+        isAutomation: Bool,
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        modeID == ProcessingMode.directId && !cancelled && !manualInput && !isAutomation
+            && defaults.bool(forKey: "tf_quickModeAutoReturn")
+            && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     /// Pure, testable classification of how to treat the injection target that was
     /// captured when recording started, evaluated at paste time.
     enum InjectionTargetPlan: Equatable {
@@ -2681,6 +2694,13 @@ actor RecognitionSession {
 
             let targetApp = targetApplication
             let manualInputHasNoTarget = isManualInput && targetApp == nil
+            let pressReturn = Self.shouldPressReturnAfterPaste(
+                modeID: modeID,
+                text: finalText,
+                cancelled: wasCancelled,
+                manualInput: isManualInput,
+                isAutomation: isAutomation
+            )
             let injectLog = "stop: injecting method=clipboard len=\(finalText.count) +\(ContinuousClock.now - stopT0)"
             let injectionResult: TrackedInjectionResult = await withCheckedContinuation { continuation in
                 Task.detached {
@@ -2721,11 +2741,12 @@ actor RecognitionSession {
                                     sourceText: rawText,
                                     sourceRecordID: recordId,
                                     modeID: modeID,
+                                    pressReturn: pressReturn,
                                     shouldCaptureApp: authorizeTrackedCapture
                                 )
                             } else {
                                 result = TrackedInjectionResult(
-                                    outcome: engine.inject(finalText),
+                                    outcome: engine.inject(finalText, pressReturn: pressReturn),
                                     observationContext: nil
                                 )
                             }

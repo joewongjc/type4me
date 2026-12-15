@@ -3,6 +3,30 @@ import XCTest
 
 final class ProcessingModeLocalizationTests: XCTestCase {
 
+    @MainActor
+    func testAutoReturnLabelAndWarningFollowLanguageWithoutChangingPreference() throws {
+        let suite = "QuickModeLocalization.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let row = QuickModeAutoReturnRow(store: defaults)
+        XCTAssertFalse(row.isEnabled)
+        row.isEnabled = true
+
+        for language in [AppLanguage.zh, .en, .zh] {
+            defaults.set(language.rawValue, forKey: "tf_language")
+            let copy = row.copy
+            if language == .zh {
+                XCTAssertEqual(copy.label, "粘贴后自动按回车")
+                XCTAssertEqual(copy.warning, "此设置适用于所有应用。按回车可能会立即发送消息或提交命令。")
+            } else {
+                XCTAssertEqual(copy.label, "Press Return after pasting")
+                XCTAssertEqual(copy.warning, "Applies in every app. Pressing Return may immediately send a message or submit a command.")
+            }
+            XCTAssertTrue(row.isEnabled)
+            XCTAssertTrue(defaults.bool(forKey: "tf_quickModeAutoReturn"))
+        }
+    }
+
     func testSystemModeNameChangesLanguageWithoutMutatingPersistedName() {
         let persistedChineseMode = ProcessingMode(
             id: ProcessingMode.directId,

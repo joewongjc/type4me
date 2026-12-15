@@ -80,6 +80,43 @@ final class RecognitionSessionTests: XCTestCase {
         XCTAssertEqual(mode.id, ProcessingMode.directId)
     }
 
+    func testAutoReturnRequiresOptedInQuickModeVoiceOutput() async throws {
+        let suite = "QuickModeAutoReturn.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        func decision(
+            mode: ProcessingMode = .direct,
+            text: String = "hello",
+            cancelled: Bool = false,
+            manual: Bool = false,
+            automation: Bool = false
+        ) -> Bool {
+            RecognitionSession.shouldPressReturnAfterPaste(
+                modeID: mode.id, text: text, cancelled: cancelled, manualInput: manual,
+                isAutomation: automation, defaults: defaults
+            )
+        }
+
+        XCTAssertFalse(decision())
+        defaults.set(false, forKey: "tf_quickModeAutoReturn")
+        XCTAssertFalse(decision())
+        defaults.set(true, forKey: "tf_quickModeAutoReturn")
+        XCTAssertTrue(decision())
+        XCTAssertFalse(decision(text: ""))
+        XCTAssertFalse(decision(text: " \n\t"))
+        XCTAssertFalse(decision(cancelled: true))
+        XCTAssertFalse(decision(manual: true))
+        XCTAssertFalse(decision(automation: true))
+
+        let session = RecognitionSession()
+        await session.switchMode(to: .smartDirect)
+        let switchedOut = await session.currentModeForTesting()
+        XCTAssertFalse(decision(mode: switchedOut))
+        await session.switchMode(to: .direct)
+        let switchedBack = await session.currentModeForTesting()
+        XCTAssertTrue(decision(mode: switchedBack))
+    }
+
     func testSwitchModeDirectWorksForSoniox() async {
         KeychainService.selectedASRProvider = .soniox
         let session = RecognitionSession()
