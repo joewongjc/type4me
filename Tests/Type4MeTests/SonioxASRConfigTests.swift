@@ -53,6 +53,59 @@ final class SonioxASRConfigTests: XCTestCase {
         }
     }
 
+    func testLanguage_defaultsToChineseEnglishForLegacyAndInvalidValues() throws {
+        for value in [nil, "", "  ", "中文", "zh-Hans", "toolong"] as [String?] {
+            var credentials = ["apiKey": "soniox_test_key"]
+            credentials["language"] = value
+            let config = try XCTUnwrap(SonioxASRConfig(credentials: credentials))
+
+            XCTAssertEqual(config.language, "zh,en", "input: \(value ?? "nil")")
+            XCTAssertEqual(config.languageHints, ["zh", "en"])
+        }
+    }
+
+    func testLanguage_autoSendsNoHints() throws {
+        let config = try XCTUnwrap(SonioxASRConfig(credentials: [
+            "apiKey": "soniox_test_key",
+            "language": " AUTO ",
+        ]))
+
+        XCTAssertEqual(config.language, "auto")
+        XCTAssertEqual(config.languageHints, [])
+        XCTAssertEqual(config.toCredentials()["language"], "auto")
+    }
+
+    func testLanguage_normalizesCustomCodeLists() throws {
+        let cases: [(String, String)] = [
+            ("de", "de"),
+            ("DE, en", "de,en"),
+            ("de，fr  en", "de,fr,en"),
+            ("de,de,en", "de,en"),
+            ("de,中文,x", "de"),
+        ]
+        for (input, expected) in cases {
+            let config = try XCTUnwrap(SonioxASRConfig(credentials: [
+                "apiKey": "soniox_test_key",
+                "language": input,
+            ]))
+
+            XCTAssertEqual(config.language, expected, "input: \(input)")
+            XCTAssertEqual(config.toCredentials()["language"], expected)
+        }
+    }
+
+    func testLanguageField_offersDefaultAutoAndEveryDocumentedLanguage() throws {
+        let field = try XCTUnwrap(SonioxASRConfig.credentialFields.first { $0.key == "language" })
+        let values = field.options.map(\.value)
+
+        XCTAssertEqual(field.defaultValue, SonioxASRConfig.defaultLanguage)
+        XCTAssertTrue(field.allowCustomInput)
+        XCTAssertEqual(Array(values.prefix(2)), ["zh,en", "auto"])
+        XCTAssertEqual(Array(values.dropFirst(2)), SonioxASRConfig.supportedLanguages)
+        XCTAssertEqual(Set(SonioxASRConfig.supportedLanguages).count, SonioxASRConfig.supportedLanguages.count)
+        XCTAssertTrue(values.contains("de"))
+    }
+
     func testRegistry_exposesSonioxProvider() {
         let entry = ASRProviderRegistry.entry(for: .soniox)
 

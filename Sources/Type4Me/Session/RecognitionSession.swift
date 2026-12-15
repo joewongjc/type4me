@@ -4283,12 +4283,14 @@ actor RecognitionSession {
         // Soniox: use async REST API instead of re-streaming
         if provider == .soniox, let sonioxConfig = config as? SonioxASRConfig {
             let apiKey = sonioxConfig.apiKey
+            let languageHints = sonioxConfig.languageHints
             DebugFileLogger.log("batch fallback: using Soniox async API (\(audio.count) bytes)")
             let resultTask = Task.detached {
                 await SonioxAsyncClient.transcribe(
                     audioData: audio,
                     apiKey: apiKey,
                     hotwords: options.hotwords,
+                    languageHints: languageHints,
                     bypassProxy: options.bypassProxy
                 )
             }
