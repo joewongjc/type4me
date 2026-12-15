@@ -24,9 +24,9 @@ Android/**/build/
 Android/local.properties
 Android/.idea/
 Android/*.iml
-Android/keystore.properties
-Android/*.jks
-Android/*.keystore
+Android/**/keystore.properties
+Android/**/*.jks
+Android/**/*.keystore
 
 # macOS
 .DS_Store
