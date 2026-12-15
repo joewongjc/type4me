@@ -102,7 +102,9 @@ enum PhoneASR {
             entry(.groq, GroqASRConfig.self, .buffered(GroqBatchTranscriber())),
             entry(.mistral, MistralASRConfig.self, .buffered(MistralBatchTranscriber())),
             entry(.deepseek, DeepSeekASRConfig.self, .buffered(DeepSeekBatchTranscriber())),
-            entry(.soniox, SonioxASRConfig.self, .streaming({ SonioxASRClient() })),
+            entry(.soniox, SonioxASRConfig.self, .streaming({ SonioxASRClient() }, validate: { config, options in
+                try await SonioxASRClient.validateCredentials(config: config, options: options)
+            })),
             entry(.metaMuse, MetaMuseASRConfig.self, .streaming({ MetaMuseASRClient() })),
             entry(.bailian, BailianASRConfig.self, .streaming({ BailianASRClient() }),
                   batch: .buffered(BailianBatchTranscriber())),

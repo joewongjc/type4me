@@ -56,13 +56,13 @@ actor SonioxASRClient: SpeechRecognizer {
         eventContinuation = continuation
         _events = stream
 
-        let url = try SonioxProtocol.buildWebSocketURL(override: options.cloudProxyURL)
+        let request = try SonioxProtocol.buildWebSocketRequest(config: sonioxConfig, options: options)
         let message = try SonioxProtocol.buildStartMessage(
             config: sonioxConfig,
             options: options
         )
         let session = URLSession(configuration: options.urlSessionConfiguration)
-        let task = session.webSocketTask(with: url)
+        let task = session.webSocketTask(with: request)
         task.resume()
         NSLog("[Soniox] Sending start message")
         do {
@@ -84,6 +84,49 @@ actor SonioxASRClient: SpeechRecognizer {
         lastTranscriptTime = nil
         startReceiveLoop()
         NSLog("[Soniox] Start message sent OK")
+    }
+
+    /// Runs a short session (start, half a second of silence, end) and waits
+    /// for Soniox to finish it, since a bad key or a missing permission is
+    /// only reported after the start message.
+    static func validateCredentials(config: any ASRProviderConfig, options: ASRRequestOptions) async throws {
+        guard let config = config as? SonioxASRConfig else {
+            throw SonioxASRError.unsupportedProvider
+        }
+        let request = try SonioxProtocol.buildWebSocketRequest(config: config, options: options)
+        let start = try SonioxProtocol.buildStartMessage(config: config, options: options)
+        let session = URLSession(configuration: options.urlSessionConfiguration)
+        defer { session.invalidateAndCancel() }
+        let task = session.webSocketTask(with: request)
+        task.resume()
+        defer { task.cancel(with: .normalClosure, reason: nil) }
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                try await task.send(.string(start))
+                try await task.send(.data(Data(count: 16_000)))
+                try await task.send(.string(""))
+                while true {
+                    let data: Data
+                    switch try await task.receive() {
+                    case .data(let value): data = value
+                    case .string(let value): data = Data(value.utf8)
+                    @unknown default: continue
+                    }
+                    let message = try SonioxProtocol.parseServerMessage(from: data)
+                    if let error = message.error {
+                        throw SonioxASRError.serverRejected(code: error.code, message: error.message)
+                    }
+                    if message.isFinished { return }
+                }
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(10))
+                throw SonioxProtocolError.validationTimedOut
+            }
+            defer { group.cancelAll() }
+            try await group.next()
+        }
     }
 
     func sendAudio(_ data: Data) async throws {
