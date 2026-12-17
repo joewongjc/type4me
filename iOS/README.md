@@ -22,7 +22,7 @@ iPhone 上的 Type4Me 是一个语音键盘：在输入框切到 Type4Me 键盘�
 ## 需要准备
 
 - iPhone，iOS 26 或更新版本。
-- Mac，装好 Xcode 26 或更新版本，以及 [Homebrew](https://brew.sh)。
+- Mac，装好 Xcode 26 或更新版本，以及 [Homebrew](https://brew.sh)。要在 iPhone Duo 上全屏显示、按折痕分栏，需要用 Xcode 27.1 或更新版本编译。
 - Apple 账号。免费的 Apple ID 就能装，但这样装的 App 7 天后会失效，需要重新运行一次；付费开发者账号没有这个限制。
 - 一个云端语音识别服务的 API Key（比如火山引擎、Soniox），要润色、翻译还需要一个文本模型的 API Key。已经在用 Mac 版的话，可以直接从 Mac 同步。
 

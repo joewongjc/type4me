@@ -209,6 +209,8 @@ struct RootView: View {
                             SettingsView()
                                 .navigationDestination(for: SettingsRoute.self) { $0.destination }
                         }
+                        // Forms stay a reading width on iPhone Duo's inner display.
+                        .readableScrollWidth()
                     }
                 }
             } else {

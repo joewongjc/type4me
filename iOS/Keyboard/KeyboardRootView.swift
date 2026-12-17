@@ -5,8 +5,33 @@ struct KeyboardRootView: View {
     @ObservedObject var model: KeyboardModel
     /// The mode bar opened into a row of every mode.
     @State private var modeBarOpen = false
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     var body: some View {
+        GeometryReader { proxy in
+            let lane = KeyboardLane(proxy: proxy, wide: horizontalSizeClass == .regular && verticalSizeClass == .regular)
+            keyboard
+                .frame(width: lane.width)
+                .offset(x: lane.minX)
+                .animation(.smooth(duration: 0.3), value: lane)
+        }
+        .frame(height: KeyboardMetrics.height)
+        // Recording or any notice replaces the bar; it comes back folded.
+        .onChange(of: model.phase) { _, _ in modeBarOpen = false }
+        // A notice takes the bar's place too, and the dial's own fold task
+        // ends with it, so the fold has to happen here.
+        .onChange(of: model.notice) { _, notice in
+            if notice != nil { modeBarOpen = false }
+        }
+        .id(model.language)
+        // Transparent on purpose: iOS 26 draws the keyboard plate (with its
+        // rounded top) behind the extension, and painting our own grey on
+        // top of it left a visible seam under that rounded edge.
+        .background(Color.clear)
+    }
+
+    private var keyboard: some View {
         VStack(spacing: 0) {
             if model.hasFullAccess {
                 VStack(spacing: 0) {
@@ -52,19 +77,6 @@ struct KeyboardRootView: View {
                 .allowsHitTesting(model.phase == .idle)
                 .animation(.easeInOut(duration: 0.2), value: model.phase == .idle)
         }
-        .frame(height: KeyboardMetrics.height)
-        // Recording or any notice replaces the bar; it comes back folded.
-        .onChange(of: model.phase) { _, _ in modeBarOpen = false }
-        // A notice takes the bar's place too, and the dial's own fold task
-        // ends with it, so the fold has to happen here.
-        .onChange(of: model.notice) { _, notice in
-            if notice != nil { modeBarOpen = false }
-        }
-        .id(model.language)
-        // Transparent on purpose: iOS 26 draws the keyboard plate (with its
-        // rounded top) behind the extension, and painting our own grey on
-        // top of it left a visible seam under that rounded edge.
-        .background(Color.clear)
     }
 
     // MARK: Top bar

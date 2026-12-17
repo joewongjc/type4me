@@ -95,3 +95,38 @@ final class KeyboardViewController: UIInputViewController {
 enum KeyboardMetrics {
     static let height: CGFloat = 268
 }
+
+/// The strip the keys and mic use. On a screen that is regular both ways
+/// (iPhone Duo open) they keep a phone keyboard's width instead of spreading
+/// across the display, and while the device is partly folded they step to
+/// one side of the fold so the mic never rests in the crease.
+struct KeyboardLane: Equatable {
+    var minX: CGFloat
+    var width: CGFloat
+
+    static let maxWidth: CGFloat = 560
+
+    init(proxy: GeometryProxy, wide: Bool) {
+        let full = proxy.size.width
+        guard wide, full > Self.maxWidth else {
+            minX = 0
+            width = full
+            return
+        }
+        guard let fold = FoldGeometry.verticalFold(in: proxy, includeInactive: false) else {
+            width = Self.maxWidth
+            minX = (full - width) / 2
+            return
+        }
+        // The roomier side, the trailing one when they match.
+        let leadingRoom = fold.minX
+        let trailingRoom = full - fold.maxX
+        if trailingRoom >= leadingRoom {
+            width = min(Self.maxWidth, trailingRoom)
+            minX = fold.maxX + (trailingRoom - width) / 2
+        } else {
+            width = min(Self.maxWidth, leadingRoom)
+            minX = (leadingRoom - width) / 2
+        }
+    }
+}

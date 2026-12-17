@@ -36,7 +36,8 @@ struct OnboardingView: View {
         .padding(.horizontal, 20)
         .padding(.top, 24)
         .padding(.bottom, 16)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: ReadableWidth.page, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity)
         .background(DottedCanvas())
         // Tapping anywhere outside the field puts the keyboard away.
         .contentShape(Rectangle())
