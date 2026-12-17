@@ -6,7 +6,7 @@ extension Notification.Name {
     static let historyStoreDidChange = Notification.Name("Type4Me.historyStoreDidChange")
     static let historyFeedbackDidChange = Notification.Name("Type4Me.historyFeedbackDidChange")
 }
-actor HistoryStore {
+actor HistoryStore: SyncDatabaseHost {
 
     static let shared = HistoryStore()
 
@@ -1156,6 +1156,12 @@ actor HistoryStore {
     func shrinkMemory() {
         guard let db else { return }
         sqlite3_db_release_memory(db)
+    }
+
+    /// Lends the connection to sync for one synchronous step. See `SyncDatabaseHost`.
+    func withSyncDatabase<T: Sendable>(_ body: @Sendable (OpaquePointer) throws -> T) throws -> T {
+        guard let db else { throw SyncError.stateUnavailable }
+        return try body(db)
     }
 
     func postDidChangeNotification() {

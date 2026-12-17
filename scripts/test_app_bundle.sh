@@ -62,6 +62,8 @@ test_bundle() {
         fail "NSAppleEventsUsageDescription incorrectly describes accessibility injection instead of automation: $apple_events_desc"
     fi
 
+    [ -n "$(read_plist NSFileProviderDomainUsageDescription "$info_plist")" ] || fail "NSFileProviderDomainUsageDescription missing in Info.plist"
+
     # en.lproj check: must NOT exist so development region in Info.plist provides English and allows overrides
     [ ! -d "$app_path/Contents/Resources/en.lproj" ] || fail "en.lproj directory should not exist in bundle (base Info.plist provides English fallback)"
 
@@ -83,6 +85,8 @@ test_bundle() {
     if [ -n "${EXPECTED_ZH_HANS_SPEECH_RECOGNITION_USAGE_DESCRIPTION:-}" ]; then
         [ "$zh_speech" = "$EXPECTED_ZH_HANS_SPEECH_RECOGNITION_USAGE_DESCRIPTION" ] || fail "zh-Hans NSSpeechRecognitionUsageDescription ($zh_speech) does not match expected ($EXPECTED_ZH_HANS_SPEECH_RECOGNITION_USAGE_DESCRIPTION)"
     fi
+
+    [ -n "$(read_plist NSFileProviderDomainUsageDescription "$zh_strings")" ] || fail "NSFileProviderDomainUsageDescription missing in zh-Hans.lproj/InfoPlist.strings"
 
     local zh_events
     zh_events="$(read_plist NSAppleEventsUsageDescription "$zh_strings")"

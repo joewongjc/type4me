@@ -1,0 +1,722 @@
+import CryptoKit
+import XCTest
+@testable import Type4Me
+
+/// Several Macs syncing through one folder. Each has its own database, settings
+/// files and preferences in a temporary directory; nothing here touches the
+/// user's data, the Keychain or iCloud.
+final class SyncEngineTests: XCTestCase {
+    private var root: URL!
+    private var folder: SyncFolder!
+    private var vault: SyncVault!
+    private let secretKey = SymmetricKey(size: .bits256)
+    private var time: TestClock!
+    private var suites: [String] = []
+
+    private final class TestClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = Date(timeIntervalSince1970: 1_800_000_000)
+        var now: Date { lock.withLock { value } }
+        func advance(_ seconds: TimeInterval) { lock.withLock { value += seconds } }
+    }
+
+    private final class CredentialBox: @unchecked Sendable {
+        var values: [String: KeychainService.SyncedCredential] = [:]
+        var isLocked = false
+    }
+
+    private struct Mac {
+        let name: String
+        let directory: URL
+        let history: HistoryStore
+        let ask: AskAnythingStore
+        let defaults: UserDefaults
+        let credentials: CredentialBox
+        let engine: SyncEngine
+        let sources: [any SyncSource]
+
+        @discardableResult
+        func sync(full: Bool = true, changed: Set<String> = []) async throws -> SyncEngine.Report {
+            for case let source as SyncDatabaseSource in sources { try await source.installTracking() }
+            return try await engine.sync(full: full, changed: changed)
+        }
+
+        func write(_ object: Any, to file: String) throws {
+            let url = directory.appendingPathComponent(file)
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true
+            )
+            try JSONSerialization.data(withJSONObject: object).write(to: url)
+        }
+
+        func words() throws -> [String] {
+            let data = try Data(contentsOf: directory.appendingPathComponent("hotwords.json"))
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String])
+        }
+
+        func texts() async -> [String] { await history.fetchAll().map(\.finalText).sorted() }
+    }
+
+    override func setUpWithError() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("sync-\(UUID().uuidString)")
+        folder = SyncFolder(root: root.appendingPathComponent("iCloud/Type4Me Sync"))
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent("iCloud"), withIntermediateDirectories: true
+        )
+        vault = SyncVault()
+        try folder.createVault(vault)
+        time = TestClock()
+    }
+
+    override func tearDown() {
+        for suite in suites { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    private func makeMac(
+        _ name: String, role: SyncEngine.Role? = .creator, compactionThreshold: Int = 60,
+        appVersion: String = "1", keepingData: Mac? = nil, credentials: Bool = true, hasSecretKey: Bool = true
+    ) throws -> Mac {
+        let directory = root.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let suite = "sync-tests-\(name)-\(root.lastPathComponent)"
+        suites.append(suite)
+        let defaults = keepingData?.defaults ?? UserDefaults(suiteName: suite)!
+        let history = keepingData?.history ?? HistoryStore(path: directory.appendingPathComponent("history.db").path)
+        let ask = keepingData?.ask ?? AskAnythingStore(path: directory.appendingPathComponent("ask.db").path)
+        let box = keepingData?.credentials ?? CredentialBox()
+        var sources: [any SyncSource] = [
+            SyncDatabaseSource(schema: .history, host: history),
+            SyncDatabaseSource(schema: .llmUsage, host: history),
+            SyncDatabaseSource(schema: .askAnything, host: ask),
+            SyncListFileSource(
+                collection: "mode", fileURL: directory.appendingPathComponent("modes.json"), idField: "id",
+                normalize: SyncModeHotkeys.removingDuplicates
+            ),
+            SyncListFileSource(
+                collection: "hotword", fileURL: directory.appendingPathComponent("hotwords.json"), idField: nil
+            ),
+            SyncDocumentSource(
+                directory: directory, fileNames: ["revise-settings.json"], subfolder: "app-snippets",
+                excluded: ["app-snippets/registry.json"]
+            ),
+            SyncPreferencesSource(
+                defaults: defaults, keys: ["tf_startSound", "tf_language", "tf_selectedASRProvider"],
+                accepts: { key, value in !(key == "tf_selectedASRProvider" && value as? String == "unavailable") }
+            ),
+        ]
+        if credentials {
+            sources.append(SyncCredentialsSource(
+                read: {
+                    if box.isLocked { throw KeychainError.readFailed(-25308) }
+                    return .init(byStorageKey: box.values, isFileMissing: false)
+                },
+                write: { value, key in
+                    box.values[key] = value.plain.isEmpty && value.secure.isEmpty ? nil : value
+                }
+            ))
+        }
+        let clock = time!
+        let engine = try SyncEngine(
+            folder: folder, vaultID: vault.vaultID, secretKey: hasSecretKey ? secretKey : nil, device: "dev-\(name)",
+            deviceName: name, appVersion: appVersion, stateURL: directory.appendingPathComponent("state.db"),
+            sources: sources, role: role, compactionThreshold: compactionThreshold, now: { clock.now }
+        )
+        return Mac(
+            name: name, directory: directory, history: history, ask: ask, defaults: defaults,
+            credentials: box, engine: engine, sources: sources
+        )
+    }
+
+    private func record(_ text: String, id: String = UUID().uuidString) -> HistoryRecord {
+        HistoryRecord(
+            id: id, createdAt: Date(timeIntervalSince1970: 1_790_000_000), durationSeconds: 1.5,
+            rawText: text, processingMode: nil, processedText: nil, finalText: text, status: "completed",
+            characterCount: text.count, asrProvider: "soniox"
+        )
+    }
+
+    // MARK: - History
+
+    func testHistoryFromBothMacsIsMergedWithoutDuplicates() async throws {
+        let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings)
+        await a.history.insert(record("from a"))
+        await a.history.insert(record("shared", id: "same"))
+        await b.history.insert(record("from b"))
+        await b.history.insert(record("shared", id: "same"))
+
+        try await a.sync(); time.advance(1)
+        try await b.sync(); time.advance(1)
+        try await a.sync()
+
+        let expected = ["from a", "from b", "shared"]
+        let onA = await a.texts(), onB = await b.texts()
+        XCTAssertEqual(onA, expected)
+        XCTAssertEqual(onB, expected)
+    }
+
+    func testIncrementalSyncCarriesNewDictationsEditsAndFeedback() async throws {
+        let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings)
+        try await a.sync(); try await b.sync()
+
+        await a.history.insert(record("hello", id: "r1"))
+        try await a.sync(full: false, changed: ["history"]); time.advance(1)
+        try await b.sync(full: false)
+        var onB = await b.texts()
+        XCTAssertEqual(onB, ["hello"])
+
+        // Feedback given on the other Mac, plus a Voice Revise result.
+        await b.history.setRecordQualityScore(recordID: "r1", score: -1)
+        await b.history.insertRevision(RecognitionRevisionRecord(
+            id: "rev1", sourceRecordID: "r1", sequence: 0, createdAt: Date(timeIntervalSince1970: 1_790_000_100),
+            instructionText: "shorter", beforeText: "hello", afterText: "hi", intent: .rewrite,
+            scopeKind: .whole, status: "applied"
+        ))
+        try await b.sync(full: false, changed: ["history"]); time.advance(1)
+        try await a.sync(full: false)
+        let scores = await a.history.fetchQualityScores()
+        let revisions = await a.history.fetchRevisions(sourceRecordID: "r1")
+        XCTAssertEqual(scores["r1"], -1)
+        XCTAssertEqual(revisions.map(\.afterText), ["hi"])
+        onB = await b.texts()
+        XCTAssertEqual(onB, ["hello"])
+    }
+
+    func testDecimalsArriveExactly() async throws {
+        let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings)
+        let values = [0.00022494792938232422, 0.012819051742553711, 0.00011834172, 0.1 + 0.2, 3]
+        for (index, value) in values.enumerated() {
+            await a.history.insert(HistoryRecord(
+                id: "r\(index)", createdAt: Date(timeIntervalSince1970: 1_790_000_000), durationSeconds: value,
+                rawText: "", processingMode: nil, processedText: nil, finalText: "", status: "completed",
+                characterCount: 0, asrProvider: nil
+            ))
+        }
+        try await a.sync(); time.advance(1)
+        try await b.sync()
+        let received = await b.history.fetchAll().sorted { $0.id < $1.id }.map(\.durationSeconds)
+        XCTAssertEqual(received, values)
+    }
+
+    func testDeletingHistoryDeletesItEverywhereAndItStaysDeleted() async throws {
+        let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings)
+        for index in 0..<5 { await a.history.insert(record("text \(index)", id: "r\(index)")) }
+        try await a.sync(); time.advance(1)
+        try await b.sync(); time.advance(1)
+
+        await b.history.deleteAll()
+        try await b.sync(full: false, changed: ["history"]); time.advance(1)
+        try await a.sync(full: false); time.advance(1)
+        try await b.sync()
+        try await a.sync()
+        let onA = await a.texts(), onB = await b.texts()
+        XCTAssertEqual(onA, [])
+        XCTAssertEqual(onB, [])
+    }
+
+    /// The case that would hurt most: a Mac whose database was lost must get its
+    /// history back, not delete it from the others.
+    func testLostDatabaseIsRestoredInsteadOfErasingOtherMacs() async throws {
+        let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings)
+        for index in 0..<5 { await a.history.insert(record("text \(index)", id: "r\(index)")) }
+        try await a.sync(); time.advance(1)
+        try await b.sync(); time.advance(1)
+
+        try await b.history.withSyncDatabase { db in
+            try SyncSQLite.execute(db, "DROP TRIGGER t4m_sync_recognition_history_delete;")
+            try SyncSQLite.execute(db, "DELETE FROM recognition_history;")
+        }
+        try await b.sync(); time.advance(1)
+        try await a.sync()
+        let onA = await a.texts()
+        XCTAssertEqual(onA.count, 5)
+        try await b.sync()
+        let onB = await b.texts()
+        XCTAssertEqual(onB.count, 5)
+    }
+
+    func testRecordsFromANewerVersionKeepTheirExtraColumns() async throws {
+        let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings)
+        try await a.history.withSyncDatabase { db in
+            try SyncSQLite.execute(db, "ALTER TABLE recognition_history ADD COLUMN future TEXT;")
+        }
+        await a.history.insert(record("hello", id: "r1"))
+        try await a.history.withSyncDatabase { db in
+            try SyncSQLite.execute(db, "UPDATE recognition_history SET future = 'kept' WHERE id = 'r1';")
+        }
+        try await a.sync(); time.advance(1)
+        let received = try await b.sync()
+        XCTAssertEqual(received.exported, 0, "dropping an unknown column is not a local edit")
+        await b.history.setRecordQualityScore(recordID: "r1", score: -1)
+        try await b.sync(); time.advance(1)
+        try await a.sync()
+        let future = try await a.history.withSyncDatabase { db in
+            try SyncSQLite.rows(db, "SELECT future FROM recognition_history;").first?["future"] as? String
+        }
+        let scores = await a.history.fetchQualityScores()
+        XCTAssertEqual(future, "kept")
+        XCTAssertEqual(scores["r1"], -1)
+    }
+
+    func testOneUnusableRecordDoesNotBlockTheRest() async throws {
+        let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings)
+        try await b.history.withSyncDatabase { db in
+            try SyncSQLite.execute(db, """
+            CREATE TRIGGER reject BEFORE INSERT ON recognition_history WHEN NEW.id = 'bad'
+            BEGIN SELECT RAISE(ABORT, 'no'); END;
+            """)
+        }
+        await a.history.insert(record("bad", id: "bad"))
+        await a.history.insert(record("good", id: "good"))
+        try await a.sync(); time.advance(1)
+        let report = try await b.sync()
+        XCTAssertEqual(report.failedCollections, [])
+        let onB = await b.texts()
+        XCTAssertEqual(onB, ["good"])
+        // And its absence here is not passed on as a deletion.
+        time.advance(1)
+        try await b.sync(); try await a.sync()
+        let onA = await a.texts()
+        XCTAssertEqual(onA, ["bad", "good"])
+    }
+
+    func testAskAnythingSessionWaitsUntilItsAnswerIsFinished() async throws {
+        let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings)
+        let date = Date(timeIntervalSince1970: 1_790_000_000)
+        let session = AskAnythingSession(
+            id: UUID(), title: "Question", usesCustomTitle: false, sourceText: "", createdAt: date,
+            updatedAt: date, status: .answering
+        )
+        let turn = AskAnythingTurn(
+            id: UUID(), sessionID: session.id, ordinal: 1, question: "Why?", answer: "", status: .streaming,
+            errorMessage: nil, createdAt: date, updatedAt: date, completedAt: nil
+        )
+        try await a.ask.createConversation(session: session, firstTurn: turn)
+        try await a.sync(); time.advance(1)
+        try await b.sync()
+        var received = try await b.ask.fetchConversation(id: session.id)
+        XCTAssertNil(received)
+
+        try await a.ask.updateTurnAnswer(
+            id: turn.id, answer: "Because.", status: .completed, errorMessage: nil, updatedAt: date
+        )
+        try await a.sync(full: false, changed: ["ask"]); time.advance(1)
+        try await b.sync(full: false)
+        received = try await b.ask.fetchConversation(id: session.id)
+        XCTAssertEqual(received?.turns.map(\.answer), ["Because."])
+    }
+
+    // MARK: - Settings
+
+    func testHotwordsAddedOnBothMacsAreBothKept() async throws {
+        let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings)
+        try a.write(["Claude", "Codex"], to: "hotwords.json")
+        try await a.sync(); time.advance(1)
+        try await b.sync(); time.advance(1)
+
+        try a.write(["Claude", "Codex", "from a"], to: "hotwords.json")
+        try b.write(["from b", "Claude"], to: "hotwords.json")
+        try await a.sync(); time.advance(1)
+        try await b.sync(); time.advance(1)
+        try await a.sync(); time.advance(1)
+        try await b.sync()
+        XCTAssertEqual(Set(try a.words()), ["Claude", "from a", "from b"])
+        XCTAssertEqual(try a.words(), try b.words())
+    }
+
+    func testClearingAListClearsItEverywhere() async throws {
+        let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings)
+        try a.write(["1", "2", "3", "4"], to: "hotwords.json")
+        try await a.sync(); time.advance(1)
+        try await b.sync(); time.advance(1)
+        try b.write([String](), to: "hotwords.json")
+        try await b.sync(); time.advance(1)
+        try await a.sync()
+        XCTAssertEqual(try a.words(), [])
+    }
+
+    func testMissingListFileIsRestored() async throws {
+        let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings)
+        try a.write(["1", "2"], to: "hotwords.json")
+        try await a.sync(); time.advance(1)
+        try await b.sync(); time.advance(1)
+        try FileManager.default.removeItem(at: b.directory.appendingPathComponent("hotwords.json"))
+        let report = try await b.sync()
+        // The controller polls for unread files, so these must not look damaged.
+        let unread = try await b.engine.unreadFiles()
+        XCTAssertFalse(unread.isEmpty)
+        XCTAssertTrue(report.unreadableFiles.isEmpty)
+        try await a.sync()
+        try await b.sync(full: false)
+        XCTAssertEqual(try a.words(), ["1", "2"])
+        XCTAssertEqual(try b.words(), ["1", "2"])
+    }
+
+    func testJoiningTakesOverVaultSettingsIncludingOnesNeverChangedThere() async throws {
+        let a = try makeMac("a")
+        a.defaults.set("chime", forKey: "tf_startSound")
+        try await a.sync(); time.advance(1)
+
+        let b = try makeMac("b", role: .adoptsVaultSettings)
+        b.defaults.set("keyboard", forKey: "tf_startSound")
+        b.defaults.set("en", forKey: "tf_language")
+        try await b.sync(); time.advance(1)
+        try await a.sync()
+        XCTAssertEqual(b.defaults.string(forKey: "tf_startSound"), "chime")
+        XCTAssertNil(b.defaults.persistentDomain(forName: suites[1])?["tf_language"])
+        XCTAssertEqual(a.defaults.string(forKey: "tf_startSound"), "chime")
+    }
+
+    func testJoiningCanBringThisMacsSettingsAlong() async throws {
+        let a = try makeMac("a")
+        a.defaults.set("chime", forKey: "tf_startSound")
+        try await a.sync(); time.advance(1)
+        let b = try makeMac("b", role: .keepsOwnSettings)
+        b.defaults.set("keyboard", forKey: "tf_startSound")
+        try await b.sync(); time.advance(1)
+        try await a.sync()
+        XCTAssertEqual(a.defaults.string(forKey: "tf_startSound"), "keyboard")
+        XCTAssertEqual(b.defaults.string(forKey: "tf_startSound"), "keyboard")
+    }
+
+    func testLaterEditWinsEvenWhenThisMacsClockIsBehind() async throws {
+        let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings)
+        time.advance(3600)
+        a.defaults.set("chime", forKey: "tf_startSound")
+        try await a.sync()
+        time.advance(-7200)
+        try await b.sync()
+        XCTAssertEqual(b.defaults.string(forKey: "tf_startSound"), "chime")
+        b.defaults.set("keyboard", forKey: "tf_startSound")
+        try await b.sync(); try await a.sync()
+        XCTAssertEqual(a.defaults.string(forKey: "tf_startSound"), "keyboard")
+    }
+
+    func testProviderThatCannotRunHereIsNotAppliedAndNotSentBack() async throws {
+        let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings)
+        b.defaults.set("soniox", forKey: "tf_selectedASRProvider")
+        a.defaults.set("unavailable", forKey: "tf_selectedASRProvider")
+        for _ in 0..<2 {
+            try await a.sync(); time.advance(1)
+            try await b.sync(); time.advance(1)
+        }
+        XCTAssertEqual(a.defaults.string(forKey: "tf_selectedASRProvider"), "unavailable")
+        XCTAssertEqual(b.defaults.string(forKey: "tf_selectedASRProvider"), "soniox")
+    }
+
+    func testShortcutUsedByTwoModesStaysWithTheFirst() async throws {
+        func mode(_ id: String, key: Int) -> [String: Any] {
+            ["id": id, "name": id, "hotkeyBindings": [["id": UUID().uuidString, "keyCode": key, "style": "hold"]]]
+        }
+        let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings)
+        try a.write([mode("A", key: 49)], to: "modes.json")
+        try b.write([mode("B", key: 49)], to: "modes.json")
+        for _ in 0..<2 {
+            try await a.sync(); time.advance(1)
+            try await b.sync(); time.advance(1)
+        }
+        for mac in [a, b] {
+            let data = try Data(contentsOf: mac.directory.appendingPathComponent("modes.json"))
+            let modes = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
+            XCTAssertEqual(modes.map { $0["id"] as? String }, ["A", "B"], mac.name)
+            XCTAssertEqual(modes.map { ($0["hotkeyBindings"] as? [Any])?.count }, [1, 0], mac.name)
+        }
+    }
+
+    func testDocumentNamesCannotLeaveTheDataFolder() {
+        let source = SyncDocumentSource(
+            directory: root, fileNames: ["a.json"], subfolder: "app-snippets",
+            excluded: ["app-snippets/registry.json"]
+        )
+        XCTAssertTrue(source.isAllowed("a.json"))
+        XCTAssertTrue(source.isAllowed("app-snippets/com.example.json"))
+        for name in ["b.json", "../a.json", "app-snippets/../a.json", "app-snippets/../../x.json",
+                     "/etc/x.json", "app-snippets/.hidden.json", "app-snippets/registry.json"] {
+            XCTAssertFalse(source.isAllowed(name), name)
+        }
+    }
+
+    // MARK: - Credentials
+
+    func testCredentialsSyncAndDeletionFollows() async throws {
+        let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings)
+        a.credentials.values["tf_asr_soniox"] = .init(plain: ["model": "rt"], secure: ["apiKey": "secret-value"])
+        try await a.sync(); time.advance(1)
+        try await b.sync(); time.advance(1)
+        XCTAssertEqual(b.credentials.values, a.credentials.values)
+        b.credentials.values = [:]
+        try await b.sync(); time.advance(1)
+        try await a.sync()
+        XCTAssertTrue(a.credentials.values.isEmpty)
+    }
+
+    func testLockedKeychainDoesNotEraseKeysOnOtherMacs() async throws {
+        let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings)
+        a.credentials.values["tf_asr_soniox"] = .init(plain: [:], secure: ["apiKey": "k"])
+        try await a.sync(); time.advance(1)
+        try await b.sync(); time.advance(1)
+        b.credentials.isLocked = true
+        await b.history.insert(record("still syncs"))
+        let report = try await b.sync(); time.advance(1)
+        XCTAssertEqual(report.failedCollections, ["credential"])
+        try await a.sync()
+        XCTAssertEqual(a.credentials.values["tf_asr_soniox"]?.secure["apiKey"], "k")
+        let onA = await a.texts()
+        XCTAssertEqual(onA, ["still syncs"])
+    }
+
+    // MARK: - Folder
+
+    func testAPIKeysNeverReachTheFolderUnsealed() async throws {
+        let a = try makeMac("a")
+        await a.history.insert(record("a sentence"))
+        a.credentials.values["tf_asr_soniox"] = .init(plain: [:], secure: ["apiKey": "secret-value"])
+        try await a.sync()
+        XCTAssertTrue(try unpackedFolder().contains("a sentence"))
+        XCTAssertTrue(try unpackedFolder().contains("tf_asr_soniox"))
+        XCTAssertFalse(try unpackedFolder().contains("secret-value"))
+
+        // Without a key they stay on this Mac altogether.
+        let b = try makeMac("b", role: .keepsOwnSettings, hasSecretKey: false)
+        b.credentials.values["tf_asr_openai"] = .init(plain: [:], secure: ["apiKey": "other-value"])
+        let report = try await b.sync()
+        XCTAssertEqual(report.failedCollections, [])
+        XCTAssertFalse(try unpackedFolder().contains("tf_asr_openai"))
+    }
+
+    /// iCloud Keychain can be slower than iCloud Drive.
+    func testAPIKeysArriveOnceTheSecretKeyDoes() async throws {
+        let a = try makeMac("a")
+        await a.history.insert(record("hello"))
+        a.credentials.values["tf_asr_soniox"] = .init(plain: [:], secure: ["apiKey": "k"])
+        try await a.sync(); time.advance(1)
+
+        let waiting = try makeMac("b", role: .adoptsVaultSettings, hasSecretKey: false)
+        let report = try await waiting.sync(); time.advance(1)
+        let texts = await waiting.texts()
+        XCTAssertEqual(texts, ["hello"])
+        XCTAssertEqual(report.unreadableFiles, [])
+        XCTAssertTrue(waiting.credentials.values.isEmpty)
+
+        let ready = try makeMac("b", role: nil, keepingData: waiting)
+        try await ready.engine.rereadEverything()
+        try await ready.sync(full: false)
+        XCTAssertEqual(ready.credentials.values, a.credentials.values)
+    }
+
+    func testMergingFilesKeepsAPIKeysThatNoLongerSync() async throws {
+        let a = try makeMac("a", compactionThreshold: 2)
+        a.credentials.values["tf_asr_soniox"] = .init(plain: [:], secure: ["apiKey": "k"])
+        try await a.sync(); time.advance(1)
+
+        let off = try makeMac("a", role: nil, compactionThreshold: 2, keepingData: a, credentials: false)
+        for index in 0..<4 {
+            await off.history.insert(record("text \(index)"))
+            try await off.sync(); time.advance(1)
+        }
+        XCTAssertLessThanOrEqual(try folder.list().segments.count, 2)
+
+        let b = try makeMac("b", role: .adoptsVaultSettings)
+        try await b.sync()
+        XCTAssertEqual(b.credentials.values["tf_asr_soniox"]?.secure["apiKey"], "k")
+    }
+
+    private func unpackedFolder() throws -> String {
+        try XCTUnwrap(FileManager.default.enumerator(at: folder.devicesURL, includingPropertiesForKeys: nil))
+            .compactMap { $0 as? URL }.filter { !$0.hasDirectoryPath }
+            .map { String(decoding: try SyncFile.unpack(Data(contentsOf: $0), vaultID: vault.vaultID), as: UTF8.self) }
+            .joined()
+    }
+
+    func testIdleRoundsWriteNothing() async throws {
+        let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings)
+        await a.history.insert(record("hello"))
+        try a.write(["1", "2"], to: "hotwords.json")
+        try b.write(["3"], to: "hotwords.json")
+        for _ in 0..<3 {
+            try await a.sync(); time.advance(1)
+            try await b.sync(); time.advance(1)
+        }
+        let before = try folder.list().segments
+        for _ in 0..<3 {
+            let onA = try await a.sync(), onB = try await b.sync()
+            XCTAssertEqual(onA, SyncEngine.Report())
+            XCTAssertEqual(onB, SyncEngine.Report())
+        }
+        XCTAssertEqual(try folder.list().segments, before)
+        let unread = try await a.engine.unreadFiles()
+        XCTAssertTrue(unread.isEmpty)
+    }
+
+    func testCompactionKeepsEverythingForAMacThatJoinsLater() async throws {
+        let a = try makeMac("a", compactionThreshold: 4), b = try makeMac("b", role: .adoptsVaultSettings)
+        try a.write(["1"], to: "hotwords.json")
+        for index in 0..<8 {
+            await a.history.insert(record("text \(index)", id: "r\(index)"))
+            try await a.sync(full: index == 7); time.advance(1)
+            if index == 2 {
+                try b.write(["2"], to: "hotwords.json")
+                try await b.sync()
+            }
+        }
+        await a.history.delete(id: "r0")
+        try await a.sync()
+        let own = try folder.list().segments.filter { $0.device == "dev-a" }
+        XCTAssertLessThanOrEqual(own.count, 4)
+
+        time.advance(1)
+        let c = try makeMac("c", role: .adoptsVaultSettings)
+        try await c.sync(); try await b.sync(); try await a.sync()
+        let onA = await a.texts(), onB = await b.texts(), onC = await c.texts()
+        XCTAssertEqual(onA.count, 7)
+        XCTAssertEqual(onB, onA)
+        XCTAssertEqual(onC, onA)
+        XCTAssertEqual(Set(try c.words()), ["1", "2"])
+    }
+
+    func testLosingTheStateFileChangesNothing() async throws {
+        let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings)
+        await a.history.insert(record("one", id: "r1"))
+        await a.history.insert(record("two", id: "r2"))
+        try await a.sync(); time.advance(1)
+        try await b.sync(); time.advance(1)
+        await a.history.delete(id: "r2")
+        try await a.sync(); time.advance(1)
+
+        // b never saw the deletion, and then loses its state.
+        SyncStateStore.removeFiles(at: b.directory.appendingPathComponent("state.db"))
+        let restored = try makeMac("b", role: nil, keepingData: b)
+        try await restored.sync(); time.advance(1)
+        try await a.sync()
+        let onA = await a.texts(), onB = await restored.texts()
+        XCTAssertEqual(onA, ["one"])
+        XCTAssertEqual(onB, ["one"])
+    }
+
+    func testReplacedOrMissingVaultStopsSync() async throws {
+        let a = try makeMac("a")
+        try await a.sync()
+        try JSONEncoder().encode(SyncVault()).write(to: folder.vaultURL)
+        await assertThrows(.vaultChanged) { try await a.sync() }
+        try folder.removeEverything()
+        await assertThrows(.vaultMissing) { try await a.sync() }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.root.path))
+        try FileManager.default.removeItem(at: root.appendingPathComponent("iCloud"))
+        await assertThrows(.folderUnavailable) { try await a.sync() }
+    }
+
+    func testDamagedFileIsSkippedAndReported() async throws {
+        let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings)
+        await a.history.insert(record("hello"))
+        try await a.sync()
+        try Data("junk".utf8).write(to: folder.deviceURL("dev-a").appendingPathComponent("0000000000001-x.t4sync"))
+        let report = try await b.sync()
+        XCTAssertEqual(report.unreadableFiles, ["dev-a/0000000000001-x.t4sync"])
+        let onB = await b.texts()
+        XCTAssertEqual(onB, ["hello"])
+    }
+
+    func testDevicesAreListedByName() async throws {
+        let a = try makeMac("Studio"), b = try makeMac("Book", role: .adoptsVaultSettings)
+        try await a.sync(); try await b.sync()
+        let devices = try await a.engine.devices()
+        XCTAssertEqual(devices.map(\.name), ["Studio", "Book"])
+        XCTAssertEqual(devices.map(\.isThisMac), [true, false])
+    }
+
+    private func assertThrows(
+        _ expected: SyncError, file: StaticString = #filePath, line: UInt = #line,
+        _ body: () async throws -> Void
+    ) async {
+        do {
+            try await body()
+            XCTFail("expected \(expected)", file: file, line: line)
+        } catch { XCTAssertEqual(error as? SyncError, expected, file: file, line: line) }
+    }
+}
+
+final class SyncFileTests: XCTestCase {
+    func testDamagedOrForeignFilesAreRejected() throws {
+        let file = try SyncFile.pack(Data("text".utf8), vaultID: "one")
+        XCTAssertEqual(try SyncFile.unpack(file, vaultID: "one"), Data("text".utf8))
+        XCTAssertEqual(try SyncFile.unpack(SyncFile.pack(Data(), vaultID: "one"), vaultID: "one"), Data())
+        XCTAssertThrowsError(try SyncFile.unpack(file, vaultID: "two"))
+        XCTAssertThrowsError(try SyncFile.unpack(file.dropLast(), vaultID: "one"))
+        XCTAssertThrowsError(try SyncFile.unpack(Data("T4MS1".utf8), vaultID: "one"))
+    }
+
+    func testSealedValueOnlyOpensAsItsOwnRecord() throws {
+        let key = SymmetricKey(size: .bits256)
+        let sealed = try SyncSecretKey.seal(Data("sk-1".utf8), key: key, context: "a")
+        XCTAssertEqual(try SyncSecretKey.open(sealed, key: key, context: "a"), Data("sk-1".utf8))
+        XCTAssertThrowsError(try SyncSecretKey.open(sealed, key: key, context: "b"))
+        XCTAssertThrowsError(try SyncSecretKey.open(sealed, key: SymmetricKey(size: .bits256), context: "a"))
+    }
+
+    func testContainerFolderPath() {
+        XCTAssertEqual(
+            SyncFolder.containerPath("iCloud.com.type4me.app"), "iCloud~com~type4me~app/Documents"
+        )
+    }
+}
+
+final class SyncedPreferencesTests: XCTestCase {
+    func testNoPreferenceIsBothSyncedAndLocal() {
+        XCTAssertEqual(SyncedPreferences.synced.intersection(SyncedPreferences.localOnly), [])
+    }
+
+    /// A new preference has to be put on one of the two lists.
+    func testEveryPreferenceIsClassified() throws {
+        let sources = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/Type4Me")
+        let pattern = try NSRegularExpression(pattern: #""(tf_[A-Za-z0-9_]+)""#)
+        var keys = Set<String>()
+        let files = try XCTUnwrap(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
+        for case let file as URL in files where file.pathExtension == "swift" && file.lastPathComponent != "SyncedPreferences.swift" {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            for match in pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+                keys.insert(String(text[Range(match.range(at: 1), in: text)!]))
+            }
+        }
+        XCTAssertGreaterThan(keys.count, 50)
+        let known = SyncedPreferences.synced.union(SyncedPreferences.localOnly)
+        XCTAssertEqual(keys.subtracting(known), [], "add these to SyncedPreferences")
+    }
+
+    func testValuesKeepTheirType() throws {
+        for value in [true, 3, 0.5, "text", Data([1, 2]), ["a", "b"]] as [Any] {
+            let decoded = try XCTUnwrap(SyncPreferencesSource.decode(SyncPreferencesSource.encode(value)))
+            XCTAssertEqual(decoded.value as? NSObject, value as? NSObject)
+        }
+        let unset = try XCTUnwrap(SyncPreferencesSource.decode(SyncPreferencesSource.encode(nil)))
+        XCTAssertNil(unset.value)
+    }
+}
+
+@MainActor
+final class SyncStatusTextTests: XCTestCase {
+    func testEveryMessageFollowsTheLanguage() {
+        let previous = UserDefaults.standard.string(forKey: "tf_language")
+        defer { UserDefaults.standard.set(previous, forKey: "tf_language") }
+        let errors: [SyncError] = [
+            .folderUnavailable, .accessDenied, .vaultMissing, .vaultChanged, .vaultAlreadyExists,
+            .vaultDownloading, .unsupportedVersion, .keychainUnavailable, .backupFailed,
+            .stateUnavailable, .corruptData("x"),
+        ]
+        let statuses: [SyncController.Status] =
+            [.notSetUp, .paused, .idle, .syncing, .waitingForDownload(2), .incomplete] + errors.map { .failed($0) }
+        let credentials: [SyncController.CredentialStatus] = [.ready, .waitingForKeychain, .unsupported]
+        func texts() -> [String] {
+            statuses.map { SyncStatusText.status($0, lastSync: nil) } + credentials.map(SyncStatusText.credentials)
+        }
+        UserDefaults.standard.set("zh", forKey: "tf_language")
+        let chinese = texts()
+        UserDefaults.standard.set("en", forKey: "tf_language")
+        let english = texts()
+        for (zh, en) in zip(chinese, english) {
+            XCTAssertNotNil(zh.range(of: #"\p{Han}"#, options: .regularExpression), zh)
+            XCTAssertNil(en.range(of: #"\p{Han}"#, options: .regularExpression), en)
+        }
+    }
+}

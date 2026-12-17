@@ -141,6 +141,10 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
 
             Spacer().frame(height: 16)
 
+            SyncSettingsSection()
+
+            Spacer().frame(height: 16)
+
             // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
             // CARD 3: 系统权限
             // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -239,6 +243,18 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
         }
         .onReceive(NotificationCenter.default.publisher(for: .audioInputDevicesDidChange)) { _ in
             refreshMicrophones()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .reviseSettingsDidChange)) { _ in
+            // Sync can replace these while the page is open. Saving from a stale
+            // copy would undo the other Mac's change.
+            let current = ReviseSettingsStore.shared.load()
+            guard current != reviseSettings else { return }
+            reviseSettings = current
+            reviseKeyCode = current.hotkey?.keyCode
+            reviseModifiers = current.hotkey?.modifiers
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .pasteLastResultShortcutDidChange)) { _ in
+            pasteLastResultHotkey = PasteLastResultShortcut.load()
         }
         .sheet(isPresented: $showMicrophonePrioritySheet) {
             MicrophonePrioritySheet(

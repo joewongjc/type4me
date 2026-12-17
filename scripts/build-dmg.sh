@@ -191,6 +191,10 @@ xattr -cr "$APP"
 
 COMMON=(--force --options runtime --timestamp="$TIMESTAMP_URL" --sign "$SIGNING_IDENTITY")
 if [ "$SIGNING_IDENTITY" != "-" ]; then
+    bash "$SCRIPT_DIR/icloud-entitlements.sh" \
+        "$APP" "$SIGNING_IDENTITY" "$APP_ENTITLEMENTS" "$OUT_DIR/app-entitlements.plist"
+    APP_ENTITLEMENTS="$OUT_DIR/app-entitlements.plist"
+
     echo "Re-signing nested code inside-out..."
 
     if [ -d "$APP/Contents/Frameworks" ]; then

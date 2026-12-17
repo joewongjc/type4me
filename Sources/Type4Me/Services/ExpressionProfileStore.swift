@@ -281,6 +281,8 @@ actor ExpressionProfileStore {
         )
     }
 
+    func invalidateCache() { cached = nil }
+
     func clear(at date: Date = Date()) throws {
         var empty = ExpressionProfileDocument()
         empty.expressionLearningResetAt = date
