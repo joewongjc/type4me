@@ -10,6 +10,7 @@ struct HomeView: View {
     @ObservedObject private var modes = ModeStore.shared
     @State private var query = ""
     @State private var filter: DictationMode?
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     private var filtered: [HistoryEntry] {
         history.entries.filter { entry in
@@ -34,48 +35,81 @@ struct HomeView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Image("Wordmark")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(height: 34)
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 6)
-                    .accessibilityLabel("Type4Me")
-                    .accessibilityAddTraits(.isHeader)
-
-                if let update = updates.available {
-                    UpdateCard(update: update) { updates.dismiss() }
+        // Wide screens, such as iPhone Duo open, put the cards and the
+        // history side by side, split at the fold so no card straddles it.
+        GeometryReader { proxy in
+            if horizontalSizeClass == .regular, let split = ColumnSplit(proxy: proxy, minimumColumn: 320) {
+                HStack(alignment: .top, spacing: split.gap) {
+                    column { overview }
+                        .frame(width: split.leading)
+                    // Down by the wordmark's top padding, so the search
+                    // field starts level with it.
+                    column(top: 6) { historySection }
+                        .frame(width: split.trailing)
                 }
-                if !AppSettings.syncedFromMac {
-                    ImportCard()
-                }
-                StatsCard()
-
-                if history.entries.isEmpty {
-                    EmptyHistoryCard()
-                } else {
-                    searchField
-                    filterChips
-                    results
-                        // A quick cross-fade between filters instead of rows
-                        // sliding in from below.
-                        .id(filter)
-                        .transition(.opacity)
+            } else {
+                column {
+                    overview
+                    historySection
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 28)
         }
-        .scrollIndicators(.hidden)
-        .scrollDismissesKeyboard(.immediately)
         // No navigation bar on Home, so supply the soft scroll-edge blur
         // under the status bar ourselves.
         .safeAreaBar(edge: .top) { Color.clear.frame(height: 0) }
         .scrollEdgeEffectStyle(.soft, for: .top)
         .background(DottedCanvas())
         .toolbar(.hidden, for: .navigationBar)
+    }
+
+    /// One scrolling column, centred at a reading width when the screen is
+    /// wider than that.
+    private func column(top: CGFloat = 0, @ViewBuilder _ content: () -> some View) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) { content() }
+                .padding(.top, top)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 28)
+                .frame(maxWidth: ReadableWidth.page)
+                .frame(maxWidth: .infinity)
+        }
+        .scrollIndicators(.hidden)
+        .scrollDismissesKeyboard(.immediately)
+    }
+
+    @ViewBuilder
+    private var overview: some View {
+        Image("Wordmark")
+            .resizable()
+            .scaledToFit()
+            .frame(height: 34)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 6)
+            .accessibilityLabel("Type4Me")
+            .accessibilityAddTraits(.isHeader)
+
+        if let update = updates.available {
+            UpdateCard(update: update) { updates.dismiss() }
+        }
+        if !AppSettings.syncedFromMac {
+            ImportCard()
+        }
+        StatsCard()
+    }
+
+    @ViewBuilder
+    private var historySection: some View {
+        if history.entries.isEmpty {
+            EmptyHistoryCard()
+        } else {
+            searchField
+            filterChips
+            results
+                // A quick cross-fade between filters instead of rows
+                // sliding in from below.
+                .id(filter)
+                .transition(.opacity)
+        }
     }
 
     /// Every day's card, or a note when the search or filter matches nothing.
@@ -143,6 +177,9 @@ struct HomeView: View {
             }
         }
         .scrollClipDisabled()
+        // Run out through the page margin to the screen edge, but no
+        // further: iPhone Duo keeps its status bar and tabs past that edge.
+        .mask { Rectangle().padding(.horizontal, -16).padding(.vertical, -12) }
     }
 
     private func chip(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
@@ -439,24 +476,34 @@ struct SessionStartedView: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let top = proxy.safeAreaInsets.top
+            let insets = proxy.safeAreaInsets
+            let top = insets.top
+            // iPhone Duo (and any phone held sideways) keeps the status bar
+            // out of the top edge, so there is no top-left link to point at.
+            let topStatusBar = top > 0 && top >= max(insets.leading, insets.trailing)
             ZStack(alignment: .topLeading) {
                 DottedCanvas()
-                BackLinkPointer(statusBarHeight: top)
-                    .ignoresSafeArea()
-                content
+                if topStatusBar {
+                    BackLinkPointer(statusBarHeight: top)
+                        .ignoresSafeArea()
+                }
+                content(topStatusBar: topStatusBar)
                     .padding(.top, 96)
                     .padding(.horizontal, 24)
                     .padding(.bottom, 20)
+                    // Wide screens keep it to the left half, off the fold.
+                    .frame(maxWidth: ReadableWidth.page, alignment: .leading)
                 HomeBarSwipeHint()
                     .ignoresSafeArea()
             }
         }
     }
 
-    private var content: some View {
+    private func content(topStatusBar: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(L("点左上角\n回到刚才的 App", "Tap the top-left corner\nto go back"))
+            Text(topStatusBar
+                ? L("点左上角\n回到刚才的 App", "Tap the top-left corner\nto go back")
+                : L("点状态栏里的「◀」\n回到刚才的 App", "Tap ◀ in the status bar\nto go back"))
                 .font(.system(size: 34, weight: .heavy))
                 .foregroundStyle(T4.ink)
                 .accessibilityAddTraits(.isHeader)
