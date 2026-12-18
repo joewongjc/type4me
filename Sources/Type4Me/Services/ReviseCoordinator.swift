@@ -6,10 +6,21 @@ import Type4MeReviseCore
 struct ReviseLearningResumePlan: Sendable {
     let shouldResume: Bool
     let modeID: UUID
+    /// Which learning ran on the original output, so a revision resumes the
+    /// same kinds and never starts expression learning for a non-Intelli-Sense mode.
+    let correctionEnabled: Bool
+    let expressionLearningEnabled: Bool
 
-    init(shouldResume: Bool, modeID: UUID) {
+    init(
+        shouldResume: Bool,
+        modeID: UUID,
+        correctionEnabled: Bool = true,
+        expressionLearningEnabled: Bool = true
+    ) {
         self.shouldResume = shouldResume
         self.modeID = modeID
+        self.correctionEnabled = correctionEnabled
+        self.expressionLearningEnabled = expressionLearningEnabled
     }
 }
 

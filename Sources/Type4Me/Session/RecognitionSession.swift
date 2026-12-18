@@ -523,6 +523,9 @@ actor RecognitionSession {
     private var captureContextForTesting: (@Sendable (TargetApplicationContext, IntelliSenseSettings) async -> IntelliSenseContextSnapshot)?
     private var applySnippetsForTesting: (@Sendable (String, String?) -> SnippetApplication)?
     private var capturesTextOutputForTesting = false
+    /// Test seam: replaces the global correction-detection switch so tests do
+    /// not depend on the machine's UserDefaults.
+    private var correctionDetectionEnabledForTesting: Bool?
 
     typealias IntelliSenseOutputForTesting = (
         text: String,
@@ -546,9 +549,11 @@ actor RecognitionSession {
             SnippetApplication(text: text, appliedRules: [])
         },
         currentTarget: @escaping @Sendable () -> TargetApplicationContext,
-        capture: @escaping @Sendable (TargetApplicationContext, IntelliSenseSettings) async -> IntelliSenseContextSnapshot
+        capture: @escaping @Sendable (TargetApplicationContext, IntelliSenseSettings) async -> IntelliSenseContextSnapshot,
+        correctionDetectionEnabled: Bool? = nil
     ) async -> IntelliSenseOutputForTesting? {
         freezeIntelliSenseForTesting(snapshot: startingSnapshot, settings: settings)
+        correctionDetectionEnabledForTesting = correctionDetectionEnabled ?? settings.correctionDetectionEnabled
         intelliSenseSettings = settings
         targetBundleId = startingSnapshot.bundleIdentifier
         intelliSenseTarget = TargetApplicationContext(
@@ -573,6 +578,7 @@ actor RecognitionSession {
             captureContextForTesting = nil
             applySnippetsForTesting = nil
             capturesTextOutputForTesting = false
+            correctionDetectionEnabledForTesting = nil
         }
         await finishTextOutput(text, generation: sessionGeneration, stopStartedAt: .now, needsLLM: true)
         return capturedTextOutputForTesting
@@ -2628,7 +2634,19 @@ actor RecognitionSession {
             let failedLLM = llmFailed
             let recordId = UUID().uuidString
             let modeID = currentMode.id
-            let sessionSettings = intelliSenseRequestContext?.settings ?? intelliSenseSettings
+            let frozenSessionSettings = intelliSenseRequestContext?.settings ?? intelliSenseSettings
+            // Other modes never load Intelli Sense settings, but correction
+            // detection runs in every mode and must still honor its app blacklist.
+            let sessionSettings: IntelliSenseSettings?
+            if let frozenSessionSettings {
+                sessionSettings = frozenSessionSettings
+            } else if isManualInput {
+                sessionSettings = nil
+            } else {
+                sessionSettings = await intelliSenseSettingsLoader()
+            }
+            let correctionDetectionEnabled = correctionDetectionEnabledForTesting
+                ?? CorrectionDetectionPreference.isEnabled()
             let contextAvailability = intelliSenseRequestContext?.snapshot.availability
             let isAutomation = isAutomationTarget
             let currentFrontmostBundleId = currentIntelliSenseTarget().bundleIdentifier
@@ -2649,6 +2667,7 @@ actor RecognitionSession {
             }()
             let learningPlan = PostInjectionLearningPlan.resolve(
                 settings: sessionSettings,
+                correctionDetectionEnabled: correctionDetectionEnabled,
                 modeID: modeID,
                 startedModeID: intelliSenseStartedModeID,
                 isCrossModeFallback: intelliSenseCrossModeFallback,
@@ -2659,6 +2678,7 @@ actor RecognitionSession {
             )
             let baseLearningEligible = !isManualInput && PostInjectionLearningPlan.isBaseEligible(
                 settings: sessionSettings,
+                correctionDetectionEnabled: correctionDetectionEnabled,
                 modeID: modeID,
                 startedModeID: intelliSenseStartedModeID,
                 isCrossModeFallback: intelliSenseCrossModeFallback,
@@ -2828,7 +2848,7 @@ actor RecognitionSession {
                let context = injectionResult.observationContext {
                 let actualBundleID = context.bundleIdentifier
                 let actualAvailability: ContextAvailability? = {
-                    if intelliSenseSettings?.isBlacklisted(bundleIdentifier: actualBundleID) == true {
+                    if sessionSettings?.isBlacklisted(bundleIdentifier: actualBundleID) == true {
                         return .blacklisted
                     }
                     if actualBundleID == intelliSenseTarget?.bundleIdentifier {
@@ -2837,7 +2857,8 @@ actor RecognitionSession {
                     return nil
                 }()
                 let effectiveLearningPlan = PostInjectionLearningPlan.resolve(
-                    settings: intelliSenseSettings,
+                    settings: sessionSettings,
+                    correctionDetectionEnabled: correctionDetectionEnabled,
                     modeID: currentMode.id,
                     startedModeID: intelliSenseStartedModeID,
                     isCrossModeFallback: intelliSenseCrossModeFallback,
@@ -2871,7 +2892,12 @@ actor RecognitionSession {
                 await ReviseCoordinator.shared.registerTarget(
                     context: context,
                     sourceModeKind: sourceKind,
-                    learningResumePlan: ReviseLearningResumePlan(shouldResume: effectiveShouldTrackLearning, modeID: currentMode.id)
+                    learningResumePlan: ReviseLearningResumePlan(
+                        shouldResume: effectiveShouldTrackLearning,
+                        modeID: currentMode.id,
+                        correctionEnabled: effectiveLearningPlan.correctionEnabled,
+                        expressionLearningEnabled: effectiveLearningPlan.expressionLearningEnabled
+                    )
                 )
 
                 if effectiveShouldTrackLearning {
@@ -3562,7 +3588,7 @@ actor RecognitionSession {
             expressionProfile = nil
         }
         DebugFileLogger.log(
-            "intelli sense context app=\(snapshot.appCategory.rawValue) control=\(snapshot.controlCategory.rawValue) availability=\(snapshot.availability.rawValue) beforeLength=\(snapshot.contextBeforeCursor.count) afterLength=\(snapshot.contextAfterCursor.count) truncated=\(snapshot.wasTruncated) layers=app:\(settings.applicationAwarenessEnabled),context:\(settings.contextAwarenessEnabled),expression:\(settings.expressionLearningEnabled),correction:\(settings.correctionDetectionEnabled) profileScope=\(expressionProfile?.sourceScope ?? "none") profileDirectives=\(expressionProfile?.directives.count ?? 0)"
+            "intelli sense context app=\(snapshot.appCategory.rawValue) control=\(snapshot.controlCategory.rawValue) availability=\(snapshot.availability.rawValue) beforeLength=\(snapshot.contextBeforeCursor.count) afterLength=\(snapshot.contextAfterCursor.count) truncated=\(snapshot.wasTruncated) layers=app:\(settings.applicationAwarenessEnabled),context:\(settings.contextAwarenessEnabled),expression:\(settings.expressionLearningEnabled),correction:\(CorrectionDetectionPreference.isEnabled()) profileScope=\(expressionProfile?.sourceScope ?? "none") profileDirectives=\(expressionProfile?.directives.count ?? 0)"
         )
         intelliSenseRequestContext = IntelliSenseRequestContext(
             settings: settings,
@@ -3869,12 +3895,14 @@ actor RecognitionSession {
               intelliSenseStartedModeID == ProcessingMode.intelliSenseId,
               !intelliSenseCrossModeFallback else { return nil }
 
-        let settings: IntelliSenseSettings
+        var settings: IntelliSenseSettings
         if let frozenSettings = intelliSenseRequestContext?.settings ?? intelliSenseSettings {
             settings = frozenSettings
         } else {
             settings = await IntelliSenseSettingsStore.shared.load()
         }
+        // Correction detection is a global switch now; record its actual state.
+        settings.correctionDetectionEnabled = CorrectionDetectionPreference.isEnabled()
         let snapshot: IntelliSenseContextSnapshot
         if let frozen = intelliSenseRequestContext?.snapshot {
             snapshot = frozen
@@ -4353,7 +4381,8 @@ actor RecognitionSession {
                     )
                     await historyStore.insertRevision(revRecord)
 
-                    if prepared.learningResumePlan?.shouldResume == true,
+                    if let resumePlan = prepared.learningResumePlan,
+                       resumePlan.shouldResume,
                        let newContext = success.trackingContext {
                         let category = AppContextClassifier.classify(
                             bundleIdentifier: newContext.bundleIdentifier,
@@ -4363,8 +4392,9 @@ actor RecognitionSession {
                             PostInjectionLearningCoordinator.shared.begin(
                                 newContext,
                                 options: PostInjectionLearningOptions(
-                                    correctionEnabled: true,
-                                    expressionLearningEnabled: true,
+                                    correctionEnabled: resumePlan.correctionEnabled
+                                        && CorrectionDetectionPreference.isEnabled(),
+                                    expressionLearningEnabled: resumePlan.expressionLearningEnabled,
                                     appCategory: category
                                 )
                             )

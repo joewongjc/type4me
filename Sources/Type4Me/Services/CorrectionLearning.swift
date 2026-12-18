@@ -551,6 +551,20 @@ struct PostInjectionLearningOptions: Equatable, Sendable {
     var appCategory: ApplicationCategory
 }
 
+/// Global switch for correction detection. It applies to every processing
+/// mode, not only Intelli Sense, and is on unless the user turns it off.
+/// The key predates the switch (it was the pre-Intelli-Sense setting), so a
+/// value saved by an old build, and the copy synced from another Mac, still count.
+enum CorrectionDetectionPreference {
+    static let storageKey = "tf_autoCorrectionLearningEnabled"
+    static let defaultValue = true
+
+    static func isEnabled(userDefaults: UserDefaults = .standard) -> Bool {
+        guard userDefaults.object(forKey: storageKey) != nil else { return defaultValue }
+        return userDefaults.bool(forKey: storageKey)
+    }
+}
+
 struct PostInjectionLearningPlan: Equatable, Sendable {
     let correctionEnabled: Bool
     let expressionLearningEnabled: Bool
@@ -559,8 +573,11 @@ struct PostInjectionLearningPlan: Equatable, Sendable {
         correctionEnabled || expressionLearningEnabled
     }
 
+    /// Correction detection follows the global switch in every mode.
+    /// Expression learning stays an Intelli Sense layer.
     static func isBaseEligible(
         settings: IntelliSenseSettings?,
+        correctionDetectionEnabled: Bool,
         modeID: UUID,
         startedModeID: UUID?,
         isCrossModeFallback: Bool,
@@ -570,20 +587,19 @@ struct PostInjectionLearningPlan: Equatable, Sendable {
     ) -> Bool {
         guard !aborted,
               !guardRejected,
-              contextAvailability != .sensitive,
-              modeID == ProcessingMode.intelliSenseId,
-              let settings else { return false }
+              contextAvailability != .sensitive else { return false }
 
-        let correctionEligible = settings.correctionDetectionEnabled
-        let expressionEligible = settings.expressionLearningEnabled
-            && !isCrossModeFallback
-            && startedModeID == ProcessingMode.intelliSenseId
-
-        return correctionEligible || expressionEligible
+        return correctionDetectionEnabled || isExpressionEligible(
+            settings: settings,
+            modeID: modeID,
+            startedModeID: startedModeID,
+            isCrossModeFallback: isCrossModeFallback
+        )
     }
 
     static func resolve(
         settings: IntelliSenseSettings?,
+        correctionDetectionEnabled: Bool,
         modeID: UUID,
         startedModeID: UUID?,
         isCrossModeFallback: Bool,
@@ -594,6 +610,7 @@ struct PostInjectionLearningPlan: Equatable, Sendable {
     ) -> Self {
         let isBase = isBaseEligible(
             settings: settings,
+            correctionDetectionEnabled: correctionDetectionEnabled,
             modeID: modeID,
             startedModeID: startedModeID,
             isCrossModeFallback: isCrossModeFallback,
@@ -605,12 +622,26 @@ struct PostInjectionLearningPlan: Equatable, Sendable {
             || settings?.isBlacklisted(bundleIdentifier: targetBundleIdentifier) == true
         let common = isBase && !blocked
         return Self(
-            correctionEnabled: common && settings?.correctionDetectionEnabled == true,
-            expressionLearningEnabled: common
-                && settings?.expressionLearningEnabled == true
-                && !isCrossModeFallback
-                && startedModeID == ProcessingMode.intelliSenseId
+            correctionEnabled: common && correctionDetectionEnabled,
+            expressionLearningEnabled: common && isExpressionEligible(
+                settings: settings,
+                modeID: modeID,
+                startedModeID: startedModeID,
+                isCrossModeFallback: isCrossModeFallback
+            )
         )
+    }
+
+    private static func isExpressionEligible(
+        settings: IntelliSenseSettings?,
+        modeID: UUID,
+        startedModeID: UUID?,
+        isCrossModeFallback: Bool
+    ) -> Bool {
+        modeID == ProcessingMode.intelliSenseId
+            && startedModeID == ProcessingMode.intelliSenseId
+            && !isCrossModeFallback
+            && settings?.expressionLearningEnabled == true
     }
 }
 
@@ -618,7 +649,7 @@ struct PostInjectionLearningPlan: Equatable, Sendable {
 final class PostInjectionLearningCoordinator: NSObject {
     static let shared = PostInjectionLearningCoordinator()
 
-    nonisolated static let enabledDefaultsKey = "tf_autoCorrectionLearningEnabled"
+    nonisolated static let enabledDefaultsKey = CorrectionDetectionPreference.storageKey
 
     private struct ActiveObservation {
         let context: CorrectionObservationContext
@@ -671,6 +702,12 @@ final class PostInjectionLearningCoordinator: NSObject {
             name: .intelliSenseSettingsDidChange,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(correctionPreferenceDidChange),
+            name: UserDefaults.didChangeNotification,
+            object: nil
+        )
         NSWorkspace.shared.notificationCenter.addObserver(
             self,
             selector: #selector(applicationDidTerminate(_:)),
@@ -687,11 +724,14 @@ final class PostInjectionLearningCoordinator: NSObject {
     var isPanelControllerLoaded: Bool { panelController != nil }
 
     static var isEnabled: Bool {
-        UserDefaults.standard.bool(forKey: enabledDefaultsKey)
+        CorrectionDetectionPreference.isEnabled()
     }
 
+    /// Edits are observed after any mode's output. Which kinds of learning run
+    /// is decided by `PostInjectionLearningPlan`; expression learning stays
+    /// limited to Intelli Sense there.
     static func supports(modeID: UUID) -> Bool {
-        modeID == ProcessingMode.intelliSenseId
+        true
     }
 
     func begin(
@@ -911,7 +951,7 @@ final class PostInjectionLearningCoordinator: NSObject {
                 return
             }
             active.options.correctionEnabled = active.options.correctionEnabled
-                && settings.correctionDetectionEnabled
+                && CorrectionDetectionPreference.isEnabled()
             active.options.expressionLearningEnabled = active.options.expressionLearningEnabled
                 && settings.expressionLearningEnabled
             guard active.options.correctionEnabled || active.options.expressionLearningEnabled else {
@@ -919,6 +959,22 @@ final class PostInjectionLearningCoordinator: NSObject {
                 return
             }
             self.active = active
+        }
+    }
+
+    /// The global switch lives in UserDefaults, so turning it off has to stop
+    /// an observation that is already running.
+    /// UserDefaults may post this from any thread.
+    @objc nonisolated private func correctionPreferenceDidChange() {
+        Task { @MainActor [weak self] in
+            guard let self, let active = self.active, active.options.correctionEnabled,
+                  !CorrectionDetectionPreference.isEnabled()
+            else { return }
+            if active.options.expressionLearningEnabled {
+                self.active?.options.correctionEnabled = false
+            } else {
+                self.finalizeObservation(reason: .settingsDisabled, hidePanel: true)
+            }
         }
     }
 
