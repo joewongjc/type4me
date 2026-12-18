@@ -2645,8 +2645,12 @@ actor RecognitionSession {
             } else {
                 sessionSettings = await intelliSenseSettingsLoader()
             }
+            #if DEBUG
             let correctionDetectionEnabled = correctionDetectionEnabledForTesting
                 ?? CorrectionDetectionPreference.isEnabled()
+            #else
+            let correctionDetectionEnabled = CorrectionDetectionPreference.isEnabled()
+            #endif
             let contextAvailability = intelliSenseRequestContext?.snapshot.availability
             let isAutomation = isAutomationTarget
             let currentFrontmostBundleId = currentIntelliSenseTarget().bundleIdentifier
