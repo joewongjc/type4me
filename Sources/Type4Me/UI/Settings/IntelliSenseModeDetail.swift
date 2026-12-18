@@ -19,6 +19,8 @@ struct IntelliSenseModeDetail: View, SettingsCardHelpers {
     @State private var isLoaded = false
     @State private var saveTask: Task<Void, Never>?
     @State private var statusMessage: String?
+    @AppStorage(CorrectionDetectionPreference.storageKey)
+    private var correctionDetectionEnabled = CorrectionDetectionPreference.defaultValue
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -59,13 +61,13 @@ struct IntelliSenseModeDetail: View, SettingsCardHelpers {
                     keyPath: \.expressionLearningEnabled
                 )
                 SettingsDivider()
-                awarenessToggle(
-                    L("纠错词检测（Beta）", "Correction Detection (Beta)"),
+                settingsToggleRow(
+                    L("纠错词检测", "Correction Detection"),
                     subtitle: L(
-                        "在本地短暂观察智能感知输出后的修改，最后修改结果可保存到历史；纠错词经你确认后才加入全局生词表。",
-                        "Locally observe edits after Intelli Sense output and save the last edit with its history record; a correction joins global vocabulary only after you confirm it."
+                        "智能感知默认包含。这是全局开关，对所有模式生效，和「通用设置 → 纠错学习」是同一个开关。",
+                        "Included with Intelli Sense. This is a global switch for every mode, the same one as General Settings → Correction Learning."
                     ),
-                    keyPath: \.correctionDetectionEnabled
+                    isOn: $correctionDetectionEnabled
                 )
             }
 

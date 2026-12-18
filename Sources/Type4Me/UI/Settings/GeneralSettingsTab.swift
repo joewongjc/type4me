@@ -39,6 +39,8 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
     }
     @AppStorage("tf_micKeepAlive") private var micKeepAlive = false
     @AppStorage(ASRSampleArchive.enabledKey) private var saveASRSamples = false
+    @AppStorage(CorrectionDetectionPreference.storageKey)
+    private var correctionDetectionEnabled = CorrectionDetectionPreference.defaultValue
     @AppStorage(CrossModeFinishPreference.storageKey) private var allowCrossModeFinish = CrossModeFinishPreference.defaultValue
     @AppStorage(HotkeyManager.escapeCancelsRecordingKey)
     private var escapeCancelsRecording = HotkeyManager.escapeCancelsRecordingDefault
@@ -117,6 +119,16 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                     SettingsDivider()
                     reviseHotkeyStyleRow
                 }
+            }
+
+            Spacer().frame(height: 16)
+
+            // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+            // CARD: 纠错学习
+            // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+            settingsGroupCard(L("纠错学习", "Correction Learning"), icon: "text.badge.checkmark") {
+                correctionDetectionRow
             }
 
             Spacer().frame(height: 16)
@@ -532,6 +544,18 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                 }
             }
         }
+    }
+
+    private var correctionDetectionRow: some View {
+        settingsToggleRow(
+            L("纠错词检测", "Correction Detection"),
+            subtitle: L(
+                "对所有模式生效：输出后在本地短暂观察你的修改，改动结果存进对应历史；发现改错的词会询问你，确认后才加入生词表。智能感知黑名单里的 App 不观察。",
+                "Works in every mode: briefly watches your edits after output on this Mac and saves the result with its history record. A corrected word joins your vocabulary only after you confirm it. Apps on the Intelli Sense blacklist are never watched."
+            ),
+            isOn: $correctionDetectionEnabled
+        )
+        .accessibilityLabel(L("纠错词检测", "Correction Detection"))
     }
 
     // MARK: - Revise Settings Rows

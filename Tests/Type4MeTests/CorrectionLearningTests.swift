@@ -416,6 +416,7 @@ final class CorrectionLearningEligibilityTests: XCTestCase {
 
         let normal = PostInjectionLearningPlan.resolve(
             settings: settings,
+            correctionDetectionEnabled: true,
             modeID: ProcessingMode.intelliSenseId,
             startedModeID: ProcessingMode.intelliSenseId,
             isCrossModeFallback: false,
@@ -429,6 +430,7 @@ final class CorrectionLearningEligibilityTests: XCTestCase {
 
         let crossMode = PostInjectionLearningPlan.resolve(
             settings: settings,
+            correctionDetectionEnabled: true,
             modeID: ProcessingMode.intelliSenseId,
             startedModeID: ProcessingMode.directId,
             isCrossModeFallback: true,
@@ -443,6 +445,7 @@ final class CorrectionLearningEligibilityTests: XCTestCase {
         for availability in [ContextAvailability.sensitive, .blacklisted] {
             let blocked = PostInjectionLearningPlan.resolve(
                 settings: settings,
+                correctionDetectionEnabled: true,
                 modeID: ProcessingMode.intelliSenseId,
                 startedModeID: ProcessingMode.intelliSenseId,
                 isCrossModeFallback: false,
@@ -467,12 +470,99 @@ final class CorrectionLearningEligibilityTests: XCTestCase {
     }
 
     @MainActor
-    func testOnlyIntelliSenseIsSupported() {
+    func testEveryModeIsSupported() {
         XCTAssertTrue(CorrectionLearningCoordinator.supports(modeID: ProcessingMode.intelliSenseId))
-        XCTAssertFalse(CorrectionLearningCoordinator.supports(modeID: ProcessingMode.directId))
-        XCTAssertFalse(CorrectionLearningCoordinator.supports(modeID: ProcessingMode.formalWritingId))
-        XCTAssertFalse(CorrectionLearningCoordinator.supports(modeID: ProcessingMode.translateId))
-        XCTAssertFalse(CorrectionLearningCoordinator.supports(modeID: UUID()))
+        XCTAssertTrue(CorrectionLearningCoordinator.supports(modeID: ProcessingMode.directId))
+        XCTAssertTrue(CorrectionLearningCoordinator.supports(modeID: ProcessingMode.formalWritingId))
+        XCTAssertTrue(CorrectionLearningCoordinator.supports(modeID: ProcessingMode.translateId))
+        XCTAssertTrue(CorrectionLearningCoordinator.supports(modeID: UUID()))
+    }
+
+    func testCorrectionDetectionRunsInEveryModeButExpressionStaysIntelliSense() {
+        var settings = IntelliSenseSettings()
+        settings.expressionLearningEnabled = true
+
+        for modeID in [ProcessingMode.directId, ProcessingMode.formalWritingId, UUID()] {
+            // Other modes never load Intelli Sense settings into the session.
+            for modeSettings in [nil, settings] as [IntelliSenseSettings?] {
+                let plan = PostInjectionLearningPlan.resolve(
+                    settings: modeSettings,
+                    correctionDetectionEnabled: true,
+                    modeID: modeID,
+                    startedModeID: nil,
+                    isCrossModeFallback: false,
+                    aborted: false,
+                    guardRejected: false,
+                    contextAvailability: nil,
+                    targetBundleIdentifier: "com.example.editor"
+                )
+                XCTAssertTrue(plan.correctionEnabled)
+                XCTAssertFalse(plan.expressionLearningEnabled)
+                XCTAssertTrue(plan.shouldTrackInjection)
+            }
+        }
+    }
+
+    func testGlobalSwitchOffDisablesCorrectionInEveryMode() {
+        for modeID in [ProcessingMode.directId, ProcessingMode.intelliSenseId] {
+            let plan = PostInjectionLearningPlan.resolve(
+                settings: IntelliSenseSettings(),
+                correctionDetectionEnabled: false,
+                modeID: modeID,
+                startedModeID: modeID,
+                isCrossModeFallback: false,
+                aborted: false,
+                guardRejected: false,
+                contextAvailability: .full,
+                targetBundleIdentifier: "com.example.editor"
+            )
+            XCTAssertFalse(plan.correctionEnabled)
+            XCTAssertFalse(plan.shouldTrackInjection)
+        }
+    }
+
+    func testIntelliSenseBlacklistAndAbortStillBlockOtherModes() {
+        var settings = IntelliSenseSettings()
+        settings.blacklistedApps = [
+            BlacklistedApp(bundleIdentifier: "com.apple.Terminal", displayName: "Terminal")
+        ]
+        let blacklisted = PostInjectionLearningPlan.resolve(
+            settings: settings,
+            correctionDetectionEnabled: true,
+            modeID: ProcessingMode.directId,
+            startedModeID: nil,
+            isCrossModeFallback: false,
+            aborted: false,
+            guardRejected: false,
+            contextAvailability: nil,
+            targetBundleIdentifier: "com.apple.Terminal"
+        )
+        XCTAssertFalse(blacklisted.shouldTrackInjection)
+
+        let aborted = PostInjectionLearningPlan.resolve(
+            settings: nil,
+            correctionDetectionEnabled: true,
+            modeID: ProcessingMode.directId,
+            startedModeID: nil,
+            isCrossModeFallback: false,
+            aborted: true,
+            guardRejected: false,
+            contextAvailability: nil,
+            targetBundleIdentifier: "com.example.editor"
+        )
+        XCTAssertFalse(aborted.shouldTrackInjection)
+    }
+
+    func testCorrectionDetectionPreferenceDefaultsOnAndHonorsSavedValue() throws {
+        let suite = "CorrectionDetectionPreferenceTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        XCTAssertTrue(CorrectionDetectionPreference.isEnabled(userDefaults: defaults))
+        defaults.set(false, forKey: CorrectionDetectionPreference.storageKey)
+        XCTAssertFalse(CorrectionDetectionPreference.isEnabled(userDefaults: defaults))
+        defaults.set(true, forKey: CorrectionDetectionPreference.storageKey)
+        XCTAssertTrue(CorrectionDetectionPreference.isEnabled(userDefaults: defaults))
     }
 
     func testUserEditObservationTimingMatchesDesign() {
