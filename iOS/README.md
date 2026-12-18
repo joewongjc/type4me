@@ -2,7 +2,12 @@
 
 iPhone 上的 Type4Me 是一个语音键盘：在输入框切到 Type4Me 键盘，按住说话，松手出字。可以用模式拨盘切换模式、左滑取消或右滑锁定录音，并使用智能感知、选中纠正、热词和片段替换。
 
-手机版已上架 App Store：[https://apps.apple.com/app/id6826932024](https://apps.apple.com/app/id6826932024)（中国大陆和欧盟地区暂未上架）。所在地区的 App Store 里找不到，或者想提前试用新版本，可以在 iPhone 上打开 [https://testflight.apple.com/join/57f5897s](https://testflight.apple.com/join/57f5897s) 加入 TestFlight 公开测试。想自己编译的话，按下面的步骤用 Xcode 装到 iPhone 上。
+安装（需要 iOS 26）：
+
+- **中国大陆、欧盟地区**：当地 App Store 暂未上架，用 TestFlight 安装。先在 iPhone 上装好 [TestFlight](https://apps.apple.com/cn/app/testflight/id899247664)，再用 Safari 打开 [https://testflight.apple.com/join/57f5897s](https://testflight.apple.com/join/57f5897s)，按提示接受并安装。链接是公开的，不需要邀请码；在微信里点开的话，先选「在 Safari 中打开」。
+- **其他国家和地区**：在 App Store 下载 [https://apps.apple.com/app/id6826932024](https://apps.apple.com/app/id6826932024)。想提前试用新版本，也可以走上面的 TestFlight 链接。
+
+想自己编译的话，按下面的步骤用 Xcode 装到 iPhone 上。
 
 <table>
   <tr>

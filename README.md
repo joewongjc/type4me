@@ -32,7 +32,12 @@ Type4Me 是一款免费开源的 macOS 语音输入法。按下快捷键说话�
 
 iPhone 上的 Type4Me 是一个语音键盘：切到 Type4Me，按住说话、松手出字，也可以使用模式拨盘、智能感知和选中纠正。识别服务、模型、模式和词汇可以在 Mac 版侧边栏的「手机版」里扫码同步过去，不用在手机上重新填 API Key。
 
-手机版已上架 App Store：[https://apps.apple.com/app/id6826932024](https://apps.apple.com/app/id6826932024)（需要 iOS 26；中国大陆和欧盟地区暂未上架）。所在地区的 App Store 里找不到，或者想提前试用新版本，可以加入 TestFlight 公开测试：在 iPhone 上打开 [https://testflight.apple.com/join/57f5897s](https://testflight.apple.com/join/57f5897s)，按提示装好 TestFlight 后安装。也可以用 Xcode 自己编译安装，步骤见 [iOS/README.md](iOS/README.md)。
+安装（需要 iOS 26）：
+
+- **中国大陆、欧盟地区**：当地 App Store 暂未上架，用 TestFlight 安装。先在 iPhone 上装好 [TestFlight](https://apps.apple.com/cn/app/testflight/id899247664)，再用 Safari 打开 [https://testflight.apple.com/join/57f5897s](https://testflight.apple.com/join/57f5897s)，按提示接受并安装。链接是公开的，不需要邀请码；在微信里点开的话，先选「在 Safari 中打开」。
+- **其他国家和地区**：在 App Store 下载 [https://apps.apple.com/app/id6826932024](https://apps.apple.com/app/id6826932024)。想提前试用新版本，也可以走上面的 TestFlight 链接。
+
+也可以用 Xcode 自己编译安装，步骤见 [iOS/README.md](iOS/README.md)。
 
 安卓版在 [Android/](Android/README.md)：按输入法模型实现，键盘进程直接录音，不需要主 App 常驻后台。构建步骤和当前支持范围见该目录的 README。
 
@@ -176,7 +181,12 @@ Requires macOS 14 (Sonoma) or later. Both editions share the same settings, so y
 
 Type4Me on iPhone is a voice keyboard: switch to it in a text field, hold to talk and let go to type. Use the mode dial, Intelli Sense and selection correction as you write. Speech services, models, modes and vocabulary sync over by scanning a QR code on the Mobile page in the Mac app's sidebar, so there are no API keys to retype.
 
-The iPhone app is on the App Store: [https://apps.apple.com/app/id6826932024](https://apps.apple.com/app/id6826932024) (iOS 26 required; not yet available in mainland China or the EU). If your App Store doesn't list it, or you want new builds early, join the public TestFlight beta: open [https://testflight.apple.com/join/57f5897s](https://testflight.apple.com/join/57f5897s) on your iPhone and follow the prompts. You can also build and install it yourself with Xcode; see [iOS/README.md](iOS/README.md) (in Chinese).
+To install it (iOS 26 required):
+
+- **Mainland China and the EU**: the App Store there doesn't list it yet, so install it with TestFlight. Get the [TestFlight app](https://apps.apple.com/app/testflight/id899247664) on your iPhone, then open [https://testflight.apple.com/join/57f5897s](https://testflight.apple.com/join/57f5897s) in Safari and accept and install when prompted. The link is public; no invitation code is needed.
+- **Everywhere else**: download it from the App Store at [https://apps.apple.com/app/id6826932024](https://apps.apple.com/app/id6826932024). The TestFlight link above also gets you new builds early.
+
+You can also build and install it yourself with Xcode; see [iOS/README.md](iOS/README.md) (in Chinese).
 
 An Android build lives in [Android/](Android/README.md). It follows Android's input-method model and records in the keyboard process, so the app doesn't need to stay open; that README (in Chinese) covers build steps and the current feature scope.
 
