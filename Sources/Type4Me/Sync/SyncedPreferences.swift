@@ -29,6 +29,10 @@ enum SyncedPreferences {
         "tf_homeModesExpanded",
     ]
 
+    /// Shortcuts that hold a single key. A Mac that has one keeps it when it joins
+    /// a vault where it is not set.
+    static let shortcuts: Set<String> = ["tf_manualInputHotkeyV2", "tf_pasteLastResultHotkey"]
+
     static let localOnly: Set<String> = [
         // Hardware and system registration of this Mac
         "tf_selectedMicrophoneUID", "tf_backupMicrophoneUID", "tf_microphonePreferenceMode",
@@ -69,6 +73,13 @@ struct SyncPreferencesSource: SyncSource, @unchecked Sendable {
     var onApplied: @Sendable @MainActor (Set<String>) -> Void = { _ in }
 
     var isSetting: Bool { true }
+    var mergesOnJoin: Bool { true }
+
+    func joining(kept: Data, other: Data, id: String) -> Data? {
+        guard SyncedPreferences.shortcuts.contains(id), let kept = Self.decode(kept), kept.value == nil
+        else { return nil }
+        return other
+    }
 
     func load(full: Bool) async throws -> SyncLoad {
         var items: [String: Data] = [:]

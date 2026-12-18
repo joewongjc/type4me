@@ -11,10 +11,21 @@ struct SyncListFileSource: SyncSource {
     let idField: String?
     /// Runs on the merged list before it is saved.
     var normalize: @Sendable ([Any]) -> [Any] = { $0 }
+    /// What an element keeps of the other Mac's version when this Mac joins.
+    var join: (@Sendable (_ kept: Any, _ other: Any) -> Any?)?
     var onApplied: @Sendable @MainActor () -> Void = {}
 
     var isSetting: Bool { true }
     var derivedIDs: Set<String> { [Self.orderID] }
+    var mergesOnJoin: Bool { join != nil }
+
+    func joining(kept: Data, other: Data, id: String) -> Data? {
+        guard let join, id != Self.orderID,
+              let kept = try? SyncJSON.object(kept), let other = try? SyncJSON.object(other),
+              let joined = join(kept, other)
+        else { return nil }
+        return try? SyncJSON.canonical(joined)
+    }
 
     func load(full: Bool) async throws -> SyncLoad {
         guard FileManager.default.fileExists(atPath: fileURL.path) else {

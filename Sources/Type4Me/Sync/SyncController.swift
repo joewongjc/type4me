@@ -45,7 +45,15 @@ final class SyncController {
     static let vaultIDKey = "tf_syncVaultID"
 
     private static let pollInterval: Duration = .seconds(30)
+    /// A changed setting is sent this soon after the last edit.
     private static let settleDelay: Duration = .seconds(5)
+    /// History, conversations and usage are sent in batches: nobody waits for
+    /// them, and one file per dictation would bury the folder in small files.
+    private static let recordInterval: TimeInterval = 5 * 60
+    private static let recordCollections: Set<String> = [
+        SyncDatabaseSchema.history.collection, SyncDatabaseSchema.llmUsage.collection,
+        SyncDatabaseSchema.askAnything.collection,
+    ]
     private static let fullSyncInterval: TimeInterval = 12 * 60 * 60
 
     private(set) var status: Status = .notSetUp
@@ -56,6 +64,8 @@ final class SyncController {
     @ObservationIgnored private var environment: Environment?
     @ObservationIgnored private var engine: SyncEngine?
     @ObservationIgnored private var changed = Set<String>()
+    @ObservationIgnored private var changedRecords = Set<String>()
+    @ObservationIgnored private var recordsDue: Date?
     @ObservationIgnored private var lastFullSync: Date?
     /// Damaged files from the last round, so polling does not retry them every
     /// half minute. Only those: anything else unread is new and has to be synced.
@@ -110,6 +120,8 @@ final class SyncController {
         observers = []
         engine = nil
         changed = []
+        changedRecords = []
+        recordsDue = nil
         stuckFiles = []
         lastFullSync = nil
     }
@@ -250,6 +262,7 @@ final class SyncController {
     }
 
     func syncNow() {
+        recordsDue = .distantPast
         lastFullSync = nil
         stuckFiles = []
         Task { await poll() }
@@ -257,13 +270,30 @@ final class SyncController {
 
     private func noteChange(_ collections: Set<String>) {
         guard engine != nil else { return }
-        changed.formUnion(collections)
+        let records = collections.intersection(Self.recordCollections)
+        if !records.isEmpty {
+            changedRecords.formUnion(records)
+            // Picked up by the next poll after this.
+            if recordsDue == nil { recordsDue = Date().addingTimeInterval(Self.recordInterval) }
+        }
+        let settings = collections.subtracting(records)
+        guard !settings.isEmpty else { return }
+        changed.formUnion(settings)
         settleTask?.cancel()
         settleTask = Task { [weak self] in
             try? await Task.sleep(for: Self.settleDelay)
             guard !Task.isCancelled else { return }
             await self?.poll()
         }
+    }
+
+    /// What did not go through is tried again at the next poll.
+    private func requeue(_ collections: Set<String>) {
+        let records = collections.intersection(Self.recordCollections)
+        changed.formUnion(collections.subtracting(records))
+        guard !records.isEmpty else { return }
+        changedRecords.formUnion(records)
+        recordsDue = min(recordsDue ?? .distantFuture, Date())
     }
 
     private func poll() async {
@@ -281,7 +311,9 @@ final class SyncController {
 
     private func run(_ engine: SyncEngine) async {
         let isFull = lastFullSync.map { Date().timeIntervalSince($0) >= Self.fullSyncInterval } ?? true
-        let pending = changed
+        var pending = changed
+        let sendsRecords = isFull || recordsDue.map { $0 <= Date() } ?? false
+        if sendsRecords { pending.formUnion(changedRecords) }
         do {
             if !isFolderPrepared {
                 await Task.detached { SyncFolder.prepare() }.value
@@ -293,13 +325,17 @@ final class SyncController {
             }
             status = .syncing
             changed = []
+            if sendsRecords {
+                changedRecords = []
+                recordsDue = nil
+            }
             if isFull {
                 for source in databaseSources() { try await source.installTracking() }
             }
             let report = try await engine.sync(full: isFull, changed: pending)
             guard self.engine === engine else { return }
             if isFull { lastFullSync = Date() }
-            changed.formUnion(report.failedCollections)
+            requeue(report.failedCollections)
             stuckFiles = report.unreadableFiles
             devices = try await engine.devices()
             lastSync = Date()
@@ -315,7 +351,7 @@ final class SyncController {
             }
         } catch {
             guard self.engine === engine else { return }
-            changed.formUnion(pending)
+            requeue(pending)
             // iCloud may have been signed out of, or turned on since.
             if error as? SyncError == .folderUnavailable { isFolderPrepared = false }
             status = .failed(Self.syncError(error))
@@ -378,11 +414,12 @@ final class SyncController {
         func list(
             _ collection: String, _ file: String, id: String?,
             normalize: @escaping @Sendable ([Any]) -> [Any] = { $0 },
+            join: (@Sendable (Any, Any) -> Any?)? = nil,
             onApplied: @escaping @Sendable @MainActor () -> Void
         ) -> SyncListFileSource {
             SyncListFileSource(
                 collection: collection, fileURL: directory.appendingPathComponent(file),
-                idField: id, normalize: normalize, onApplied: onApplied
+                idField: id, normalize: normalize, join: join, onApplied: onApplied
             )
         }
         let reloadSnippets: @Sendable @MainActor () -> Void = {
@@ -393,7 +430,7 @@ final class SyncController {
         sources += [
             list(
                 "mode", "modes.json", id: "id",
-                normalize: SyncModeHotkeys.removingDuplicates
+                normalize: SyncModeHotkeys.removingDuplicates, join: SyncModeHotkeys.joining
             ) { Self.reloadModes(appState) },
             list("snippet", "snippets.json", id: "trigger", onApplied: reloadSnippets),
             list("app-snippet-registry", "app-snippets/registry.json", id: "bundleId", onApplied: reloadSnippets),
@@ -531,17 +568,33 @@ extension Notification.Name {
 /// the mode higher in the list keeps it. Both Macs see the same list, so both
 /// reach the same result.
 enum SyncModeHotkeys {
+    private static func key(_ binding: [String: Any]) -> String {
+        let code = (binding["keyCode"] as? NSNumber)?.intValue ?? -1
+        let modifiers = (binding["modifiers"] as? NSNumber)?.uint64Value ?? 0
+        return "\(code)/\(modifiers)"
+    }
+
+    /// When two Macs first meet, a mode keeps the shortcuts it had on both, so
+    /// the keys the user is used to on either Mac go on working.
+    @Sendable static func joining(kept: Any, other: Any) -> Any? {
+        guard var mode = kept as? [String: Any],
+              let theirs = (other as? [String: Any])?["hotkeyBindings"] as? [[String: Any]]
+        else { return nil }
+        let mine = mode["hotkeyBindings"] as? [[String: Any]] ?? []
+        let taken = Set(mine.map(key))
+        let added = theirs.filter { !taken.contains(key($0)) }
+        guard !added.isEmpty else { return nil }
+        mode["hotkeyBindings"] = mine + added
+        return mode
+    }
+
     @Sendable static func removingDuplicates(_ modes: [Any]) -> [Any] {
         var taken = Set<String>()
         return modes.map { element in
             guard var mode = element as? [String: Any],
                   let bindings = mode["hotkeyBindings"] as? [[String: Any]]
             else { return element }
-            let kept = bindings.filter { binding in
-                let code = (binding["keyCode"] as? NSNumber)?.intValue ?? -1
-                let modifiers = (binding["modifiers"] as? NSNumber)?.uint64Value ?? 0
-                return taken.insert("\(code)/\(modifiers)").inserted
-            }
+            let kept = bindings.filter { taken.insert(key($0)).inserted }
             guard kept.count != bindings.count else { return element }
             mode["hotkeyBindings"] = kept
             return mode

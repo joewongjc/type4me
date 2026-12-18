@@ -91,7 +91,7 @@ final class SyncEngineTests: XCTestCase {
             SyncDatabaseSource(schema: .askAnything, host: ask),
             SyncListFileSource(
                 collection: "mode", fileURL: directory.appendingPathComponent("modes.json"), idField: "id",
-                normalize: SyncModeHotkeys.removingDuplicates
+                normalize: SyncModeHotkeys.removingDuplicates, join: SyncModeHotkeys.joining
             ),
             SyncListFileSource(
                 collection: "hotword", fileURL: directory.appendingPathComponent("hotwords.json"), idField: nil
@@ -101,7 +101,7 @@ final class SyncEngineTests: XCTestCase {
                 excluded: ["app-snippets/registry.json"]
             ),
             SyncPreferencesSource(
-                defaults: defaults, keys: ["tf_startSound", "tf_language", "tf_selectedASRProvider"],
+                defaults: defaults, keys: ["tf_startSound", "tf_language", "tf_selectedASRProvider", "tf_pasteLastResultHotkey"],
                 accepts: { key, value in !(key == "tf_selectedASRProvider" && value as? String == "unavailable") }
             ),
         ]
@@ -434,6 +434,86 @@ final class SyncEngineTests: XCTestCase {
                      "/etc/x.json", "app-snippets/.hidden.json", "app-snippets/registry.json"] {
             XCTAssertFalse(source.isAllowed(name), name)
         }
+    }
+
+    // MARK: - Shortcuts when two Macs first meet
+
+    private func mode(_ id: String, _ name: String, keys: [Int]) -> [String: Any] {
+        ["id": id, "name": name, "hotkeyBindings": keys.map { ["keyCode": $0, "modifiers": 0, "id": "b\($0)"] }]
+    }
+
+    /// Mode name and the key codes bound to it, in list order.
+    private func shortcuts(_ mac: Mac) throws -> [String] {
+        let data = try Data(contentsOf: mac.directory.appendingPathComponent("modes.json"))
+        let modes = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
+        return modes.map { mode in
+            let keys = (mode["hotkeyBindings"] as? [[String: Any]] ?? []).compactMap { $0["keyCode"] as? Int }
+            return "\(mode["name"] as? String ?? "?") \(keys)"
+        }
+    }
+
+    func testJoiningKeepsShortcutsFromBothMacs() async throws {
+        let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings)
+        try a.write([mode("m1", "from a", keys: [1])], to: "modes.json")
+        try b.write([mode("m1", "from b", keys: [2]), mode("m2", "only b", keys: [3])], to: "modes.json")
+        a.defaults.removeObject(forKey: "tf_pasteLastResultHotkey")
+        b.defaults.set(Data("paste".utf8), forKey: "tf_pasteLastResultHotkey")
+
+        try await a.sync(); time.advance(1)
+        try await b.sync(); time.advance(1)
+        try await a.sync(); time.advance(1)
+        try await b.sync()
+
+        // The vault's version of the mode wins, with this Mac's key added.
+        XCTAssertEqual(try shortcuts(a), ["from a [1, 2]", "only b [3]"])
+        XCTAssertEqual(try shortcuts(b), try shortcuts(a))
+        XCTAssertEqual(a.defaults.data(forKey: "tf_pasteLastResultHotkey"), Data("paste".utf8))
+        XCTAssertEqual(b.defaults.data(forKey: "tf_pasteLastResultHotkey"), Data("paste".utf8))
+    }
+
+    /// iCloud may deliver the other Mac's files after this one has already synced.
+    func testShortcutsStillMergeWhenTheOtherMacsDataArrivesLate() async throws {
+        let a = try makeMac("a"), b = try makeMac("b", role: .keepsOwnSettings)
+        try a.write([mode("m1", "from a", keys: [1])], to: "modes.json")
+        try b.write([mode("m1", "from b", keys: [2])], to: "modes.json")
+
+        try await b.sync(); time.advance(1)
+        try await a.sync(); time.advance(1)
+        try await b.sync(); time.advance(1)
+        try await a.sync()
+
+        XCTAssertEqual(try shortcuts(b), ["from b [2, 1]"])
+        XCTAssertEqual(try shortcuts(a), try shortcuts(b))
+    }
+
+    func testAShortcutRemovedAfterJoiningStaysRemoved() async throws {
+        let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings)
+        try a.write([mode("m1", "one", keys: [1])], to: "modes.json")
+        try b.write([mode("m1", "one", keys: [2]), mode("m2", "only b", keys: [3, 4])], to: "modes.json")
+        try await a.sync(); time.advance(1)
+        try await b.sync(); time.advance(1)
+        try await a.sync(); time.advance(600)
+
+        try a.write([mode("m1", "one", keys: [1]), mode("m2", "only b", keys: [3])], to: "modes.json")
+        try await a.sync(); time.advance(1)
+        try await b.sync(); time.advance(1)
+        try await a.sync()
+
+        XCTAssertEqual(try shortcuts(b), ["one [1]", "only b [3]"])
+        XCTAssertEqual(try shortcuts(a), try shortcuts(b))
+    }
+
+    func testAKeyBoundOnBothMacsToDifferentModesGoesToTheFirstMode() async throws {
+        let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings)
+        try a.write([mode("m1", "one", keys: [1]), mode("m2", "two", keys: [])], to: "modes.json")
+        try b.write([mode("m1", "one", keys: []), mode("m2", "two", keys: [1, 5])], to: "modes.json")
+        try await a.sync(); time.advance(1)
+        try await b.sync(); time.advance(1)
+        try await a.sync(); time.advance(1)
+        try await b.sync()
+
+        XCTAssertEqual(try shortcuts(a), ["one [1]", "two [5]"])
+        XCTAssertEqual(try shortcuts(b), try shortcuts(a))
     }
 
     // MARK: - Credentials

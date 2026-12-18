@@ -54,6 +54,7 @@ actor SyncEngine {
         static let role = "role"
         static let appVersion = "app-version"
         static func seeded(_ collection: String) -> String { "seeded:\(collection)" }
+        static func joining(_ collection: String) -> String { "joining:\(collection)" }
     }
 
     /// Own files are merged into one once there are this many.
@@ -270,14 +271,47 @@ actor SyncEngine {
                     lostRecords = true
                 }
             }
+            if isFirst, source.mergesOnJoin, role != .creator {
+                try saveJoining(
+                    .init(ids: Set(load.items.keys), before: Int64(now().timeIntervalSince1970 * 1000)), for: name
+                )
+            }
             try state.setMeta(MetaKey.seeded(name), "1")
             try state.setMeta(MetaKey.clock, clock.last?.encoded)
         }
         return lostRecords
     }
 
+    private var role: Role {
+        state.meta(MetaKey.role).flatMap(Role.init(rawValue:)) ?? .adoptsVaultSettings
+    }
+
+    /// The records this Mac had when it joined and that have not met the other
+    /// side's version yet. Files can arrive long after the first round, so this
+    /// outlives it.
+    private struct Joining: Codable {
+        /// Clocks of two Macs differ a little.
+        static let clockTolerance: Int64 = 120_000
+
+        var ids: Set<String>
+        /// When this Mac joined. Anything stamped later was written by a Mac
+        /// that may already have seen this one's records, so it is a real edit.
+        var before: Int64
+    }
+
+    private func joining(for collection: String) -> Joining? {
+        state.meta(MetaKey.joining(collection))
+            .flatMap { try? JSONDecoder().decode(Joining.self, from: Data($0.utf8)) }
+    }
+
+    private func saveJoining(_ joining: Joining?, for collection: String) throws {
+        let text = try joining.flatMap { $0.ids.isEmpty ? nil : $0 }
+            .map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }
+        try state.setMeta(MetaKey.joining(collection), text)
+    }
+
     private func defersToVault(_ source: any SyncSource) -> Bool {
-        switch state.meta(MetaKey.role).flatMap(Role.init(rawValue:)) ?? .adoptsVaultSettings {
+        switch role {
         case .creator: false
         case .adoptsVaultSettings: true
         case .keepsOwnSettings: !source.isSetting
@@ -304,10 +338,29 @@ actor SyncEngine {
         var puts: [String: Data] = [:]
         var deletes = Set<String>()
         var settled: [String: SyncStateStore.Entry] = [:]
+        var pending = joining(for: name)
+        var joined: [String: Data] = [:]
 
         for (id, record) in remote {
             clock.observe(record.stamp)
             let local = known[id]
+            if pending?.ids.contains(id) == true, !load.busy.contains(id) {
+                pending?.ids.remove(id)
+                // Both Macs had this record before they met. One version wins as
+                // a whole, but the source may keep parts of the other.
+                if let pending, record.stamp.millis <= pending.before + Joining.clockTolerance,
+                   let theirs = record.payload, let mine = load.items[id], mine != theirs {
+                    let keepsTheirs = defersToVault(source)
+                    let merged = source.joining(
+                        kept: keepsTheirs ? theirs : mine, other: keepsTheirs ? mine : theirs, id: id
+                    ) ?? (keepsTheirs ? theirs : mine)
+                    let isNewer = local.map { record.stamp > $0.stamp } ?? true
+                    if merged != theirs, merged != mine || isNewer {
+                        joined[id] = merged
+                        continue
+                    }
+                }
+            }
             if let local, record.stamp <= local.stamp { continue }
             if load.busy.contains(id) {
                 outcome.isIncomplete = true
@@ -321,6 +374,15 @@ actor SyncEngine {
             let hash = SyncJSON.hash(payload)
             settled[id] = .init(hash: hash, stamp: record.stamp, status: .live, exported: true)
             if local?.status == .deleted || local?.hash != hash { puts[id] = payload }
+        }
+
+        // Stamped after everything that came in, so the merged version is the one
+        // every Mac ends up with.
+        for (id, merged) in joined {
+            settled[id] = .init(
+                hash: SyncJSON.hash(merged), stamp: clock.next(now: now()), status: .live, exported: false
+            )
+            if load.items[id] != merged { puts[id] = merged }
         }
 
         if !puts.isEmpty || !deletes.isEmpty {
@@ -348,6 +410,7 @@ actor SyncEngine {
         }
         try state.transaction {
             for (id, entry) in settled { try state.set(entry, id: id, in: name) }
+            try saveJoining(pending, for: name)
             try state.setMeta(MetaKey.clock, clock.last?.encoded)
         }
         outcome.applied = puts.count + deletes.count

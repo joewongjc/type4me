@@ -32,6 +32,13 @@ protocol SyncSource: Sendable {
     /// Sealed before it is written, and left out when there is no key to do so.
     var isSecret: Bool { get }
 
+    /// Whether `joining` can ever return something.
+    var mergesOnJoin: Bool { get }
+    /// Called once per record when a Mac joins and both sides already have it:
+    /// what to keep of the version that loses. `kept` is the winning version; nil
+    /// leaves it as it is.
+    func joining(kept: Data, other: Data, id: String) -> Data?
+
     func load(full: Bool) async throws -> SyncLoad
     func loadItems(_ ids: Set<String>) async throws -> [String: Data]
     /// Records that cannot be applied are skipped, not thrown, so that one bad
@@ -43,6 +50,8 @@ protocol SyncSource: Sendable {
 extension SyncSource {
     var derivedIDs: Set<String> { [] }
     var isSecret: Bool { false }
+    var mergesOnJoin: Bool { false }
+    func joining(kept: Data, other: Data, id: String) -> Data? { nil }
     func didSync(_ load: SyncLoad) async {}
     func loadItems(_ ids: Set<String>) async throws -> [String: Data] {
         try await load(full: true).items.filter { ids.contains($0.key) }

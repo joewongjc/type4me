@@ -290,7 +290,10 @@ struct SyncSetupSheet: View, SettingsCardHelpers {
             ))
             settingsOptionRow(
                 L("设置以哪边为准", "Settings to Keep"),
-                subtitle: L("只有一边有的模式和词汇都会保留", "Modes and vocabulary that only one side has are kept")
+                subtitle: L(
+                    "两边的快捷键都会保留，只有一边有的模式和词汇也会保留",
+                    "Shortcuts from both sides are kept, and so are modes and vocabulary that only one side has"
+                )
             ) {
                 settingsDropdown(
                     selection: Binding(
