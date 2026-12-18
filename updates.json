@@ -1,6 +1,17 @@
 {
-  "latest": "3.4.0",
+  "latest": "3.4.1",
   "releases": [
+    {
+      "version": "3.4.1",
+      "date": "2026-12-17",
+      "notes": "本次更新让纠错词检测不再只限于智能感知模式。\n\n- **纠错词检测改为全局开关 (#443)**：开关移到「通用 → 纠错学习」，默认开启，语音润色、快速模式、翻译等所有模式都生效。文字输出后会在本机短暂观察你的修改，修改结果记入对应的历史；发现改错的词会先询问你，确认后才加入生词表。\n- **智能感知**：模式页里的「纠错词检测」和通用设置里的是同一个开关。表达习惯感知仍只在智能感知中使用，开关不变。\n- **不观察的情况**：智能感知 App 黑名单里的 App、密码输入框和取消的输出都不会被观察。",
+      "cloud_dmg_url": "https://github.com/joewongjc/type4me/releases/download/v3.4.1/Type4Me-v3.4.1-cloud.dmg",
+      "cloud_dmg_size": 18405542,
+      "cloud_dmg_sha256": "0eb383b481b36bc0ce33b465ead1806f7dbbe87a4a024f72c38b54f9c438c91b",
+      "local_dmg_url": "https://github.com/joewongjc/type4me/releases/download/v3.4.1/Type4Me-v3.4.1-local-apple-silicon.dmg",
+      "local_dmg_size": 718067209,
+      "local_dmg_sha256": "4b82e338fdb5f1dd11fb48397f83a801e1ffcd47b62f065cf572f5d9cc362cd5"
+    },
     {
       "version": "3.4.0",
       "date": "2026-12-17",
