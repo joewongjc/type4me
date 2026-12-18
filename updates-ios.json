@@ -1,15 +1,15 @@
 {
   "testflight": {
-    "version": "1.1.0",
-    "build": 3,
+    "version": "1.2.0",
+    "build": 4,
     "url": "https://testflight.apple.com/join/57f5897s",
-    "notesZh": "新的模式拨盘、录音手势和键盘操作；智能感知和语音纠错来到 iPhone；可从 Mac 同步设置。",
-    "notesEn": "A new mode dial, recording gestures and keyboard controls; Intelli Sense and voice correction on iPhone; sync settings from your Mac."
+    "notesZh": "后台麦克风更稳定；麦克风被占用时会说明原因；可删除单条听写记录；新增 DeepSeek 语音识别。",
+    "notesEn": "A steadier background microphone; the keyboard says why when the mic is busy; delete single dictations; DeepSeek speech recognition."
   },
   "appStore": {
-    "version": "1.0.0",
+    "version": "1.2.0",
     "url": "https://apps.apple.com/app/id6826932024",
-    "notesZh": "首次发布。",
-    "notesEn": "First release."
+    "notesZh": "新的模式拨盘、录音手势和键盘操作；智能感知和语音纠错来到 iPhone；后台录音更稳定；新增 DeepSeek 语音识别。",
+    "notesEn": "A new mode dial, recording gestures and keyboard controls; Intelli Sense and voice correction on iPhone; steadier background recording; DeepSeek speech recognition."
   }
 }
