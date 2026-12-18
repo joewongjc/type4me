@@ -2,7 +2,10 @@ name: Update Homebrew Tap
 
 on:
   release:
-    types: [published]
+    # Not `published`: that also fires for pre-releases, which are test builds
+    # that Homebrew must not pick up. `released` fires for a full release, and
+    # for a pre-release once it is promoted to one.
+    types: [released]
 
 jobs:
   update-tap:
