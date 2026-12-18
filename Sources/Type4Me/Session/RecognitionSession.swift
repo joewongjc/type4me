@@ -4066,12 +4066,14 @@ actor RecognitionSession {
             let bypass = ProxyBypassMode.current.bypassASR
             let hotwords = HotwordStorage.loadEffective()
             let apiKey = sonioxConfig.apiKey
+            let languageHints = sonioxConfig.languageHints
             DebugFileLogger.log("batch fallback: using Soniox async API (\(audio.count) bytes)")
             let resultTask = Task.detached {
                 await SonioxAsyncClient.transcribe(
                     audioData: audio,
                     apiKey: apiKey,
                     hotwords: hotwords,
+                    languageHints: languageHints,
                     bypassProxy: bypass
                 )
             }

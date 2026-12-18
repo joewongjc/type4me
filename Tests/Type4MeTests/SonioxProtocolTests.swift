@@ -48,6 +48,39 @@ final class SonioxProtocolTests: XCTestCase {
         XCTAssertEqual(terms, ["Type4Me", "soniox"])
     }
 
+    func testBuildStartMessage_usesConfiguredLanguageHints() throws {
+        let german = try XCTUnwrap(SonioxASRConfig(credentials: [
+            "apiKey": "soniox_test_key",
+            "language": "de",
+        ]))
+        let germanPayload = try startPayload(for: german)
+        XCTAssertEqual(germanPayload["language_hints"] as? [String], ["de"])
+        XCTAssertEqual(germanPayload["language_hints_strict"] as? Bool, true)
+
+        let auto = try XCTUnwrap(SonioxASRConfig(credentials: [
+            "apiKey": "soniox_test_key",
+            "language": "auto",
+        ]))
+        let autoPayload = try startPayload(for: auto)
+        XCTAssertNil(autoPayload["language_hints"])
+        XCTAssertNil(autoPayload["language_hints_strict"])
+    }
+
+    func testLanguageParameters_emptyHintsSendNothing() {
+        XCTAssertTrue(SonioxProtocol.languageParameters(hints: []).isEmpty)
+
+        let parameters = SonioxProtocol.languageParameters(hints: ["de", "en"])
+        XCTAssertEqual(parameters["language_hints"] as? [String], ["de", "en"])
+        XCTAssertEqual(parameters["language_hints_strict"] as? Bool, true)
+    }
+
+    private func startPayload(for config: SonioxASRConfig) throws -> [String: Any] {
+        let message = try SonioxProtocol.buildStartMessage(config: config, options: ASRRequestOptions())
+        return try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(message.utf8)) as? [String: Any]
+        )
+    }
+
     func testParseServerMessage_buildsTranscriptUpdateAndIgnoresMarkers() throws {
         let json = """
         {
