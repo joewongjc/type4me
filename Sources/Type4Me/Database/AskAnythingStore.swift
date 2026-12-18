@@ -79,7 +79,7 @@ enum AskAnythingStoreError: LocalizedError, Equatable {
     }
 }
 
-actor AskAnythingStore {
+actor AskAnythingStore: SyncDatabaseHost {
     private var db: OpaquePointer?
     private var initializationError: AskAnythingStoreError?
 
@@ -119,6 +119,13 @@ actor AskAnythingStore {
 
     deinit {
         sqlite3_close(db)
+    }
+
+    /// Lends the connection to sync for one synchronous step. See `SyncDatabaseHost`.
+    func withSyncDatabase<T: Sendable>(_ body: @Sendable (OpaquePointer) throws -> T) throws -> T {
+        try requireReady()
+        guard let db else { throw SyncError.stateUnavailable }
+        return try body(db)
     }
 
     func shrinkMemory() {

@@ -34,12 +34,14 @@ ARCH="${ARCH:-universal}"      # arm64 or universal
 # Can be overridden via environment variables.
 MICROPHONE_USAGE_DESCRIPTION="${MICROPHONE_USAGE_DESCRIPTION:-Type4Me needs microphone access to capture your voice for transcription.}"
 SPEECH_RECOGNITION_USAGE_DESCRIPTION="${SPEECH_RECOGNITION_USAGE_DESCRIPTION:-Type4Me needs speech recognition access to transcribe your voice into text.}"
+FILE_PROVIDER_USAGE_DESCRIPTION="${FILE_PROVIDER_USAGE_DESCRIPTION:-Type4Me stores its sync data in iCloud Drive to keep your Macs up to date.}"
 APPLE_EVENTS_USAGE_DESCRIPTION="${APPLE_EVENTS_USAGE_DESCRIPTION:-Type4Me needs permission to control other applications to perform automation actions.}"
 
 # Simplified Chinese (zh-Hans) usage descriptions written to zh-Hans.lproj/InfoPlist.strings.
 # Used on Chinese systems. Can be overridden via environment variables.
 ZH_HANS_MICROPHONE_USAGE_DESCRIPTION="${ZH_HANS_MICROPHONE_USAGE_DESCRIPTION:-${MICROPHONE_USAGE_DESCRIPTION_ZH_HANS:-Type4Me 需要访问麦克风以录制语音并将其转换为文本。}}"
 ZH_HANS_SPEECH_RECOGNITION_USAGE_DESCRIPTION="${ZH_HANS_SPEECH_RECOGNITION_USAGE_DESCRIPTION:-${SPEECH_RECOGNITION_USAGE_DESCRIPTION_ZH_HANS:-Type4Me 需要语音识别权限以将你的语音转写为文字。}}"
+ZH_HANS_FILE_PROVIDER_USAGE_DESCRIPTION="${ZH_HANS_FILE_PROVIDER_USAGE_DESCRIPTION:-Type4Me 会把同步数据存进 iCloud 云盘，让你的多台 Mac 保持一致。}"
 ZH_HANS_APPLE_EVENTS_USAGE_DESCRIPTION="${ZH_HANS_APPLE_EVENTS_USAGE_DESCRIPTION:-${APPLE_EVENTS_USAGE_DESCRIPTION_ZH_HANS:-Type4Me 需要控制其他应用程序以执行系统自动化操作。}}"
 INFO_PLIST="$APP_PATH/Contents/Info.plist"
 
@@ -191,6 +193,8 @@ cat >"$INFO_PLIST" <<EOF
     <string>${SPEECH_RECOGNITION_USAGE_DESCRIPTION}</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>${APPLE_EVENTS_USAGE_DESCRIPTION}</string>
+    <key>NSFileProviderDomainUsageDescription</key>
+    <string>${FILE_PROVIDER_USAGE_DESCRIPTION}</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>
@@ -247,6 +251,8 @@ cat >"$APP_PATH/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" <<EOF
 "NSSpeechRecognitionUsageDescription" = "${ZH_HANS_SPEECH_RECOGNITION_USAGE_DESCRIPTION}";
 
 "NSAppleEventsUsageDescription" = "${ZH_HANS_APPLE_EVENTS_USAGE_DESCRIPTION}";
+
+"NSFileProviderDomainUsageDescription" = "${ZH_HANS_FILE_PROVIDER_USAGE_DESCRIPTION}";
 EOF
 
 # --- Models and local ASR server (local variant only) ---
@@ -359,6 +365,11 @@ cp "$PROJECT_DIR/Sources/Type4Me/Resources/THIRD_PARTY_LICENSES.txt" "$APP_PATH/
 # Developer ID signing rejects those as resource-fork detritus, so scrub before signing.
 xattr -cr "$APP_PATH" 2>/dev/null || true
 
+APP_ENTITLEMENTS=$(mktemp)
+trap 'rm -f "$APP_ENTITLEMENTS"' EXIT
+bash "$PROJECT_DIR/scripts/icloud-entitlements.sh" \
+    "$APP_PATH" "$SIGNING_IDENTITY" "$ENTITLEMENTS" "$APP_ENTITLEMENTS"
+
 # Sign the app bundle. Skip if already signed with the same identity to preserve
 # Keychain ACLs and Accessibility TCC records across rebuilds.
 NEEDS_SIGN=1
@@ -400,9 +411,7 @@ if [ "$NEEDS_SIGN" = "1" ]; then
 
     # Sign the main app bundle with hardened runtime + entitlements
     CODESIGN_ARGS=(--force --options runtime --timestamp --sign "$SIGNING_IDENTITY")
-    if [ -f "$ENTITLEMENTS" ]; then
-        CODESIGN_ARGS+=(--entitlements "$ENTITLEMENTS")
-    fi
+    CODESIGN_ARGS+=(--entitlements "$APP_ENTITLEMENTS")
     codesign "${CODESIGN_ARGS[@]}" "$APP_PATH" && echo "Signed." || echo "Signing skipped (no identity available)."
     codesign --verify --strict "$APP_PATH" && echo "Signature verified." || { echo "ERROR: Signature verification failed"; exit 1; }
 fi

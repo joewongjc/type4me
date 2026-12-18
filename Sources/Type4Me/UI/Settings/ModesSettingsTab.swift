@@ -41,6 +41,8 @@ struct ModesSettingsTab: View, SettingsCardHelpers {
     /// from storage. Used to warn before switching away with unsaved changes.
     @State private var draftMode: ProcessingMode?
     @State private var draftDirty = false
+    /// Bumped when sync replaces the modes, to reload the open detail form.
+    @State private var syncRevision = 0
     @State private var selectedASRProvider: ASRProvider = KeychainService.selectedASRProvider
     @State private var showClearAskAnythingConfirmation = false
     @State private var askAnythingSettingsError: String?
@@ -100,6 +102,7 @@ struct ModesSettingsTab: View, SettingsCardHelpers {
                     Group {
                         if let mode = selectedMode {
                             modeDetail(mode)
+                                .id(syncRevision)
                         } else {
                             Text(L("选择一个模式查看详情", "Select a mode to view details"))
                                 .font(.system(size: 12))
@@ -139,6 +142,9 @@ struct ModesSettingsTab: View, SettingsCardHelpers {
         .onReceive(NotificationCenter.default.publisher(for: .selectMode)) { note in
             guard let modeId = note.object as? UUID else { return }
             attemptSelect(modeId)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .modesDidSync)) { _ in
+            reloadAfterSync()
         }
         .sheet(item: $recordingTarget) { target in
             HotkeyRecordingSheet(
@@ -839,6 +845,19 @@ struct ModesSettingsTab: View, SettingsCardHelpers {
     @discardableResult
     private func persistModes() -> Bool {
         ModeHotkeyEditing.persistModes(modes, appState: appState)
+    }
+
+    /// Every save writes the whole list, so a stale copy here would undo what
+    /// another Mac changed. Unsaved typing in the open mode is kept.
+    private func reloadAfterSync() {
+        let editing = draftDirty ? modes.first { $0.id == selectedModeId } : nil
+        modes = ModeStorage().load()
+        if let editing, !modes.contains(where: { $0.id == editing.id }) {
+            // Deleted on another Mac while being edited here: keep the user's work.
+            modes.append(editing)
+        }
+        if !modes.contains(where: { $0.id == selectedModeId }) { selectedModeId = modes.first?.id }
+        if !draftDirty { syncRevision += 1 }
     }
 
     private func saveDraftBeforeLeaving() -> Bool {

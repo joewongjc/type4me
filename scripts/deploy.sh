@@ -70,6 +70,9 @@ verify_identity() {
 verify_app() {
     local app="$1" architectures resources metal size model
     verify_identity "$app"
+    [ -f "$app/Contents/embedded.provisionprofile" ] || fail "Missing provisioning profile: $app"
+    codesign -d --entitlements - --xml "$app" 2>/dev/null | grep -q 'iCloud.com.type4me.app' \
+        || fail "Missing iCloud entitlement: $app"
     xcrun stapler validate "$app"
     spctl --assess --type execute "$app"
     [ "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$APP_VERSION" ] \

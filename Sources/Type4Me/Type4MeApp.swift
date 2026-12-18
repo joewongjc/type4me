@@ -212,6 +212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // only one that writes history.db. Starting backups only now keeps the
             // launch snapshot a copy of the data the app will actually run on.
             self?.startDataBackupScheduler()
+            self?.startSync()
         }
         Task { await askAnythingCoordinator.restoreAfterLaunch() }
         // The Ask Anything page starts recordings through the coordinator before
@@ -1908,7 +1909,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func startSync() {
+        SyncController.shared.start(.init(
+            appState: appState,
+            askAnythingStore: askAnythingStore,
+            isBusy: { [weak self] in
+                guard let self else { return true }
+                return ![.hidden, .done, .error].contains(self.appState.barPhase) || self.isEditingManualInput
+            }
+        ))
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        SyncController.shared.stop()
         hotkeyManager.stop()
         inputDeviceChangeObservers.forEach(NotificationCenter.default.removeObserver)
         inputDeviceChangeObservers.removeAll()

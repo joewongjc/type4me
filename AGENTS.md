@@ -232,6 +232,21 @@ Credentials use a hybrid storage model:
 
 API keys and other secure values are stored in Keychain, not in this file.
 
+## Sync Between Macs (`Sources/Type4Me/Sync/`)
+
+Serverless sync through Type4Me's own iCloud Drive folder (container `iCloud.com.type4me.app`), without a password. History and settings are plain compressed files there; only API keys are sealed, with a key that lives in iCloud Keychain (`SyncSecretKey`) and never in the folder.
+
+- The container and iCloud Keychain need `scripts/Type4Me.provisionprofile` (Developer ID, valid until 2044, covers both Developer ID certificates; an app with an expired profile does not launch). `scripts/icloud-entitlements.sh` embeds it in release builds and fails if it is missing. Other builds sync through an ordinary `Type4Me Sync` folder in iCloud Drive, without API keys.
+- Each Mac only adds files to its own `devices/<id>/` folder and never edits one it has written, so iCloud never has a conflict to resolve. Never put a live SQLite file in the synced folder.
+- `SyncEngine` merges per record; the newest `SyncStamp` wins. A `SyncSource` only reads and writes one store.
+- Joining is the one exception to newest-wins: for records both Macs already had, a source can keep parts of the losing version (`SyncSource.joining`). Modes keep the shortcuts of both sides. After that, a removed shortcut stays removed.
+- Timing lives in `SyncController`: a changed setting is sent 5 seconds after the last edit, history, conversations and usage in batches every 5 minutes, and changes from other Macs are picked up by a poll every 30 seconds.
+- Absence is not deletion. `history.db` and `ask-anything.db` log touched rows through triggers, so a row that is gone but was never touched is restored, not deleted on other Macs. Sources must throw when a store cannot be read (e.g. a locked Keychain) instead of returning nothing.
+- Sync borrows the stores' own SQLite connection (`withSyncDatabase`); a second writer could make a dictation fail to save.
+- Adding a `tf_` preference: list it in `SyncedPreferences.synced` or `.localOnly` (a test enforces this). Adding a data file: add a source in `SyncController.sources()`.
+- A settings page that keeps its own copy of a store must reload when sync replaces it (see `.modesDidSync`), or its next save undoes the other Mac's change.
+- The Dev app does not sync: it shares the release app's data but not its preferences.
+
 ## Permissions Required
 
 | Permission | Purpose |
@@ -239,6 +254,7 @@ API keys and other secure values are stored in Keychain, not in this file.
 | Microphone | Audio capture |
 | Speech Recognition | Apple Speech recognition engine |
 | Accessibility | Global hotkey listening + text injection into other apps |
+| iCloud Drive files | Only when sync between Macs is turned on |
 
 ## Key Files
 
