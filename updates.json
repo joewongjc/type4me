@@ -1,6 +1,17 @@
 {
-  "latest": "3.3.0",
+  "latest": "3.4.0",
   "releases": [
+    {
+      "version": "3.4.0",
+      "date": "2026-12-17",
+      "notes": "本次更新为 Mac 版新增多台 Mac 之间的 iCloud 同步。\n\n- **多台 Mac 同步 (#439)**：在「通用 → 多台 Mac 同步」开启后，历史记录、随便问对话、用量统计、模式、热词、替换词和大部分设置会在登录同一个 Apple 账户的 Mac 之间保持一致。数据存在你自己的 iCloud 云盘里，不经过 Type4Me 服务器，也不需要另设密码。\n- **开启与连接**：第一台 Mac 点「开启」，其他 Mac 等 iCloud 同步完后点「连接」。连接前会自动备份本机数据；两边的历史记录合并保留，设置可以选以哪一边为准，同一个模式在两边的快捷键都会保留。\n- **API Key**：加密后同步，密钥由 iCloud 钥匙串保管，需要在每台 Mac 的 iCloud 设置里打开「密码与钥匙串」；不想同步可以关闭「同步 API Key」。\n- **同步节奏**：设置改动几秒后同步，历史记录、随便问对话和用量统计每 5 分钟同步一批。麦克风和扬声器选择、开机启动、本地模型等与设备相关的设置不同步。\n- **使用条件**：需要登录 Apple 账户并打开 iCloud 云盘。自行编译的版本改用 iCloud 云盘里的普通文件夹，不同步 API Key。",
+      "cloud_dmg_url": "https://github.com/joewongjc/type4me/releases/download/v3.4.0/Type4Me-v3.4.0-cloud.dmg",
+      "cloud_dmg_size": 18355819,
+      "cloud_dmg_sha256": "ec3331b4570bc4d90104b2894fe085dc9d2e3de4a7fc88cecded086ef30275d2",
+      "local_dmg_url": "https://github.com/joewongjc/type4me/releases/download/v3.4.0/Type4Me-v3.4.0-local-apple-silicon.dmg",
+      "local_dmg_size": 718469422,
+      "local_dmg_sha256": "870393433dce9597fb254388f02ad7fe5563d7e9b8722592471106f9e28c0025"
+    },
     {
       "version": "3.3.0",
       "date": "2026-12-14",
