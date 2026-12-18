@@ -1,8 +1,8 @@
-# Type4Me 手机版（测试中）
+# Type4Me 手机版
 
 iPhone 上的 Type4Me 是一个语音键盘：在输入框切到 Type4Me 键盘，按住说话，松手出字。可以用模式拨盘切换模式、左滑取消或右滑锁定录音，并使用智能感知、选中纠正、热词和片段替换。
 
-手机版已开放 TestFlight 公开测试，直接在 iPhone 上打开 [https://testflight.apple.com/join/57f5897s](https://testflight.apple.com/join/57f5897s) 安装即可；App Store 上架情况以实际页面为准。想自己编译的话，按下面的步骤用 Xcode 装到 iPhone 上。
+手机版已上架 App Store：[https://apps.apple.com/app/id6826932024](https://apps.apple.com/app/id6826932024)（中国大陆和欧盟地区暂未上架）。所在地区的 App Store 里找不到，或者想提前试用新版本，可以在 iPhone 上打开 [https://testflight.apple.com/join/57f5897s](https://testflight.apple.com/join/57f5897s) 加入 TestFlight 公开测试。想自己编译的话，按下面的步骤用 Xcode 装到 iPhone 上。
 
 <table>
   <tr>
@@ -45,14 +45,14 @@ iPhone 上的 Type4Me 是一个语音键盘：在输入框切到 Type4Me 键盘�
 
    - `DEVELOPMENT_TEAM`：先在 Xcode › Settings › Accounts 登录 Apple 账号，选中账号下面的团队就能看到 Team ID。
    - `T4M_BUNDLE_ID_PREFIX`：起一个只属于你的前缀，比如 `com.你的名字.type4me`。默认的 `com.type4me` 已经被注册，不能用。
-   - 想和 TestFlight 版同时装在一台手机上，再加两行，给自己编译的这份换个名字和链接前缀：
+   - 想和 App Store 或 TestFlight 版同时装在一台手机上，再加两行，给自己编译的这份换个名字和链接前缀：
 
      ```
      T4M_DISPLAY_NAME = Type4Me Dev
      T4M_URL_SCHEME = type4me-dev
      ```
 
-     这样桌面和键盘列表里能分清两个，键盘跳回 App 也不会跳错。Mac 上的二维码固定是 `type4me://`，用 iPhone 相机扫会打开 TestFlight 版；给这份导入配置时，在它自己的「设置 › 扫码同步」里扫。
+     这样桌面和键盘列表里能分清两个，键盘跳回 App 也不会跳错。Mac 上的二维码固定是 `type4me://`，用 iPhone 相机扫会打开 App Store 或 TestFlight 装的那份；给这份导入配置时，在它自己的「设置 › 扫码同步」里扫。
 
 3. 生成工程并用 Xcode 打开：
 
