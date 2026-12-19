@@ -153,7 +153,7 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
         case .mistral:
             return [
                 ("API Key", L("获取", "get"), URL(string: "https://console.mistral.ai/api-keys")!),
-                (L("文档", "Docs"), L("查看", "view"), URL(string: "https://docs.mistral.ai/studio/audio/speech_to_text/offline_transcription")!),
+                (L("文档", "Docs"), L("查看", "view"), URL(string: "https://docs.mistral.ai/studio/audio/")!),
                 (L("定价", "Pricing"), L("查看", "view"), URL(string: "https://docs.mistral.ai/inference/pricing")!),
             ]
         case .tencent:
@@ -310,9 +310,15 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
                 "OpenAI Whisper models hosted on the Groq inference platform. The complete recording is submitted when you stop recording; live transcription is not supported. Turbo is the fastest and cheapest; Large v3 is more accurate. Choosing a language improves accuracy and speed."
             )
         case .mistral:
+            if draftRecognitionMode == .batch {
+                return L(
+                    "结束录音后提交完整录音，不支持边说边出字。Voxtral Mini Transcribe 3（$0.21/hr）成本更低；Voxtral Small Transcribe 3（$0.24/hr）准确率更高。选择简体/繁体中文会在本地统一字形；若纯中文时误识别出英文，可将「热词增强」切为「按语言过滤」或「关闭」。",
+                    "The complete recording is submitted when you stop recording; live transcription is not supported. Voxtral Mini Transcribe 3 ($0.21/hr) is lower cost; Voxtral Small Transcribe 3 ($0.24/hr) offers higher accuracy. Simplified/Traditional Chinese script is normalized locally; if English hotwords pull Chinese into English, set Hotword Bias to Match language or Disabled."
+                )
+            }
             return L(
-                "结束录音后提交完整录音，不支持边说边出字。Voxtral Mini Transcribe 2 是专用转写模型，价格低、结果稳定，热词原生生效；Voxtral Small 是多模态理解模型，适合口音重或术语多的内容，极少数情况下可能改写措辞。热词中的空格会被拆分成单独的词。",
-                "The complete recording is submitted when you stop recording; live transcription is not supported. Voxtral Mini Transcribe 2 is a dedicated transcription model: low cost, consistent output, with native hotword support. Voxtral Small is a multimodal understanding model suited to heavy accents or dense terminology, and may occasionally rephrase. Hotwords containing spaces are split into separate words."
+                "实时流式识别使用 Voxtral Mini Transcribe Realtime 3（$0.48/hr 起），边说边出字。流式延迟越大，识别准确率越高；越低则出字更快。选择简体/繁体中文会在本地统一字形；若纯中文时误识别出英文，可将「热词增强」切为「按语言过滤」或「关闭」。",
+                "Real-time streaming uses Voxtral Mini Transcribe Realtime 3 (from $0.48/hr) with live transcription. Higher streaming delay improves accuracy; lower delay outputs text faster. Simplified/Traditional Chinese script is normalized locally; if English hotwords pull Chinese into English, set Hotword Bias to Match language or Disabled."
             )
         case .tencent:
             if draftRecognitionMode == .batch {

@@ -96,7 +96,7 @@ final class ASRProviderRegistryTests: XCTestCase {
 
     func testCapabilities_distinguishRealtimeAndNonRealtimeProviders() {
         // Non-realtime (batch audio submission after hotkey release)
-        for nonRealtime in [ASRProvider.openai, .mimo, .deepseek, .groq, .mistral] {
+        for nonRealtime in [ASRProvider.openai, .mimo, .deepseek, .groq] {
             let caps = ASRProviderRegistry.capabilities(for: nonRealtime)
             XCTAssertTrue(caps.isAvailable)
             XCTAssertFalse(caps.isStreaming)
@@ -106,7 +106,7 @@ final class ASRProviderRegistryTests: XCTestCase {
         // Realtime streaming providers
         for realtime in [
             ASRProvider.apple, .volcano, .deepgram, .cartesia,
-            .assemblyai, .elevenlabs, .gemini, .grok, .soniox, .metaMuse, .stepfun, .bailian, .baidu, .tencent
+            .assemblyai, .elevenlabs, .gemini, .grok, .soniox, .metaMuse, .stepfun, .bailian, .baidu, .mistral, .tencent
         ] {
             let caps = ASRProviderRegistry.capabilities(for: realtime)
             XCTAssertTrue(caps.isAvailable)
@@ -123,19 +123,19 @@ final class ASRProviderRegistryTests: XCTestCase {
     }
 
     func testRecognitionModeSelection_isOfferedByProvidersWithBatchVariant() {
-        for provider in [ASRProvider.stepfun, .bailian, .gemini, .elevenlabs, .grok, .azure, .tencent] {
+        for provider in [ASRProvider.stepfun, .bailian, .gemini, .elevenlabs, .grok, .azure, .mistral, .tencent] {
             XCTAssertTrue(ASRProviderRegistry.supportsRecognitionModeSelection(for: provider), "\(provider)")
             let fields = ASRProviderRegistry.configType(for: provider)?.credentialFields ?? []
             XCTAssertEqual(fields.first?.key, ASRRecognitionMode.credentialKey, "\(provider)")
             XCTAssertEqual(fields.first?.defaultValue, ASRRecognitionMode.streaming.rawValue, "\(provider)")
         }
-        for provider in [ASRProvider.volcano, .deepgram, .soniox, .openai, .mimo, .deepseek, .baidu, .groq, .mistral] {
+        for provider in [ASRProvider.volcano, .deepgram, .soniox, .openai, .mimo, .deepseek, .baidu, .groq] {
             XCTAssertFalse(ASRProviderRegistry.supportsRecognitionModeSelection(for: provider), "\(provider)")
         }
     }
 
     func testCapabilities_followRequestedRecognitionMode() {
-        for provider in [ASRProvider.stepfun, .bailian, .gemini, .elevenlabs, .grok, .azure, .tencent] {
+        for provider in [ASRProvider.stepfun, .bailian, .gemini, .elevenlabs, .grok, .azure, .mistral, .tencent] {
             let streaming = ASRProviderRegistry.capabilities(for: provider, mode: .streaming)
             XCTAssertTrue(streaming.isStreaming, "\(provider)")
             XCTAssertTrue(streaming.supportsRealtimeRecognition, "\(provider)")
@@ -159,6 +159,14 @@ final class ASRProviderRegistryTests: XCTestCase {
 
         let stepFunBatch = try XCTUnwrap(StepFunASRConfig(credentials: ["apiKey": "sk", "recognitionMode": "batch"]))
         XCTAssertTrue(ASRProviderRegistry.createClient(for: .stepfun, config: stepFunBatch) is StepFunBatchASRClient)
+
+        let mistralStreaming = try XCTUnwrap(MistralASRConfig(credentials: ["apiKey": "mk"]))
+        XCTAssertTrue(ASRProviderRegistry.createClient(for: .mistral, config: mistralStreaming) is MistralASRClient)
+        XCTAssertTrue(ASRProviderRegistry.capabilities(for: .mistral, config: mistralStreaming).isStreaming)
+
+        let mistralBatch = try XCTUnwrap(MistralASRConfig(credentials: ["apiKey": "mk", "recognitionMode": "batch"]))
+        XCTAssertTrue(ASRProviderRegistry.createClient(for: .mistral, config: mistralBatch) is BufferedBatchASRClient)
+        XCTAssertFalse(ASRProviderRegistry.capabilities(for: .mistral, config: mistralBatch).isStreaming)
     }
 
     func testCapabilities_followSavedRecognitionMode() throws {

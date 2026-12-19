@@ -4,7 +4,7 @@
 
 macOS menu bar voice input tool with dual-engine local ASR, multi-provider cloud ASR, and LLM post-processing.
 Local ASR: SenseVoice via native sherpa-onnx (streaming) + Qwen3-ASR (final calibration, Python WebSocket service managed by `SenseVoiceServerManager`).
-Cloud ASR: 19 providers implemented (Volcano, DeepSeek batch, StepFun, MiMo batch, OpenAI, Microsoft Azure MAI, Deepgram, Cartesia, AssemblyAI, ElevenLabs, Gemini, Grok, Soniox, Bailian, Baidu, Meta Muse, Groq batch, Mistral AI batch, Tencent Cloud), plus Apple Speech. StepFun, Bailian, Gemini, ElevenLabs, Grok, Microsoft Azure, and Tencent Cloud let users switch between real-time streaming and batch recognition.
+Cloud ASR: 19 providers implemented (Volcano, DeepSeek batch, StepFun, MiMo batch, OpenAI, Microsoft Azure MAI, Deepgram, Cartesia, AssemblyAI, ElevenLabs, Gemini, Grok, Soniox, Bailian, Baidu, Meta Muse, Groq batch, Mistral AI, Tencent Cloud), plus Apple Speech. StepFun, Bailian, Gemini, ElevenLabs, Grok, Microsoft Azure, Mistral AI, and Tencent Cloud let users switch between real-time streaming and batch recognition.
 Swift Package Manager project, no Xcode project file. Optional `sherpa-onnx.xcframework` enables local SenseVoice, Silero VAD, and punctuation restoration.
 
 ## Machine-Local Agent Notes
@@ -163,7 +163,7 @@ Multi-provider ASR support via `ASRProvider` enum + `ASRProviderConfig` protocol
 - Each provider has its own Config type (e.g., `SherpaASRConfig`, `VolcanoASRConfig`, `MetaMuseASRConfig`) defining `credentialFields` for dynamic UI rendering
 - `ASRProviderRegistry`: maps provider to config type + client factory; `capabilities` indicates availability and streaming support
 - **Recognition mode**: a provider entry with a `batch` variant exposes a `recognitionMode` credential (`streaming` / `batch`, default `streaming`). Its config adopts `ASRRecognitionModeConfigurable`; use `createClient(for:config:)` and `capabilities(for:config:)` inside a session so the mode captured at start is used. Fields can be scoped with `CredentialField.visibleModes`. Synchronous batch uploads share `BufferedBatchASRClient` + a `BatchASRTranscriber` (`Sources/Type4Me/Protocol/BatchASRTranscribers.swift`).
-- **Fully implemented**: Apple Speech (streaming); Volcano, StepFun, Deepgram, Cartesia, AssemblyAI, ElevenLabs, Gemini, Grok, Soniox, Bailian, Baidu, Meta Muse, Microsoft Azure MAI-Transcribe-2-Streaming, and Tencent Cloud (streaming); StepFun, Bailian, Gemini, ElevenLabs, Grok, Microsoft Azure MAI-Transcribe-2, and Tencent Cloud (selectable batch mode); DeepSeek, MiMo, OpenAI, Groq, Mistral AI, and Custom (batch only); and Sherpa/SenseVoice when `HAS_SHERPA_ONNX` is enabled.
+- **Fully implemented**: Apple Speech (streaming); Volcano, StepFun, Deepgram, Cartesia, AssemblyAI, ElevenLabs, Gemini, Grok, Soniox, Bailian, Baidu, Meta Muse, Microsoft Azure MAI-Transcribe-2-Streaming, Mistral AI Voxtral Mini Transcribe Realtime 3, and Tencent Cloud (streaming); StepFun, Bailian, Gemini, ElevenLabs, Grok, Microsoft Azure MAI-Transcribe-2, Mistral AI Voxtral 3, and Tencent Cloud (selectable batch mode); DeepSeek, MiMo, OpenAI, Groq, and Custom (batch only); and Sherpa/SenseVoice when `HAS_SHERPA_ONNX` is enabled.
 - **Config only (no client)**: google, aws, aliyun, iflytek
 - **Custom**: user-described HTTP batch endpoint (`CustomASRConfig` + `CustomHTTPBatchTranscriber` in `Sources/Type4Me/Protocol/CustomHTTPASRProtocol.swift`). Headers and a JSON object template use `{{api_key}}`, `{{audio_base64}}` (JSON upload) or `{{audio_file}}` (multipart file part); `resultPath` locates the transcript, e.g. `results[0].transcript`.
 
@@ -282,7 +282,8 @@ Serverless sync through Type4Me's own iCloud Drive folder (container `iCloud.com
 | `Sources/Type4Me/Protocol/TencentASRProtocol.swift` | Tencent Cloud realtime wire format and response parsing |
 | `Sources/Type4Me/Protocol/TencentRecTaskProtocol.swift` | Tencent Cloud batch task creation and polling |
 | `Sources/Type4Me/Protocol/TencentCloudSigner.swift` | Tencent Cloud HMAC-SHA1 and TC3-HMAC-SHA256 signing |
-| `Sources/Type4Me/Protocol/MistralASRProtocol.swift` | Mistral AI Voxtral batch transcriber (transcriptions + chat completions) |
+| `Sources/Type4Me/ASR/MistralASRClient.swift` | Cloud streaming ASR (Mistral AI Voxtral Realtime, WebSocket) |
+| `Sources/Type4Me/Protocol/MistralASRProtocol.swift` | Mistral AI Voxtral 3 realtime WebSocket wire format and batch transcriber |
 | `Sources/Type4Me/ASR/GroqHallucinationPhrases.swift` | Groq Whisper hallucination phrase filtering |
 | `Sources/Type4Me/ASR/PCMSilenceDetector.swift` | Pre-upload PCM silence and audible energy detection |
 | `Sources/Type4Me/ASR/SherpaPunctuationProcessor.swift` | Optional punctuation restoration (SherpaOnnx) |

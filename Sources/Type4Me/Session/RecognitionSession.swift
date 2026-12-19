@@ -318,6 +318,10 @@ actor RecognitionSession {
             let deployment = (config as? AzureASRConfig)?.deployment ?? AzureASRConfig.streamingModel
             return "\(providerName) · \(isBatch ? AzureASRConfig.batchModel : deployment)"
         }
+        if provider == .mistral {
+            let batchModel = (config as? MistralASRConfig)?.model.rawValue ?? MistralASRConfig.defaultModel.rawValue
+            return "\(providerName) · \(isBatch ? batchModel : MistralASRConfig.streamingModel)"
+        }
 
         guard let credentials = config?.toCredentials() else {
             return providerName
@@ -432,6 +436,8 @@ actor RecognitionSession {
             guard let config = KeychainService.loadASRConfig(for: .azure) as? AzureASRConfig else { return "" }
             let host = config.recognitionMode == .batch ? config.speechHost : config.foundryHost
             return host.map { "https://\($0)" } ?? ""
+        case .mistral:
+            return "https://api.mistral.ai"
         default:
             return ""
         }

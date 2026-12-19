@@ -2167,6 +2167,12 @@ private struct RecordingDisplayMetadata {
             }
             return Self(modelName: config.recognitionMode == .batch ? AzureASRConfig.batchModel : config.deployment)
         }
+        if provider == .mistral {
+            guard let config = KeychainService.loadASRConfig(for: .mistral) as? MistralASRConfig else {
+                return Self(modelName: MistralASRConfig.streamingModel)
+            }
+            return Self(modelName: config.recognitionMode == .batch ? config.model.rawValue : MistralASRConfig.streamingModel)
+        }
 
         let model: String?
         if let credentials = KeychainService.loadASRConfig(for: provider)?.toCredentials() {
