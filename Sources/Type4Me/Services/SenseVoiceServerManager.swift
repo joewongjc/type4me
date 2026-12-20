@@ -59,6 +59,12 @@ actor SenseVoiceServerManager {
     private var qwen3CrashRestarts = 0
     private let maxCrashRestarts = 3
     private var qwen3Starting = false
+    /// Bumped by `stop()` so an in-flight launch discards its process instead
+    /// of publishing a port for a server the caller already abandoned.
+    private var launchEpoch = 0
+    /// Process started by the current launch, held until health succeeds.
+    /// Not published as `qwen3Process` until the launch is committed.
+    private var launchingProcess: Process?
     /// stop() calls waiting for a process to exit.
     private var stopsInFlight = 0
     /// Servers that ignored SIGTERM and SIGKILL within the wait. Held strongly
@@ -207,16 +213,18 @@ actor SenseVoiceServerManager {
         // Marked busy before stopping, so concurrent start() calls wait for
         // the whole replacement instead of launching beside it.
         qwen3Starting = true
+        let epoch = launchEpoch
         defer { qwen3Starting = false }
         if action == .restart, await !stopServerAndWait() {
             throw ServerError.previousServerStillRunning
         }
+        try throwIfLaunchSuperseded(epoch)
         guard await reapUnexitedProcesses() else {
             throw ServerError.previousServerStillRunning
         }
         if !isTestInstance { Self.syncHotwordsFile() }
         do {
-            try await launchQwen3Server(modelPath: desiredModelPath(for: engine))
+            try await launchQwen3Server(modelPath: desiredModelPath(for: engine), epoch: epoch)
             launchCount += 1
         } catch {
             logger.warning("Qwen3-ASR failed to start: \(error)")
@@ -228,13 +236,26 @@ actor SenseVoiceServerManager {
     }
 
     /// Launch the Qwen3-ASR server (final calibration + LLM).
-    private func launchQwen3Server(modelPath requestedModelPath: String? = nil) async throws {
+    private func launchQwen3Server(
+        modelPath requestedModelPath: String? = nil,
+        epoch: Int? = nil
+    ) async throws {
+        let epoch = epoch ?? launchEpoch
+        try throwIfLaunchSuperseded(epoch)
         #if DEBUG
         if let env = testEnvironment {
             guard let modelPath = requestedModelPath ?? desiredModelPath(for: currentEngine()) else {
                 throw ServerError.modelNotFound
             }
             let launched = try await env.launch(modelPath)
+            if launchSuperseded(epoch) {
+                if let proc = launched.process {
+                    launchingProcess = proc
+                    await discardLaunchedProcess(proc)
+                    launchingProcess = nil
+                }
+                throw ServerError.launchCancelled
+            }
             if let proc = launched.process {
                 qwen3Process = proc
                 intentionalStop = false
@@ -280,8 +301,10 @@ actor SenseVoiceServerManager {
             logger.error("Failed to start Qwen3-ASR server: \(error)")
             throw ServerError.launchFailed(error)
         }
-        self.qwen3Process = proc
-        self.qwen3ModelPath = modelPath
+        // Keep the process off the published fields until port discovery and
+        // health succeed, so a concurrent stop() cannot observe a half-started
+        // server. stop() supersedes this launch and waits for it to settle.
+        self.launchingProcess = proc
         self.intentionalStop = false
 
         proc.terminationHandler = { [weak self] terminatedProc in
@@ -291,33 +314,50 @@ actor SenseVoiceServerManager {
         }
 
         let portResult = await readPortFromStdout(pipe: pipe, timeout: 120)
+        if launchSuperseded(epoch) {
+            await discardLaunchedProcess(proc)
+            launchingProcess = nil
+            throw ServerError.launchCancelled
+        }
         guard let discoveredPort = portResult else {
             await discardLaunchedProcess(proc)
+            launchingProcess = nil
             throw ServerError.portDiscoveryFailed
         }
-        self.qwen3Port = discoveredPort
-        Self.currentQwen3Port = discoveredPort
-        logger.info("Qwen3-ASR server started on port \(discoveredPort)")
+        logger.info("Qwen3-ASR server discovered port \(discoveredPort)")
 
         // Health check for Qwen3
         let qwen3HealthURL = URL(string: "http://127.0.0.1:\(discoveredPort)/health")!
         var healthy = false
         for _ in 0..<30 {
+            if launchSuperseded(epoch) { break }
             do {
                 let (_, response) = try await URLSession.shared.data(from: qwen3HealthURL)
                 if (response as? HTTPURLResponse)?.statusCode == 200 { healthy = true; break }
             } catch {}
             try? await Task.sleep(for: .seconds(1))
         }
+        if launchSuperseded(epoch) {
+            await discardLaunchedProcess(proc)
+            launchingProcess = nil
+            throw ServerError.launchCancelled
+        }
         if !healthy {
             logger.error("Qwen3-ASR server started but health check failed after 30s")
             DebugFileLogger.log("Qwen3-ASR health check failed — server may be non-functional")
             await discardLaunchedProcess(proc)
+            launchingProcess = nil
             throw ServerError.launchFailed(
                 NSError(domain: "SenseVoiceServerManager", code: -1,
                         userInfo: [NSLocalizedDescriptionKey: L("服务启动后健康检查失败", "Health check failed after server start")])
             )
         }
+        self.qwen3Process = proc
+        self.qwen3ModelPath = modelPath
+        self.qwen3Port = discoveredPort
+        Self.currentQwen3Port = discoveredPort
+        self.launchingProcess = nil
+        logger.info("Qwen3-ASR server started on port \(discoveredPort)")
         savePidsToFile()
     }
 
@@ -326,9 +366,10 @@ actor SenseVoiceServerManager {
         try await waitForLifecycleIdle()
         guard qwen3Process == nil else { return }
         qwen3Starting = true
+        let epoch = launchEpoch
         defer { qwen3Starting = false }
         guard await reapUnexitedProcesses() else { throw ServerError.previousServerStillRunning }
-        try await launchQwen3Server()
+        try await launchQwen3Server(epoch: epoch)
     }
 
     /// Stop the Qwen3-ASR server independently (e.g. when user disables verification).
@@ -345,9 +386,22 @@ actor SenseVoiceServerManager {
     func stop() async -> Bool {
         stopsInFlight += 1
         defer { stopsInFlight -= 1 }
+        // Supersede any in-flight launch, then wait for it to discard its
+        // process. start()'s own restart path calls stopServerAndWait()
+        // directly so it does not wait on the qwen3Starting flag it set.
+        launchEpoch += 1
+        while qwen3Starting {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
         let exited = await stopServerAndWait()
         logger.info("Qwen3-ASR server stopped (exited=\(exited))")
         return exited
+    }
+
+    private func launchSuperseded(_ epoch: Int) -> Bool { epoch != launchEpoch }
+
+    private func throwIfLaunchSuperseded(_ epoch: Int) throws {
+        if launchSuperseded(epoch) { throw ServerError.launchCancelled }
     }
 
     // MARK: - Process Exit
@@ -360,8 +414,9 @@ actor SenseVoiceServerManager {
 
     /// Clears tracking for the current server, then waits for it to exit.
     private func stopServerAndWait() async -> Bool {
-        let proc = qwen3Process
+        let proc = qwen3Process ?? launchingProcess
         cleanupQwen3Process(intentional: true)
+        launchingProcess = nil
         guard let proc else { return true }
         return await terminateAndWait(proc)
     }
@@ -445,6 +500,9 @@ actor SenseVoiceServerManager {
         } else {
             proc?.terminationHandler = nil
         }
+        if proc == nil || launchingProcess === proc {
+            launchingProcess = nil
+        }
 
         qwen3StdoutPipe?.fileHandleForReading.readabilityHandler = nil
         qwen3StderrPipe?.fileHandleForReading.readabilityHandler = nil
@@ -461,7 +519,7 @@ actor SenseVoiceServerManager {
     }
 
     private func handleQwen3Termination(pid: Int32, status: Int32) {
-        let current = qwen3Process
+        let current = qwen3Process ?? launchingProcess
         if let current, current.processIdentifier != pid {
             DebugFileLogger.log("Ignored stale Qwen3 termination pid=\(pid)")
             return
@@ -487,9 +545,10 @@ actor SenseVoiceServerManager {
                     return
                 }
                 qwen3Starting = true
+                let epoch = launchEpoch
                 defer { qwen3Starting = false }
                 do {
-                    try await launchQwen3Server()
+                    try await launchQwen3Server(epoch: epoch)
                 } catch {
                     NSLog("[SenseVoiceServerManager] Qwen3 restart failed: %@", error.localizedDescription)
                     DebugFileLogger.log("Qwen3 restart failed: \(error)")
@@ -534,6 +593,7 @@ actor SenseVoiceServerManager {
     private func savePidsToFile() {
         var pids: [String] = []
         if let p = qwen3Process, p.isRunning { pids.append(String(p.processIdentifier)) }
+        if let p = launchingProcess, p.isRunning { pids.append(String(p.processIdentifier)) }
         for p in unexitedProcesses where p.isRunning { pids.append(String(p.processIdentifier)) }
         try? pids.joined(separator: "\n").write(to: Self.pidFileURL, atomically: true, encoding: .utf8)
     }
@@ -552,6 +612,7 @@ actor SenseVoiceServerManager {
             guard let pid = Int32(line.trimmingCharacters(in: .whitespaces)), pid > 0 else { continue }
             // Never treat the server this manager is running as an orphan.
             if let own = qwen3Process, own.isRunning, own.processIdentifier == pid { continue }
+            if let launching = launchingProcess, launching.isRunning, launching.processIdentifier == pid { continue }
             // Verify process is still alive before killing
             guard kill(pid, 0) == 0 else { continue }
             // Verify the process is actually a Python/qwen3 process (guard against PID reuse)
@@ -636,6 +697,16 @@ actor SenseVoiceServerManager {
         guard let health else { return false }
         guard engine == .qwen3Large else { return true }
         return samePath(health.modelPath, expectedLargeModelPath)
+    }
+
+    /// The standard calibration client must not talk to a server still holding
+    /// the 1.7B weights. A missing large-model path means 1.7B is not installed.
+    nonisolated static func standardClientRejectsHealth(
+        _ health: Health?,
+        largeModelPath: String?
+    ) -> Bool {
+        guard let health, let largeModelPath else { return false }
+        return samePath(health.modelPath, largeModelPath)
     }
 
     nonisolated static func samePath(_ lhs: String?, _ rhs: String?) -> Bool {
@@ -811,6 +882,7 @@ actor SenseVoiceServerManager {
         case launchFailed(Error)
         case portDiscoveryFailed
         case previousServerStillRunning
+        case launchCancelled
 
         var errorDescription: String? {
             switch self {
@@ -826,6 +898,8 @@ actor SenseVoiceServerManager {
                 return L("服务端口发现失败", "Server port discovery failed")
             case .previousServerStillRunning:
                 return L("上一个识别服务仍未退出，请稍后重试", "The previous recognition service has not exited yet. Try again shortly.")
+            case .launchCancelled:
+                return L("服务启动已取消", "Server start was cancelled")
             }
         }
     }

@@ -331,7 +331,19 @@ async def websocket_stream_endpoint(ws: WebSocket):
                 text = ""
                 if audio_buf:
                     final_audio = _bytes_to_audio(bytes(audio_buf))
-                    text = await _transcribe(sess, final_audio, strip_punct=False)
+                    # The live cancel_token is already cancelled, so the final
+                    # pass needs its own token. Watch the socket while the
+                    # decode is queued: a disconnect cancels that token so a
+                    # waiting decode is skipped and the inference lock is not
+                    # held for an abandoned client. sess.transcribe itself
+                    # cannot be interrupted once the Metal decode has started.
+                    final_token = CancelToken()
+                    result = await _transcribe_final_or_cancel_on_disconnect(
+                        ws, sess, final_audio, final_token
+                    )
+                    if result is None:
+                        break
+                    text = result
                 await send({"type": "transcript", "text": text, "is_final": True})
                 await send({"type": "completed"})
                 break
@@ -365,6 +377,48 @@ _PUNCT_RE = re.compile('[，。！？、；：""''…,.!?;:]')
 def _bytes_to_audio(pcm: bytes) -> np.ndarray:
     """Decode PCM16-LE bytes to float32 numpy in [-1, 1]."""
     return np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+async def _transcribe_final_or_cancel_on_disconnect(
+    ws: WebSocket, sess, audio: np.ndarray, cancel_token: CancelToken
+) -> str | None:
+    """Run the /ws/stream final decode, cancelling it if the client disconnects.
+
+    Returns None when the client is gone. A decode already inside
+    sess.transcribe still runs to completion; only a decode that has not yet
+    taken `_inference_lock` observes the cancelled token and skips.
+    """
+    transcribe_task = asyncio.ensure_future(
+        _transcribe(sess, audio, strip_punct=False, cancel_token=cancel_token)
+    )
+
+    async def watch_disconnect():
+        try:
+            while True:
+                message = await ws.receive()
+                if message.get("type") == "websocket.disconnect":
+                    return
+        except WebSocketDisconnect:
+            return
+
+    watch_task = asyncio.ensure_future(watch_disconnect())
+    done, _pending = await asyncio.wait(
+        {transcribe_task, watch_task},
+        return_when=asyncio.FIRST_COMPLETED,
+    )
+    if watch_task in done and not transcribe_task.done():
+        cancel_token.cancel()
+        try:
+            await transcribe_task
+        except Exception:
+            pass
+        return None
+    watch_task.cancel()
+    try:
+        await watch_task
+    except (asyncio.CancelledError, Exception):
+        pass
+    return await transcribe_task
 
 
 async def _transcribe(sess, audio: np.ndarray, strip_punct: bool = False,

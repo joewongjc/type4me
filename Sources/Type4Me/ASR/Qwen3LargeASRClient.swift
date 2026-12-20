@@ -74,7 +74,9 @@ enum Qwen3LargeASRError: Error, LocalizedError, Equatable {
 /// Partial results replace each other. Once `endAudio()` starts, partials are
 /// ignored so a late one can never overwrite the final result. If the live
 /// connection breaks, the whole recording is sent once over HTTP to the same
-/// verified server; failing that, the last live text is used.
+/// verified server; failing that, the last live text is used. A server-final
+/// timeout on a still-healthy connection means that server is busy decoding
+/// this same audio, so the last live text is kept instead of a second decode.
 actor Qwen3LargeASRClient: SpeechRecognizer {
 
     typealias EndpointProvider = @Sendable () async throws -> Qwen3LiveEndpoint
@@ -244,6 +246,17 @@ actor Qwen3LargeASRClient: SpeechRecognizer {
             guard gen == generation, !finalPublished else { return nil }
             if !liveBroken || earlyFinal != nil {
                 if case .text(let text) = await waitForFinal(deadline: deadline) { return text }
+            }
+            guard gen == generation, !finalPublished else { return nil }
+            // A timeout on a still-healthy socket means the server is decoding
+            // this recording. HTTP /transcribe would wait on the same lock, so
+            // keep the last live text and close the socket so the server can
+            // skip a queued final. Real live-path failures still fall through.
+            if !liveBroken {
+                DebugFileLogger.log("Qwen3Large final: server final timed out on a healthy connection, keeping last live text")
+                transport.close()
+                self.transport = nil
+                return nil
             }
         }
         guard gen == generation, !finalPublished, let batchFallback,

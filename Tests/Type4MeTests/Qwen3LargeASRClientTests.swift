@@ -337,18 +337,37 @@ final class Qwen3LargeASRClientTests: XCTestCase {
         XCTAssertFalse(hasError(seen))
     }
 
-    func testFinalTimeoutFallsBack() async throws {
+    func testFinalTimeoutOnHealthyTransportKeepsPartialAndSkipsFallback() async throws {
         let transport = FakeLiveTransport()  // never answers the end frame
         let fallback = FallbackRecorder()
         fallback.result = "after timeout"
         let client = makeClient(transport: transport, fallback: fallback, finalTimeout: 0.2)
         let events = try await connect(client)
         try await client.sendAudio(audio())
+        transport.partial("latest live text")
+        try await Task.sleep(for: .milliseconds(30))
         let start = ContinuousClock.now
         try await client.endAudio()
         XCTAssertLessThan(ContinuousClock.now - start, .seconds(2))
         let ts = transcripts(await collect(events))
-        XCTAssertEqual(ts.last?.authoritativeText, "after timeout")
+        XCTAssertEqual(ts.last?.authoritativeText, "latest live text")
+        XCTAssertTrue(fallback.audio.isEmpty, "a busy healthy server must not get a second HTTP decode")
+        XCTAssertGreaterThanOrEqual(transport.closeCount, 1, "timeout closes the socket so the server sees the disconnect")
+    }
+
+    func testFinalTimeoutOnBrokenTransportStillUsesFallback() async throws {
+        let transport = FakeLiveTransport()
+        let fallback = FallbackRecorder()
+        fallback.result = "after broken live path"
+        let client = makeClient(transport: transport, fallback: fallback, finalTimeout: 0.2)
+        let events = try await connect(client)
+        try await client.sendAudio(audio())
+        transport.drop()
+        try await Task.sleep(for: .milliseconds(30))
+        try await client.endAudio()
+        let ts = transcripts(await collect(events))
+        XCTAssertEqual(ts.last?.authoritativeText, "after broken live path")
+        XCTAssertEqual(fallback.audio.count, 1)
     }
 
     func testNothingAvailableReportsErrorAndEmptyFinal() async throws {
@@ -578,7 +597,9 @@ final class Qwen3LargeASRClientTests: XCTestCase {
         try await client.sendAudio(audio())
         transport.partial("live")
         try await Task.sleep(for: .milliseconds(30))
-        try await client.endAudio()  // server final times out at 0.1 s, fallback hangs past 0.3 s
+        transport.drop()  // live path failed, so the HTTP fallback runs
+        try await Task.sleep(for: .milliseconds(30))
+        try await client.endAudio()  // fallback hangs past the 0.3 s deadline
 
         transport.final("late server final")
         release.push("go")
@@ -598,15 +619,15 @@ final class Qwen3LargeASRClientTests: XCTestCase {
         })
         let collector = record(try await connect(client))
         try await client.sendAudio(audio())
+        transport.drop()  // broken live path still uses HTTP fallback
+        try await Task.sleep(for: .milliseconds(30))
         let start = ContinuousClock.now
         try await client.endAudio()
-        let elapsed = ContinuousClock.now - start
         await client.disconnect()
         let seen = await collector.value
         XCTAssertEqual(finals(seen).map(\.authoritativeText), ["fallback"])
         let deadline = try XCTUnwrap(observed.value)
         XCTAssertLessThanOrEqual(deadline, start + .milliseconds(520))
-        XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(180), "waited for the server final first")
     }
 
     func testDisconnectDuringDeadlineWaitReturnsPromptlyWithoutFinal() async throws {

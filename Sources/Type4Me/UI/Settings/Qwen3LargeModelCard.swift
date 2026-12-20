@@ -45,6 +45,13 @@ enum Qwen3LargeSettingsCopy {
     static func gigabytes(_ bytes: Int64) -> String {
         String(format: "%.1f", Double(bytes) / 1_000_000_000)
     }
+
+    /// Restart or stop the local server after an engine change when this Mac
+    /// is using local ASR, or whenever a server is already running for another
+    /// reason (local LLM, Qwen3 calibration).
+    static func shouldRefreshServer(isLocalProviderDefault: Bool, isServerRunning: Bool) -> Bool {
+        isLocalProviderDefault || isServerRunning
+    }
 }
 
 /// Settings card that lets the user download, enable, and remove the
@@ -201,8 +208,17 @@ struct Qwen3LargeModelCard: View, SettingsCardHelpers {
     private func setEnabled(_ enabled: Bool) {
         selectedEngineRaw = (enabled ? LocalASREngine.qwen3Large : .standard).rawValue
         switchError = nil
-        guard isLocalProviderDefault else { return }
-        applyEngineChange(enabled: enabled)
+        if isLocalProviderDefault {
+            applyEngineChange(enabled: enabled)
+            return
+        }
+        Task {
+            let running = await SenseVoiceServerManager.shared.isRunning
+            guard Qwen3LargeSettingsCopy.shouldRefreshServer(
+                isLocalProviderDefault: false, isServerRunning: running
+            ) else { return }
+            applyEngineChange(enabled: enabled)
+        }
     }
 
     /// Restart the local server with the model for the newly selected engine.
@@ -233,6 +249,12 @@ struct Qwen3LargeModelCard: View, SettingsCardHelpers {
         installer.deleteModel()
         selectedEngineRaw = LocalASREngine.standard.rawValue
         if wasActive && isLocalProviderDefault {
+            applyEngineChange(enabled: false)
+            return
+        }
+        Task {
+            let running = await SenseVoiceServerManager.shared.isRunning
+            guard running else { return }
             applyEngineChange(enabled: false)
         }
     }

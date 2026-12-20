@@ -221,11 +221,42 @@ final class Qwen3LargeServerLifecycleTests: XCTestCase {
         try await manager.start()
 
         host.engine = .qwen3Large
-        async let a: Void = manager.start()
-        async let b: Bool = manager.stop()
-        async let c: Void = manager.start()
-        async let d: Void = manager.start()
-        _ = try await (a, b, c, d)
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                do { try await manager.start() }
+                catch let error as SenseVoiceServerManager.ServerError {
+                    guard case .launchCancelled = error else {
+                        XCTFail("unexpected start error: \(error)")
+                        return
+                    }
+                } catch {
+                    XCTFail("unexpected start error: \(error)")
+                }
+            }
+            group.addTask { _ = await manager.stop() }
+            group.addTask {
+                do { try await manager.start() }
+                catch let error as SenseVoiceServerManager.ServerError {
+                    guard case .launchCancelled = error else {
+                        XCTFail("unexpected start error: \(error)")
+                        return
+                    }
+                } catch {
+                    XCTFail("unexpected start error: \(error)")
+                }
+            }
+            group.addTask {
+                do { try await manager.start() }
+                catch let error as SenseVoiceServerManager.ServerError {
+                    guard case .launchCancelled = error else {
+                        XCTFail("unexpected start error: \(error)")
+                        return
+                    }
+                } catch {
+                    XCTFail("unexpected start error: \(error)")
+                }
+            }
+        }
 
         // Stop then start right away.
         _ = await manager.stop()
@@ -350,6 +381,124 @@ final class Qwen3LargeServerLifecycleTests: XCTestCase {
         XCTAssertFalse(M.healthMatches(nil, engine: .qwen3Large, expectedLargeModelPath: expected))
         XCTAssertTrue(M.healthMatches(small, engine: .standard, expectedLargeModelPath: expected))
         XCTAssertFalse(M.healthMatches(nil, engine: .standard, expectedLargeModelPath: expected))
+    }
+
+    func testEngineSwitchRestartsResidentLargeServerWhenProviderIsNotDefault() async throws {
+        let host = FakeServerHost()
+        let manager = SenseVoiceServerManager(testEnvironment: host.environment())
+        try await manager.start()
+        let started = await manager.isRunning
+        XCTAssertTrue(started)
+        XCTAssertTrue(
+            Qwen3LargeSettingsCopy.shouldRefreshServer(isLocalProviderDefault: false, isServerRunning: true),
+            "a running server must be refreshed even when local ASR is not the default provider"
+        )
+        XCTAssertFalse(
+            Qwen3LargeSettingsCopy.shouldRefreshServer(isLocalProviderDefault: false, isServerRunning: false)
+        )
+
+        host.engine = .standard
+        try await manager.start()
+        let path = await manager.qwen3ModelPath
+        XCTAssertEqual(path, FakeServerHost.standardPath)
+        XCTAssertEqual(host.launches, [FakeServerHost.largePath, FakeServerHost.standardPath])
+
+        // Calibration off while 1.7B is still resident must stop, not reuse.
+        host.engine = .qwen3Large
+        try await manager.start()
+        host.engine = .standard
+        host.qwen3Final = false
+        try await manager.start()
+        let stopped = await manager.isRunning
+        XCTAssertFalse(stopped, "leaving 1.7B with calibration off must release the resident model")
+    }
+
+    func testStandardClientRejectsServerStillHoldingLargeModel() {
+        typealias M = SenseVoiceServerManager
+        let large = M.Health(modelPath: FakeServerHost.largePath, liveStreaming: true)
+        let small = M.Health(modelPath: FakeServerHost.standardPath, liveStreaming: true)
+        XCTAssertTrue(M.standardClientRejectsHealth(large, largeModelPath: FakeServerHost.largePath))
+        XCTAssertFalse(M.standardClientRejectsHealth(small, largeModelPath: FakeServerHost.largePath))
+        XCTAssertFalse(M.standardClientRejectsHealth(large, largeModelPath: nil))
+        XCTAssertFalse(M.standardClientRejectsHealth(nil, largeModelPath: FakeServerHost.largePath))
+    }
+
+    func testStopDuringSlowLaunchCancelsAndLeavesNoServer() async throws {
+        let host = FakeServerHost()
+        host.holdNextLaunch(of: FakeServerHost.largePath)
+        let manager = SenseVoiceServerManager(testEnvironment: host.environment())
+
+        let starting = Task { try await manager.start() }
+        try await waitUntil { host.isWaiting(FakeServerHost.largePath) }
+
+        let stopping = Task { await manager.stop() }
+        try await Task.sleep(for: .milliseconds(50))
+        host.release(FakeServerHost.largePath)
+
+        do {
+            try await starting.value
+            XCTFail("superseded launch must fail with cancellation")
+        } catch let error as SenseVoiceServerManager.ServerError {
+            guard case .launchCancelled = error else { return XCTFail("\(error)") }
+        }
+        let exited = await stopping.value
+        XCTAssertTrue(exited)
+        let port = await manager.qwen3Port
+        let running = await manager.isRunning
+        XCTAssertNil(port)
+        XCTAssertFalse(running)
+
+        try await manager.start()
+        let restarted = await manager.isRunning
+        XCTAssertTrue(restarted)
+        XCTAssertEqual(host.launches, [FakeServerHost.largePath, FakeServerHost.largePath])
+    }
+
+    func testStopDuringSlowSubprocessLaunchKillsHalfStartedProcess() async throws {
+        let host = makeSubprocessHost(engine: .qwen3Large, behavior: .exitsAfterTerm(delay: 0.05))
+        let env = SenseVoiceServerManager.TestEnvironment(
+            engine: { host.engine },
+            qwen3FinalEnabled: { true },
+            modelPath: { $0 == .qwen3Large ? FakeServerHost.largePath : FakeServerHost.standardPath },
+            launch: { path in
+                let port = try host.launch(path)
+                try await Task.sleep(for: .milliseconds(500))
+                return .init(port: port, process: host.processes.last)
+            }
+        )
+        let manager = SenseVoiceServerManager(testEnvironment: env)
+
+        let starting = Task { try await manager.start() }
+        try await waitUntil { host.processes.contains(where: \.isRunning) }
+        let proc = try XCTUnwrap(host.processes.first)
+
+        let exited = await manager.stop()
+        XCTAssertTrue(exited)
+        do {
+            try await starting.value
+            XCTFail("superseded launch must fail with cancellation")
+        } catch let error as SenseVoiceServerManager.ServerError {
+            guard case .launchCancelled = error else { return XCTFail("\(error)") }
+        }
+        XCTAssertFalse(proc.isRunning)
+        let port = await manager.qwen3Port
+        let running = await manager.isRunning
+        XCTAssertNil(port)
+        XCTAssertFalse(running)
+    }
+
+    func testRestartPathDoesNotDeadlockWhenStopWaitsForLaunch() async throws {
+        let host = makeSubprocessHost(engine: .standard, behavior: .exitsAfterTerm(delay: 0.1))
+        let manager = SenseVoiceServerManager(testEnvironment: host.environment())
+        try await manager.start()
+
+        host.engine = .qwen3Large
+        let started = ContinuousClock.now
+        try await manager.start()  // internal stopServerAndWait must not wait on itself
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(3))
+        let path = await manager.qwen3ModelPath
+        XCTAssertEqual(path, FakeServerHost.largePath)
+        XCTAssertTrue(host.overlaps.isEmpty)
     }
 
     private func waitUntil(timeout: Duration = .seconds(3), _ condition: () -> Bool) async throws {

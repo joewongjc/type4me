@@ -265,6 +265,46 @@ def test_disconnect_mid_recording_is_clean(fake_server, monkeypatch):
     assert messages[-2]["text"] == "final 1.0s"
 
 
+def test_disconnect_during_pending_final_cancels_queued_decode(fake_server, monkeypatch):
+    """A disconnect while the final is waiting for the lock skips that decode.
+
+    sess.transcribe cannot be interrupted mid-decode; this covers a final that
+    is still queued. A following /transcribe must not wait on the skipped work.
+    """
+    install_fake_streaming(monkeypatch)
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold_lock():
+        with server._inference_lock:
+            held.set()
+            release.wait(timeout=5)
+
+    client = TestClient(server.app)
+    with client.websocket_connect("/ws/stream") as ws:
+        ws.send_bytes(pcm(1.0))
+        assert ws.receive_json()["is_final"] is False
+        holder = threading.Thread(target=hold_lock)
+        holder.start()
+        assert held.wait(timeout=2)
+        ws.send_bytes(b"")
+        time.sleep(0.15)  # final is queued behind the held lock
+        ws.close()
+
+    time.sleep(0.15)  # server notices the disconnect and cancels the token
+    release.set()
+    holder.join(timeout=2)
+
+    started = time.monotonic()
+    response = client.post("/transcribe", content=pcm(1.0))
+    elapsed = time.monotonic() - started
+    assert response.status_code == 200
+    assert response.json()["text"] == "final 1.0s"
+    assert elapsed < 1.0, "skipped final must not keep the next decode waiting"
+    # The cancelled final never entered sess.transcribe; only the HTTP call did.
+    assert fake_server.calls == [(int(1.0 * SR), "Type4Me Claude")]
+
+
 def test_legacy_ws_endpoint_is_unchanged(fake_server, monkeypatch):
     install_fake_streaming(monkeypatch)
     with TestClient(server.app).websocket_connect("/ws") as ws:
