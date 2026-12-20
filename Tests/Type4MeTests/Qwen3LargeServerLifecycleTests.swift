@@ -1,0 +1,163 @@
+import XCTest
+@testable import Type4Me
+
+/// Simulated server launches for `SenseVoiceServerManager(testEnvironment:)`.
+private final class FakeServerHost: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _engine: LocalASREngine = .qwen3Large
+    private var _qwen3Final = true
+    private var _launches: [String] = []
+    private var gates: [String: CheckedContinuation<Void, Never>] = [:]
+    private var gatedPaths: Set<String> = []
+
+    static let largePath = "/models/Qwen3-ASR-1.7B"
+    static let standardPath = "/bundle/Models/Qwen3-ASR"
+
+    var engine: LocalASREngine {
+        get { lock.withLock { _engine } }
+        set { lock.withLock { _engine = newValue } }
+    }
+    var qwen3Final: Bool {
+        get { lock.withLock { _qwen3Final } }
+        set { lock.withLock { _qwen3Final = newValue } }
+    }
+    var launches: [String] { lock.withLock { _launches } }
+
+    /// The next launch of `path` suspends until `release(path)`.
+    func holdNextLaunch(of path: String) { lock.withLock { _ = gatedPaths.insert(path) } }
+
+    func release(_ path: String) {
+        let gate = lock.withLock { gates.removeValue(forKey: path) }
+        gate?.resume()
+    }
+
+    func isWaiting(_ path: String) -> Bool { lock.withLock { gates[path] != nil } }
+
+    func launch(_ path: String) async -> Int {
+        lock.withLock { _launches.append(path) }
+        let held = lock.withLock { gatedPaths.remove(path) != nil }
+        if held {
+            await withCheckedContinuation { continuation in
+                lock.withLock { gates[path] = continuation }
+            }
+        }
+        return 40_000 + launches.count
+    }
+
+    func environment() -> SenseVoiceServerManager.TestEnvironment {
+        SenseVoiceServerManager.TestEnvironment(
+            engine: { [self] in engine },
+            qwen3FinalEnabled: { [self] in qwen3Final },
+            modelPath: { $0 == .qwen3Large ? Self.largePath : Self.standardPath },
+            launch: { [self] path in await launch(path) }
+        )
+    }
+}
+
+final class Qwen3LargeServerLifecycleTests: XCTestCase {
+
+    func testRepeatedStartBeforeEachRecordingReusesRunningServer() async throws {
+        let host = FakeServerHost()
+        let manager = SenseVoiceServerManager(testEnvironment: host.environment())
+
+        try await manager.start()
+        let port = await manager.qwen3Port
+        for _ in 0..<5 {
+            try await manager.start()  // what every 1.7B recording does
+        }
+
+        XCTAssertEqual(host.launches, [FakeServerHost.largePath])
+        let launchCount = await manager.launchCount
+        XCTAssertEqual(launchCount, 1)
+        let samePort = await manager.qwen3Port
+        XCTAssertEqual(samePort, port, "the healthy server is kept, not killed and relaunched")
+        let running = await manager.isRunning
+        XCTAssertTrue(running)
+    }
+
+    func testEngineSwitchRelaunchesWithTheOtherModel() async throws {
+        let host = FakeServerHost()
+        let manager = SenseVoiceServerManager(testEnvironment: host.environment())
+        try await manager.start()
+
+        host.engine = .standard
+        try await manager.start()
+        let path = await manager.qwen3ModelPath
+        XCTAssertEqual(path, FakeServerHost.standardPath)
+        XCTAssertEqual(host.launches, [FakeServerHost.largePath, FakeServerHost.standardPath])
+
+        // Standard engine with calibration off does not need the server; the
+        // 1.7B must not stay resident either.
+        host.engine = .qwen3Large
+        try await manager.start()
+        host.engine = .standard
+        host.qwen3Final = false
+        try await manager.start()
+        let stopped = await manager.isRunning
+        XCTAssertFalse(stopped)
+    }
+
+    func testSwitchWhileStartingEndsWithSelectedModel() async throws {
+        let host = FakeServerHost()
+        host.engine = .standard
+        host.holdNextLaunch(of: FakeServerHost.standardPath)
+        let manager = SenseVoiceServerManager(testEnvironment: host.environment())
+
+        // App launch starts the 0.6B server; it is still loading...
+        let first = Task { try await manager.start() }
+        try await waitUntil { host.isWaiting(FakeServerHost.standardPath) }
+
+        // ...when the user turns on the 1.7B engine and the toggle calls start().
+        host.engine = .qwen3Large
+        let toggle = Task { try await manager.start() }
+        try await Task.sleep(for: .milliseconds(100))
+        host.release(FakeServerHost.standardPath)
+        try await first.value
+        try await toggle.value
+
+        let path = await manager.qwen3ModelPath
+        XCTAssertEqual(path, FakeServerHost.largePath,
+                       "the toggle must not finish while the 0.6B server stays active")
+        XCTAssertEqual(host.launches, [FakeServerHost.standardPath, FakeServerHost.largePath])
+    }
+
+    func testStartActionDecisions() {
+        typealias M = SenseVoiceServerManager
+        let large = FakeServerHost.largePath, standard = FakeServerHost.standardPath
+        XCTAssertEqual(M.startAction(needsServer: true, isRunning: false, runningModelPath: nil,
+                                     desiredModelPath: large, standardModelPath: standard), .launch)
+        XCTAssertEqual(M.startAction(needsServer: true, isRunning: true, runningModelPath: large,
+                                     desiredModelPath: large, standardModelPath: standard), .reuse)
+        XCTAssertEqual(M.startAction(needsServer: true, isRunning: true, runningModelPath: standard,
+                                     desiredModelPath: large, standardModelPath: standard), .restart)
+        XCTAssertEqual(M.startAction(needsServer: false, isRunning: true, runningModelPath: large,
+                                     desiredModelPath: nil, standardModelPath: standard), .stop)
+        XCTAssertEqual(M.startAction(needsServer: false, isRunning: true, runningModelPath: standard,
+                                     desiredModelPath: nil, standardModelPath: standard), .none)
+        XCTAssertEqual(M.startAction(needsServer: false, isRunning: false, runningModelPath: nil,
+                                     desiredModelPath: nil, standardModelPath: standard), .none)
+    }
+
+    func testHealthCheckRequiresExpectedModelForSingleModelEngine() {
+        typealias M = SenseVoiceServerManager
+        let large = M.Health(modelPath: FakeServerHost.largePath, liveStreaming: true)
+        let small = M.Health(modelPath: FakeServerHost.standardPath, liveStreaming: true)
+        let legacy = M.Health(modelPath: nil, liveStreaming: false)
+        let expected = FakeServerHost.largePath
+        XCTAssertTrue(M.healthMatches(large, engine: .qwen3Large, expectedLargeModelPath: expected))
+        XCTAssertFalse(M.healthMatches(small, engine: .qwen3Large, expectedLargeModelPath: expected))
+        XCTAssertFalse(M.healthMatches(legacy, engine: .qwen3Large, expectedLargeModelPath: expected))
+        XCTAssertFalse(M.healthMatches(large, engine: .qwen3Large, expectedLargeModelPath: nil))
+        XCTAssertFalse(M.healthMatches(nil, engine: .qwen3Large, expectedLargeModelPath: expected))
+        XCTAssertTrue(M.healthMatches(small, engine: .standard, expectedLargeModelPath: expected))
+        XCTAssertFalse(M.healthMatches(nil, engine: .standard, expectedLargeModelPath: expected))
+    }
+
+    private func waitUntil(timeout: Duration = .seconds(3), _ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while !condition() {
+            if ContinuousClock.now > deadline { return XCTFail("condition not met in time") }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+}

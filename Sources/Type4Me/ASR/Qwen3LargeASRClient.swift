@@ -196,6 +196,10 @@ actor Qwen3LargeASRClient: SpeechRecognizer {
         if let transport, !liveBroken {
             do {
                 try await transport.send(Data())
+                // disconnect() may have run while the end frame was sending;
+                // its final-waiter cleanup already happened, so waiting now
+                // would block for the full final timeout.
+                guard myGeneration == generation else { return }
                 switch await waitForFinal() {
                 case .text(let text): finalText = text
                 case .failed: break

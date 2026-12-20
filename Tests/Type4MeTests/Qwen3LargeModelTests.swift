@@ -35,6 +35,44 @@ private final class FakeFetcher: ModelFileFetching, @unchecked Sendable {
     }
 }
 
+/// Fetch that ignores cancellation until `finish()`, like a URLSession
+/// download completing just as the user cancels.
+private final class GatedFetcher: ModelFileFetching, @unchecked Sendable {
+    private let lock = NSLock()
+    private let bodies: [String: Data]
+    private let primary: String
+    private var fetching = false
+    private var gate: CheckedContinuation<Void, Never>?
+
+    init(bodies: [String: Data], primary: String) {
+        self.bodies = bodies
+        self.primary = primary
+    }
+
+    var isFetching: Bool { lock.withLock { fetching } }
+
+    func finish() {
+        let gate = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+            defer { self.gate = nil }
+            return self.gate
+        }
+        gate?.resume()
+    }
+
+    func fetch(_ url: URL, progress: @escaping @Sendable (Int64) -> Void) async throws -> URL {
+        await withCheckedContinuation { continuation in
+            lock.withLock {
+                fetching = true
+                gate = continuation
+            }
+        }
+        let name = url.lastPathComponent
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("qwen3-gated-\(UUID().uuidString)")
+        try bodies[name, default: Data()].write(to: temp)
+        return temp
+    }
+}
+
 private final class ProgressLog: @unchecked Sendable {
     private let lock = NSLock()
     private var values: [Qwen3LargeModelInstallJob.Progress] = []
@@ -96,7 +134,7 @@ final class Qwen3LargeModelTests: XCTestCase {
 
     private func makeJob(
         files: [Qwen3LargeModelFile],
-        fetcher: FakeFetcher,
+        fetcher: any ModelFileFetching,
         freeSpace: Int64? = nil
     ) -> Qwen3LargeModelInstallJob {
         let primary = self.primary, mirror = self.mirror
@@ -234,6 +272,33 @@ final class Qwen3LargeModelTests: XCTestCase {
         XCTAssertTrue(Qwen3LargeModel.isInstalled(baseDirectory: baseDir, files: files))
         XCTAssertEqual(retryFetcher.requested, files.dropFirst().map { sources($0)[0].absoluteString })
         XCTAssertFalse(retryFetcher.requested.contains(sources(files[0])[0].absoluteString))
+    }
+
+    func testStagedFileFromEarlierAttemptIsRehashedAndReplacedWhenCorrupt() async throws {
+        let (files, bodies) = makeFixture()
+        let staging = Qwen3LargeModel.stagingDirectory(baseDirectory: baseDir)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        // Same size as expected, different bytes (e.g. disk corruption or an
+        // interrupted earlier version of the install).
+        let corrupt = files[1]
+        var bad = bodies[corrupt.name]!
+        bad[bad.startIndex] ^= 0xFF
+        try bad.write(to: staging.appendingPathComponent(corrupt.name))
+        // A good staged file is kept without refetching.
+        try bodies[files[0].name]!.write(to: staging.appendingPathComponent(files[0].name))
+        // A pending file left behind by a cancelled attempt is discarded.
+        try Data("junk".utf8).write(to: staging.appendingPathComponent("vocab.json.OLD.download"))
+
+        let fetcher = FakeFetcher()
+        for file in files { fetcher.serve(sources(file)[0], bodies[file.name]!) }
+        let dir = try await makeJob(files: files, fetcher: fetcher).run { _ in }
+
+        XCTAssertTrue(Qwen3LargeModel.isInstalled(baseDirectory: baseDir, files: files))
+        XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent(corrupt.name)), bodies[corrupt.name])
+        XCTAssertEqual(fetcher.requested, files.dropFirst().map { sources($0)[0].absoluteString })
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+            .filter { $0.hasSuffix(".download") }
+        XCTAssertTrue(leftovers.isEmpty)
     }
 
     func testDownloadFailureOnAllSourcesReportsFile() async throws {
@@ -390,6 +455,32 @@ final class Qwen3LargeModelTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(installer.state, .notInstalled)
         XCTAssertFalse(Qwen3LargeModel.isInstalled(baseDirectory: baseDir, files: files))
+    }
+
+    @MainActor
+    func testRapidCancelThenRetryWaitsForCancelledJobAndInstalls() async throws {
+        let (files, bodies) = makeFixture()
+        let slow = GatedFetcher(bodies: bodies, primary: primary)
+        let working = FakeFetcher()
+        for file in files { working.serve(sources(file)[0], bodies[file.name]!) }
+        var useWorking = false
+        let slowJob = makeJob(files: files, fetcher: slow)
+        let workingJob = makeJob(files: files, fetcher: working)
+        let installer = Qwen3LargeModelInstaller(baseDirectory: baseDir, defaults: defaults,
+                                                 makeJob: { useWorking ? workingJob : slowJob })
+
+        installer.startDownload()
+        try await waitUntil { slow.isFetching }
+        installer.cancelDownload()
+        useWorking = true
+        installer.startDownload()  // immediately, while the old job is still unwinding
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(working.requestCount, 0, "the retry waits for the cancelled job")
+
+        slow.finish()  // the cancelled fetch returns a file late
+        try await waitUntil { !installer.isDownloading }
+        XCTAssertEqual(installer.state, .installed)
+        XCTAssertTrue(Qwen3LargeModel.isInstalled(baseDirectory: baseDir, files: files))
     }
 
     @MainActor

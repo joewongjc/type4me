@@ -315,7 +315,9 @@ actor RecognitionSession {
 
         if provider == .sherpa {
             if localEngine == .qwen3Large {
-                return "\(providerName) · Qwen3-ASR 1.7B"
+                // The Sherpa provider name describes SenseVoice + Qwen3 calibration,
+                // which this engine does not use.
+                return "Qwen3-ASR 1.7B"
             }
             return "\(providerName) · \(ModelManager.selectedStreamingModel.displayName)"
         }

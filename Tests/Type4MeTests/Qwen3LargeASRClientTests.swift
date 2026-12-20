@@ -21,7 +21,24 @@ private final class FakeLiveTransport: Qwen3LiveTransport, @unchecked Sendable {
     func send(_ data: Data) async throws {
         if lock.withLock({ failSends }) { throw URLError(.networkConnectionLost) }
         lock.withLock { _sent.append(data) }
+        if data.isEmpty, lock.withLock({ holdEndFrame }) {
+            await withCheckedContinuation { continuation in
+                lock.withLock { endFrameGate = continuation }
+            }
+        }
         onSend?(data, self)
+    }
+
+    /// When set, sending the end frame suspends until `releaseEndFrame()`.
+    var holdEndFrame = false
+    private var endFrameGate: CheckedContinuation<Void, Never>?
+    var isHoldingEndFrame: Bool { lock.withLock { endFrameGate != nil } }
+    func releaseEndFrame() {
+        let gate = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+            defer { endFrameGate = nil }
+            return endFrameGate
+        }
+        gate?.resume()
     }
 
     func receive() async throws -> String {
@@ -387,6 +404,26 @@ final class Qwen3LargeASRClientTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(transport.closeCount, 1)
     }
 
+    func testDisconnectWhileEndFrameIsSendingDoesNotWaitForFinalTimeout() async throws {
+        let transport = FakeLiveTransport()
+        transport.holdEndFrame = true
+        let client = makeClient(transport: transport, finalTimeout: 30)
+        _ = try await connect(client)
+        try await client.sendAudio(audio())
+        let ending = Task { try await client.endAudio() }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !transport.isHoldingEndFrame, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(transport.isHoldingEndFrame)
+
+        await client.disconnect()  // user cancels while the end frame is in flight
+        let start = ContinuousClock.now
+        transport.releaseEndFrame()
+        try await ending.value
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(1))
+    }
+
     func testAudioAfterStopIsNotSent() async throws {
         let transport = FakeLiveTransport()
         transport.onSend = { data, server in
@@ -444,7 +481,7 @@ final class Qwen3LargeASRClientTests: XCTestCase {
     func testHistoryLabelNamesTheEngineUsed() {
         let standard = RecognitionSession.asrModelLabel(for: .sherpa, config: config)
         let large = RecognitionSession.asrModelLabel(for: .sherpa, config: config, localEngine: .qwen3Large)
-        XCTAssertEqual(large, "\(ASRProvider.sherpa.displayName) · Qwen3-ASR 1.7B")
+        XCTAssertEqual(large, "Qwen3-ASR 1.7B", "no SenseVoice/calibration provider name")
         XCTAssertNotEqual(standard, large)
         XCTAssertEqual(standard, "\(ASRProvider.sherpa.displayName) · \(ModelManager.selectedStreamingModel.displayName)")
     }

@@ -8,15 +8,15 @@ enum Qwen3LargeSettingsCopy {
     static var useToggleTitle: String { L("使用 1.7B 单模型", "Use 1.7B single model") }
 
     static var useToggleSubtitle: String {
-        L("一个常驻的 1.7B 模型同时负责录音时的实时文字和停止后的整段精准识别，不加载 SenseVoice 和 0.6B。内存占用约 6GB。",
-          "One resident 1.7B model provides live text while recording and re-transcribes the whole recording on stop, without SenseVoice or 0.6B. Uses about 6GB of memory.")
+        L("一个常驻的 1.7B 模型同时负责录音时的实时文字和停止后的整段精准识别，不加载 SenseVoice 和 0.6B。",
+          "One resident 1.7B model provides live text while recording and re-transcribes the whole recording on stop, without SenseVoice or 0.6B.")
     }
 
     static var downloadTitle: String { L("下载模型", "Download model") }
 
     static func downloadSubtitle(sizeGB: String) -> String {
-        L("官方未量化权重（约 \(sizeGB) GB），从 ModelScope 或 Hugging Face 下载到本机，逐个文件校验 SHA-256 后才能启用。",
-          "Official unquantized weights (about \(sizeGB) GB), downloaded to this Mac from ModelScope or Hugging Face. Each file is checked against its SHA-256 before the model can be used.")
+        L("单模型模式：一个 1.7B 模型同时提供录音时的实时文字和停止后的最终结果。官方未量化权重（约 \(sizeGB) GB），从 ModelScope 或 Hugging Face 下载到本机，逐个文件校验 SHA-256 后才能启用。",
+          "Single-model mode: one 1.7B model gives both the live text while recording and the final result on stop. Official unquantized weights (about \(sizeGB) GB), downloaded to this Mac from ModelScope or Hugging Face. Each file is checked against its SHA-256 before the model can be used.")
     }
 
     static func downloadButton(sizeGB: String) -> String { L("下载 \(sizeGB) GB", "Download \(sizeGB) GB") }

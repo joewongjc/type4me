@@ -970,12 +970,29 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
             let mgr = SenseVoiceServerManager.shared
             guard !Task.isCancelled else { return }
             let start = ContinuousClock.now
-            let qwen3Healthy = await mgr.isHealthy()
+            let engine = LocalASREngine.effective
+            let qwen3Healthy: Bool
+            var wrongModel = false
+            if engine == .qwen3Large {
+                // The single-model engine must be served by the installed 1.7B model.
+                var health: SenseVoiceServerManager.Health?
+                if let port = SenseVoiceServerManager.currentQwen3Port {
+                    health = await SenseVoiceServerManager.health(port: port)
+                }
+                qwen3Healthy = SenseVoiceServerManager.healthMatches(
+                    health, engine: engine, expectedLargeModelPath: Qwen3LargeModel.installedModelPath()
+                )
+                wrongModel = health != nil && !qwen3Healthy
+            } else {
+                qwen3Healthy = await mgr.isHealthy()
+            }
             let latency = ContinuousClock.now - start
             guard !Task.isCancelled else { return }
             if qwen3Healthy {
                 asrTestStatus = .success(latency)
                 onTestSucceeded?(latency)
+            } else if wrongModel {
+                asrTestStatus = .failed(Qwen3LargeASRError.wrongModelLoaded.localizedDescription)
             } else {
                 let q3Port = SenseVoiceServerManager.currentQwen3Port
                 if q3Port == nil {

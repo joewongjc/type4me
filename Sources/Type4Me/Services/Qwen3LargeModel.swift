@@ -410,12 +410,37 @@ struct Qwen3LargeModelInstallJob: Sendable {
             )
         }
 
-        var completed = alreadyStaged
+        // Pending downloads from an interrupted run are never trusted. The
+        // installer runs one job at a time, so nothing else is writing here.
+        if let leftovers = try? fm.contentsOfDirectory(atPath: staging.path) {
+            for name in leftovers where name.hasSuffix(".download") {
+                try? fm.removeItem(at: staging.appendingPathComponent(name))
+            }
+        }
+
+        var completed: Int64 = 0
         for file in files {
             try Task.checkCancellation()
             let target = staging.appendingPathComponent(file.name)
             if let size = stagedSize(file, in: staging) {
-                if size == file.size { continue }
+                // A file staged by an earlier attempt is hashed again before it
+                // can be published; anything that changed since is replaced.
+                if size == file.size {
+                    onProgress(Progress(completedBytes: completed + file.size, totalBytes: totalBytes,
+                                        phase: .verifying(file: file.name)))
+                    let digest: String?
+                    do {
+                        digest = try Qwen3LargeModel.sha256Hex(of: target)
+                    } catch is CancellationError {
+                        throw CancellationError()  // keep the staged file for the next retry
+                    } catch {
+                        digest = nil
+                    }
+                    if digest == file.sha256 {
+                        completed += file.size
+                        continue
+                    }
+                }
                 try? fm.removeItem(at: target)
             }
 
@@ -444,7 +469,9 @@ struct Qwen3LargeModelInstallJob: Sendable {
                 }
 
                 onProgress(Progress(completedBytes: base + file.size, totalBytes: totalBytes, phase: .verifying(file: file.name)))
-                let pending = staging.appendingPathComponent(file.name + ".download")
+                // Unique per attempt, so an overlapping cancelled attempt can
+                // never move or delete this attempt's file.
+                let pending = staging.appendingPathComponent("\(file.name).\(UUID().uuidString).download")
                 do {
                     try? fm.removeItem(at: pending)
                     try fm.moveItem(at: temp, to: pending)
@@ -504,6 +531,8 @@ final class Qwen3LargeModelInstaller {
     private(set) var state: State
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var downloadID = 0
+    /// Most recent job task, kept after cancel so the next job can await it.
+    @ObservationIgnored private var lastJobTask: Task<Void, Never>?
     @ObservationIgnored private let makeJob: @Sendable () -> Qwen3LargeModelInstallJob
     @ObservationIgnored private let baseDirectory: URL
     @ObservationIgnored private let defaults: UserDefaults
@@ -550,9 +579,14 @@ final class Qwen3LargeModelInstaller {
                 self?.applyProgress(progress, downloadID: id)
             }
         }
+        // Jobs share the staging directory, so a retry waits for a cancelled
+        // job to unwind before touching any file.
+        let previous = lastJobTask
         task = Task { @MainActor [weak self, job] in
             let outcome: State
             do {
+                await previous?.value
+                try Task.checkCancellation()
                 try await job.run(onProgress: report)
                 outcome = .installed
             } catch is CancellationError {
@@ -565,6 +599,7 @@ final class Qwen3LargeModelInstaller {
             }
             self?.finishDownload(outcome, downloadID: id)
         }
+        lastJobTask = task
     }
 
     private func applyProgress(_ progress: Qwen3LargeModelInstallJob.Progress, downloadID id: Int) {
