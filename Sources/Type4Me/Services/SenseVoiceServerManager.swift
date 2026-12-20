@@ -125,6 +125,12 @@ actor SenseVoiceServerManager {
     }
 
     private var isTestInstance: Bool { testEnvironment != nil }
+
+    /// Test hook: register the process a blocked launch is waiting on, so
+    /// `stop()` can kill it before the launch reports a port.
+    func noteLaunchingProcess(_ proc: Process) {
+        launchingProcess = proc
+    }
     #else
     private var isTestInstance: Bool { false }
     #endif
@@ -386,11 +392,17 @@ actor SenseVoiceServerManager {
     func stop() async -> Bool {
         stopsInFlight += 1
         defer { stopsInFlight -= 1 }
-        // Supersede any in-flight launch, then wait for it to discard its
-        // process. start()'s own restart path calls stopServerAndWait()
-        // directly so it does not wait on the qwen3Starting flag it set.
+        // Supersede any in-flight launch, then kill a half-started process
+        // immediately. Port discovery waits until server.py finishes loading
+        // the model, and the health loop can sit on a dead socket; both only
+        // notice the bumped epoch after they return. start()'s own restart
+        // path calls stopServerAndWait() directly so it does not wait on the
+        // qwen3Starting flag it set.
         launchEpoch += 1
+        await abortLaunchingProcessIfNeeded()
         while qwen3Starting {
+            // The launch may register its process after stop() begins.
+            await abortLaunchingProcessIfNeeded()
             try? await Task.sleep(for: .milliseconds(25))
         }
         let exited = await stopServerAndWait()
@@ -410,6 +422,17 @@ actor SenseVoiceServerManager {
         while lifecycleBusy {
             try await Task.sleep(for: .milliseconds(25))
         }
+    }
+
+    /// SIGTERM a launch that has not published a port yet, escalating through
+    /// `terminateAndWait`. Closing the process unblocks stdout reads and health
+    /// checks so the launch can observe the superseded epoch.
+    private func abortLaunchingProcessIfNeeded() async {
+        guard let proc = launchingProcess else { return }
+        // Mark the exit intentional before the signal, otherwise the
+        // termination handler treats the kill as a crash and auto-restarts.
+        intentionalStop = true
+        _ = await terminateAndWait(proc)
     }
 
     /// Clears tracking for the current server, then waits for it to exit.

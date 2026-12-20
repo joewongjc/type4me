@@ -454,6 +454,70 @@ final class Qwen3LargeServerLifecycleTests: XCTestCase {
         XCTAssertEqual(host.launches, [FakeServerHost.largePath, FakeServerHost.largePath])
     }
 
+    func testStopDuringLaunchBeforePortKillsProcessWithoutWaitingForTimeout() async throws {
+        let host = makeSubprocessHost(engine: .qwen3Large, behavior: .exitsAfterTerm(delay: 0.05))
+        final class ManagerBox: @unchecked Sendable {
+            var manager: SenseVoiceServerManager?
+        }
+        let box = ManagerBox()
+        let env = SenseVoiceServerManager.TestEnvironment(
+            engine: { host.engine },
+            qwen3FinalEnabled: { true },
+            modelPath: { $0 == .qwen3Large ? FakeServerHost.largePath : FakeServerHost.standardPath },
+            launch: { path in
+                let port = try host.launch(path)
+                guard let proc = host.processes.last, let manager = box.manager else {
+                    throw SenseVoiceServerManager.ServerError.launchFailed(
+                        NSError(domain: "Qwen3LargeServerLifecycleTests", code: -1)
+                    )
+                }
+                // Register before blocking, matching production where the
+                // process is held while server.py loads the model and only
+                // then prints PORT.
+                await manager.noteLaunchingProcess(proc)
+                while proc.isRunning {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                return .init(port: port, process: proc)
+            },
+            signal: { pid, sig in kill(pid, sig) },
+            gracefulStopTimeout: .seconds(2),
+            forceStopTimeout: .seconds(1)
+        )
+        let manager = SenseVoiceServerManager(testEnvironment: env)
+        box.manager = manager
+
+        let starting = Task { try await manager.start() }
+        try await waitUntil { host.processes.contains(where: \.isRunning) }
+        let proc = try XCTUnwrap(host.processes.first)
+
+        // If stop() waited for the 120 s port timeout, kill the subprocess so
+        // the test fails quickly instead of hanging.
+        let watchdog = Task {
+            try await Task.sleep(for: .seconds(10))
+            host.killAll()
+        }
+        let started = ContinuousClock.now
+        let exited = await manager.stop()
+        let elapsed = ContinuousClock.now - started
+        watchdog.cancel()
+
+        XCTAssertTrue(exited)
+        XCTAssertLessThan(elapsed, .seconds(8), "stop() must return well under the 120 s port timeout")
+        do {
+            try await starting.value
+            XCTFail("superseded launch must fail with cancellation")
+        } catch let error as SenseVoiceServerManager.ServerError {
+            guard case .launchCancelled = error else { return XCTFail("\(error)") }
+        }
+        XCTAssertFalse(proc.isRunning)
+        XCTAssertTrue(host.processes.allSatisfy { !$0.isRunning })
+        let port = await manager.qwen3Port
+        let running = await manager.isRunning
+        XCTAssertNil(port)
+        XCTAssertFalse(running)
+    }
+
     func testStopDuringSlowSubprocessLaunchKillsHalfStartedProcess() async throws {
         let host = makeSubprocessHost(engine: .qwen3Large, behavior: .exitsAfterTerm(delay: 0.05))
         let env = SenseVoiceServerManager.TestEnvironment(
