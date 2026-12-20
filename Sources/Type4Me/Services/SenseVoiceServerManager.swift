@@ -59,6 +59,16 @@ actor SenseVoiceServerManager {
     private var qwen3CrashRestarts = 0
     private let maxCrashRestarts = 3
     private var qwen3Starting = false
+    /// stop() calls waiting for a process to exit.
+    private var stopsInFlight = 0
+    /// Servers that ignored SIGTERM and SIGKILL within the wait. Held strongly
+    /// so they stay tracked (PID file, retry) and nothing launches beside them.
+    private var unexitedProcesses: [Process] = []
+    private var gracefulStopTimeout: Duration = .seconds(3)
+    private var forceStopTimeout: Duration = .seconds(2)
+
+    /// A launch or stop is in progress; lifecycle changes wait for it.
+    private var lifecycleBusy: Bool { qwen3Starting || stopsInFlight > 0 }
     private var hotwordRestartInFlight = false
     /// Set to true when we intentionally stop the process (prevents crash handler from firing).
     private var intentionalStop = false
@@ -67,7 +77,7 @@ actor SenseVoiceServerManager {
 
     private var serverIsRunning: Bool {
         #if DEBUG
-        if isTestInstance { return testServerRunning && qwen3Port != nil }
+        if isTestInstance, qwen3Process == nil { return testServerRunning && qwen3Port != nil }
         #endif
         return (qwen3Process?.isRunning ?? false) && qwen3Port != nil
     }
@@ -82,11 +92,21 @@ actor SenseVoiceServerManager {
     /// Replaces process launch and settings for unit tests. A test instance
     /// never reads or writes the PID file, hotwords file, or the shared port.
     struct TestEnvironment: Sendable {
+        struct Launched: @unchecked Sendable {
+            var port: Int
+            /// An isolated test subprocess standing in for the server, so the
+            /// real stop/exit-wait path runs. nil simulates a process-less server.
+            var process: Process? = nil
+        }
+
         var engine: @Sendable () -> LocalASREngine
         var qwen3FinalEnabled: @Sendable () -> Bool
         var modelPath: @Sendable (LocalASREngine) -> String?
-        /// Returns the port of the simulated server for the model path.
-        var launch: @Sendable (String) async throws -> Int
+        var launch: @Sendable (String) async throws -> Launched
+        /// Delivers stop signals; tests can swallow one to simulate a stuck process.
+        var signal: @Sendable (pid_t, Int32) -> Void = { pid, sig in _ = kill(pid, sig) }
+        var gracefulStopTimeout: Duration = .seconds(3)
+        var forceStopTimeout: Duration = .seconds(2)
     }
 
     private var testEnvironment: TestEnvironment?
@@ -94,6 +114,8 @@ actor SenseVoiceServerManager {
 
     init(testEnvironment: TestEnvironment) {
         self.testEnvironment = testEnvironment
+        self.gracefulStopTimeout = testEnvironment.gracefulStopTimeout
+        self.forceStopTimeout = testEnvironment.forceStopTimeout
     }
 
     private var isTestInstance: Bool { testEnvironment != nil }
@@ -154,11 +176,9 @@ actor SenseVoiceServerManager {
             if !isTestInstance { killOrphanedServers() }
         }
 
-        // A launch in flight may be for a model that is no longer selected;
-        // wait for it, then decide against the latest settings.
-        while qwen3Starting {
-            try await Task.sleep(for: .milliseconds(50))
-        }
+        // A launch or stop in flight may be for a model that is no longer
+        // selected; wait for it, then decide against the latest settings.
+        try await waitForLifecycleIdle()
 
         let engine = currentEngine()
         let qwen3Enabled = currentQwen3FinalEnabled()
@@ -178,17 +198,23 @@ actor SenseVoiceServerManager {
         case .none, .reuse:
             return
         case .stop:
-            stop()
+            if await !stop() { throw ServerError.previousServerStillRunning }
             return
-        case .restart:
-            stop()
-        case .launch:
+        case .restart, .launch:
             break
         }
 
-        if !isTestInstance { Self.syncHotwordsFile() }
+        // Marked busy before stopping, so concurrent start() calls wait for
+        // the whole replacement instead of launching beside it.
         qwen3Starting = true
         defer { qwen3Starting = false }
+        if action == .restart, await !stopServerAndWait() {
+            throw ServerError.previousServerStillRunning
+        }
+        guard await reapUnexitedProcesses() else {
+            throw ServerError.previousServerStillRunning
+        }
+        if !isTestInstance { Self.syncHotwordsFile() }
         do {
             try await launchQwen3Server(modelPath: desiredModelPath(for: engine))
             launchCount += 1
@@ -208,8 +234,17 @@ actor SenseVoiceServerManager {
             guard let modelPath = requestedModelPath ?? desiredModelPath(for: currentEngine()) else {
                 throw ServerError.modelNotFound
             }
-            let port = try await env.launch(modelPath)
-            qwen3Port = port
+            let launched = try await env.launch(modelPath)
+            if let proc = launched.process {
+                qwen3Process = proc
+                intentionalStop = false
+                proc.terminationHandler = { [weak self] terminatedProc in
+                    let status = terminatedProc.terminationStatus
+                    let pid = terminatedProc.processIdentifier
+                    Task { await self?.handleQwen3Termination(pid: pid, status: status) }
+                }
+            }
+            qwen3Port = launched.port
             qwen3ModelPath = modelPath
             testServerRunning = true
             return
@@ -241,7 +276,7 @@ actor SenseVoiceServerManager {
         do {
             try proc.run()
         } catch {
-            cleanupQwen3Process(proc, intentional: true, killIfRunning: false)
+            cleanupQwen3Process(proc, intentional: true)
             logger.error("Failed to start Qwen3-ASR server: \(error)")
             throw ServerError.launchFailed(error)
         }
@@ -257,7 +292,7 @@ actor SenseVoiceServerManager {
 
         let portResult = await readPortFromStdout(pipe: pipe, timeout: 120)
         guard let discoveredPort = portResult else {
-            cleanupQwen3Process(proc, intentional: true, killIfRunning: true)
+            await discardLaunchedProcess(proc)
             throw ServerError.portDiscoveryFailed
         }
         self.qwen3Port = discoveredPort
@@ -277,7 +312,7 @@ actor SenseVoiceServerManager {
         if !healthy {
             logger.error("Qwen3-ASR server started but health check failed after 30s")
             DebugFileLogger.log("Qwen3-ASR health check failed — server may be non-functional")
-            cleanupQwen3Process(proc, intentional: true, killIfRunning: true)
+            await discardLaunchedProcess(proc)
             throw ServerError.launchFailed(
                 NSError(domain: "SenseVoiceServerManager", code: -1,
                         userInfo: [NSLocalizedDescriptionKey: L("服务启动后健康检查失败", "Health check failed after server start")])
@@ -288,39 +323,120 @@ actor SenseVoiceServerManager {
 
     /// Start the Qwen3-ASR server independently.
     func startQwen3() async throws {
-        guard qwen3Process == nil, !qwen3Starting else { return }
+        try await waitForLifecycleIdle()
+        guard qwen3Process == nil else { return }
         qwen3Starting = true
         defer { qwen3Starting = false }
+        guard await reapUnexitedProcesses() else { throw ServerError.previousServerStillRunning }
         try await launchQwen3Server()
     }
 
     /// Stop the Qwen3-ASR server independently (e.g. when user disables verification).
-    func stopQwen3() {
-        cleanupQwen3Process(intentional: true, killIfRunning: true)
-        logger.info("Qwen3-ASR server stopped")
-        DebugFileLogger.log("Qwen3-ASR server stopped (user toggle)")
+    @discardableResult
+    func stopQwen3() async -> Bool {
+        let exited = await stop()
+        DebugFileLogger.log("Qwen3-ASR server stopped (user toggle, exited=\(exited))")
+        return exited
     }
 
-    /// Stop the server.
-    func stop() {
-        cleanupQwen3Process(intentional: true, killIfRunning: true)
-        logger.info("Qwen3-ASR server stopped")
+    /// Stop the server and wait (bounded) for the process to exit.
+    /// Returns false when it is still alive after SIGTERM and SIGKILL.
+    @discardableResult
+    func stop() async -> Bool {
+        stopsInFlight += 1
+        defer { stopsInFlight -= 1 }
+        let exited = await stopServerAndWait()
+        logger.info("Qwen3-ASR server stopped (exited=\(exited))")
+        return exited
+    }
+
+    // MARK: - Process Exit
+
+    private func waitForLifecycleIdle() async throws {
+        while lifecycleBusy {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+    }
+
+    /// Clears tracking for the current server, then waits for it to exit.
+    private func stopServerAndWait() async -> Bool {
+        let proc = qwen3Process
+        cleanupQwen3Process(intentional: true)
+        guard let proc else { return true }
+        return await terminateAndWait(proc)
+    }
+
+    /// A launch that failed after the process started must also be gone
+    /// before anything else launches.
+    private func discardLaunchedProcess(_ proc: Process) async {
+        cleanupQwen3Process(proc, intentional: true)
+        _ = await terminateAndWait(proc)
+    }
+
+    /// SIGTERM, bounded wait, SIGKILL, bounded wait. `proc` is held strongly
+    /// for the whole wait; a process that survives is kept in
+    /// `unexitedProcesses` so launches refuse to run beside it.
+    private func terminateAndWait(_ proc: Process) async -> Bool {
+        guard proc.isRunning else { return true }
+        let pid = proc.processIdentifier
+        sendSignal(pid, SIGTERM)
+        if await Self.waitForExit(proc, timeout: gracefulStopTimeout) { return true }
+        DebugFileLogger.log("Qwen3 server pid=\(pid) ignored SIGTERM, sending SIGKILL")
+        if proc.isRunning { sendSignal(pid, SIGKILL) }
+        if await Self.waitForExit(proc, timeout: forceStopTimeout) { return true }
+        DebugFileLogger.log("Qwen3 server pid=\(pid) still alive after SIGKILL; refusing to launch another")
+        if !unexitedProcesses.contains(where: { $0 === proc }) {
+            unexitedProcesses.append(proc)
+        }
+        if !isTestInstance { savePidsToFile() }
+        return false
+    }
+
+    /// Retries servers that did not exit earlier; false while any is alive.
+    private func reapUnexitedProcesses() async -> Bool {
+        unexitedProcesses.removeAll { !$0.isRunning }
+        for proc in unexitedProcesses {
+            guard proc.isRunning else { continue }
+            sendSignal(proc.processIdentifier, SIGKILL)
+            _ = await Self.waitForExit(proc, timeout: forceStopTimeout)
+        }
+        unexitedProcesses.removeAll { !$0.isRunning }
+        if !isTestInstance { savePidsToFile() }
+        return unexitedProcesses.isEmpty
+    }
+
+    private func sendSignal(_ pid: pid_t, _ signal: Int32) {
+        guard pid > 0 else { return }
+        #if DEBUG
+        if let testEnvironment { testEnvironment.signal(pid, signal); return }
+        #endif
+        kill(pid, signal)
+    }
+
+    /// Polls without blocking the actor. Runs in an unstructured task so a
+    /// cancelled caller still waits the full bound instead of spinning.
+    private static func waitForExit(_ proc: Process, timeout: Duration) async -> Bool {
+        let box = ProcessBox(proc)
+        return await Task.detached {
+            let deadline = ContinuousClock.now + timeout
+            while box.process.isRunning {
+                if ContinuousClock.now >= deadline { return false }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            return true
+        }.value
+    }
+
+    private final class ProcessBox: @unchecked Sendable {
+        let process: Process
+        init(_ process: Process) { self.process = process }
     }
 
     // MARK: - Crash Handling
 
-    private func cleanupQwen3Process(_ proc: Process? = nil, intentional: Bool, killIfRunning: Bool) {
+    private func cleanupQwen3Process(_ proc: Process? = nil, intentional: Bool) {
         if intentional {
             intentionalStop = true
-        }
-
-        let processToClean = proc ?? qwen3Process
-        if let processToClean, killIfRunning, processToClean.isRunning {
-            processToClean.terminate()
-            DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) { [weak processToClean] in
-                guard let processToClean, processToClean.isRunning else { return }
-                kill(processToClean.processIdentifier, SIGKILL)
-            }
         }
 
         if proc == nil || qwen3Process === proc {
@@ -351,13 +467,13 @@ actor SenseVoiceServerManager {
             return
         }
         guard !intentionalStop else {
-            cleanupQwen3Process(current, intentional: true, killIfRunning: false)
+            cleanupQwen3Process(current, intentional: true)
             return
         }
         // Abnormal exit: clear state and optionally restart
         NSLog("[SenseVoiceServerManager] Qwen3 process crashed with exit status %d", status)
         DebugFileLogger.log("Qwen3 process crashed (exit \(status))")
-        cleanupQwen3Process(current, intentional: false, killIfRunning: false)
+        cleanupQwen3Process(current, intentional: false)
 
         if qwen3CrashRestarts < maxCrashRestarts {
             qwen3CrashRestarts += 1
@@ -365,7 +481,8 @@ actor SenseVoiceServerManager {
             DebugFileLogger.log("Qwen3 auto-restart attempt \(qwen3CrashRestarts)/\(maxCrashRestarts)")
             Task {
                 try? await Task.sleep(for: .seconds(2))
-                guard !qwen3Starting, qwen3Process == nil else {
+                guard !lifecycleBusy, qwen3Process == nil,
+                      !unexitedProcesses.contains(where: { $0.isRunning }) else {
                     DebugFileLogger.log("Qwen3 auto-restart skipped: start already in progress or process exists")
                     return
                 }
@@ -393,8 +510,10 @@ actor SenseVoiceServerManager {
         hotwordRestartInFlight = true
         defer { hotwordRestartInFlight = false }
 
-        stop()
-        try? await Task.sleep(for: .milliseconds(300))
+        guard await stop() else {
+            DebugFileLogger.log("Qwen3 hotword restart skipped: old server did not exit")
+            return
+        }
         do {
             try await start()
             DebugFileLogger.log("Qwen3 server restarted for hotword update")
@@ -415,6 +534,7 @@ actor SenseVoiceServerManager {
     private func savePidsToFile() {
         var pids: [String] = []
         if let p = qwen3Process, p.isRunning { pids.append(String(p.processIdentifier)) }
+        for p in unexitedProcesses where p.isRunning { pids.append(String(p.processIdentifier)) }
         try? pids.joined(separator: "\n").write(to: Self.pidFileURL, atomically: true, encoding: .utf8)
     }
 
@@ -485,10 +605,10 @@ actor SenseVoiceServerManager {
     }
 
     /// Fetch `/health` from a server on `port`; nil when it does not answer OK.
-    nonisolated static func health(port: Int) async -> Health? {
+    nonisolated static func health(port: Int, timeout: TimeInterval = 5) async -> Health? {
         guard let url = URL(string: "http://127.0.0.1:\(port)/health") else { return nil }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 5
+        request.timeoutInterval = timeout
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200
         else { return nil }
@@ -690,6 +810,7 @@ actor SenseVoiceServerManager {
         case modelNotFound
         case launchFailed(Error)
         case portDiscoveryFailed
+        case previousServerStillRunning
 
         var errorDescription: String? {
             switch self {
@@ -703,6 +824,8 @@ actor SenseVoiceServerManager {
                 return L("服务启动失败: \(e.localizedDescription)", "Server launch failed: \(e.localizedDescription)")
             case .portDiscoveryFailed:
                 return L("服务端口发现失败", "Server port discovery failed")
+            case .previousServerStillRunning:
+                return L("上一个识别服务仍未退出，请稍后重试", "The previous recognition service has not exited yet. Try again shortly.")
             }
         }
     }

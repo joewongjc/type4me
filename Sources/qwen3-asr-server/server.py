@@ -97,6 +97,9 @@ MAX_HTTP_AUDIO_SEC = 30 * 60
 MAX_HTTP_AUDIO_BYTES = MAX_HTTP_AUDIO_SEC * SAMPLE_RATE * BYTES_PER_SAMPLE
 STREAM_CHUNK_SEC = 1.5  # Live partial cadence for /ws/stream (seconds of new audio)
 STREAM_MAX_CONTEXT_SEC = 30.0  # Streaming decoder window before it commits text
+# mlx-qwen3-asr carries up to commit_lookback_sec (default 2 s) into a new
+# window at a commit, so a coalesced catch-up chunk is capped below the window.
+STREAM_COMMIT_LOOKBACK_SEC = 2.0
 
 
 def get_session():
@@ -215,8 +218,19 @@ class _LiveStream:
         self.use_library = _streaming_supported()
         self.window = np.array([], dtype=np.float32)
 
+    def max_coalesced_chunks(self) -> int:
+        """Most base chunks one decode may take so the window stays <= max context."""
+        usable = STREAM_MAX_CONTEXT_SEC - STREAM_COMMIT_LOOKBACK_SEC
+        return max(1, int(usable * SAMPLE_RATE) // self.chunk_samples)
+
     def feed(self, audio: np.ndarray, cancel_token: CancelToken) -> str | None:
-        """Feed one chunk and return the current live text (None when skipped)."""
+        """Decode `audio` (a whole number of chunks) once; return the live text.
+
+        Returns None when skipped. A backlog of several chunks is decoded in a
+        single pass: feed_audio() loops `while len(buffer) >= chunk_size_samples`
+        and re-decodes the window once per iteration, so the chunk size is
+        raised to the coalesced length for this call and then restored.
+        """
         if cancel_token.is_cancelled:
             return None
         with _inference_lock:
@@ -232,7 +246,12 @@ class _LiveStream:
                             chunk_size_sec=self.chunk_samples / SAMPLE_RATE,
                             max_context_sec=STREAM_MAX_CONTEXT_SEC,
                         )
-                    self.state = streaming_mod.feed_audio(audio, self.state, model=self.sess.model)
+                    base = self.state.chunk_size_samples
+                    self.state.chunk_size_samples = max(base, len(audio))
+                    try:
+                        self.state = streaming_mod.feed_audio(audio, self.state, model=self.sess.model)
+                    finally:
+                        self.state.chunk_size_samples = base
                     return (self.state.text or "").strip()
                 # Fallback: transcribe the most recent window offline.
                 self.window = np.concatenate([self.window, audio])
@@ -270,14 +289,19 @@ async def websocket_stream_endpoint(ws: WebSocket):
         nonlocal fed_bytes
         last_text = None
         while not cancel_token.is_cancelled:
-            if len(audio_buf) - fed_bytes < chunk_bytes:
+            backlog = len(audio_buf) - fed_bytes
+            if backlog < chunk_bytes:
                 wake.clear()
                 await wake.wait()
                 continue
-            # One chunk per executor call so cancellation is honoured between
-            # chunks and the final pass never waits behind a long backlog.
+            # Normally exactly one chunk is waiting. When decoding fell behind,
+            # every complete chunk queued so far is decoded together (one pass
+            # instead of one per chunk) so the preview catches up; the bound
+            # keeps the window within the model's context. Cancellation is
+            # checked between passes, so stop never drains a backlog.
+            chunks = min(backlog // chunk_bytes, live.max_coalesced_chunks())
             start = fed_bytes
-            fed_bytes += chunk_bytes
+            fed_bytes += chunks * chunk_bytes
             chunk = _bytes_to_audio(bytes(audio_buf[start:fed_bytes]))
             try:
                 text = await loop.run_in_executor(None, live.feed, chunk, cancel_token)

@@ -52,26 +52,46 @@ class FakeSession:
 
 
 def install_fake_streaming(monkeypatch, decode_delay: float = 0.0):
-    """Replace mlx_qwen3_asr.streaming with a fake windowed decoder."""
-    calls = {"init": [], "feed": []}
+    """Replace mlx_qwen3_asr.streaming with a fake windowed decoder.
+
+    feed_audio mirrors mlx-qwen3-asr 0.4.4: samples go into state.buffer and
+    `while len(buffer) >= chunk_size_samples` pops one chunk and re-decodes
+    the window (one decode per iteration). Only decoded samples show up in
+    the text, so the preview reflects real decode progress.
+    """
+    calls = {"init": [], "feed": [], "decodes": [], "window_max": 0}
 
     class State:
-        def __init__(self, context):
+        def __init__(self, context, chunk_samples, max_context_samples):
             self.context = context
-            self.samples = 0
+            self.chunk_size_samples = chunk_samples
+            self.max_context_samples = max_context_samples
+            self.buffer = np.array([], dtype=np.float32)
+            self.audio_accum = np.array([], dtype=np.float32)
+            self.decoded = 0
             self.text = ""
 
     def init_streaming(model, context="", chunk_size_sec=2.0, max_context_sec=30.0, **_):
         calls["init"].append({"model": model, "context": context,
                               "chunk": chunk_size_sec, "max_context": max_context_sec})
-        return State(context)
+        return State(context, int(chunk_size_sec * SR), int(max_context_sec * SR))
 
     def feed_audio(pcm_chunk, state, model=None):
-        if decode_delay:
-            time.sleep(decode_delay)
-        state.samples += len(pcm_chunk)
-        state.text = f"live {state.samples / SR:.1f}s"
         calls["feed"].append(len(pcm_chunk))
+        state.buffer = np.concatenate([state.buffer, pcm_chunk])
+        while len(state.buffer) >= state.chunk_size_samples:
+            chunk = state.buffer[:state.chunk_size_samples]
+            state.buffer = state.buffer[state.chunk_size_samples:]
+            # _extend_window: commit (start a new window) when it would overflow.
+            if len(state.audio_accum) + len(chunk) > state.max_context_samples:
+                state.audio_accum = np.array([], dtype=np.float32)
+            state.audio_accum = np.concatenate([state.audio_accum, chunk])
+            calls["window_max"] = max(calls["window_max"], len(state.audio_accum))
+            if decode_delay:
+                time.sleep(decode_delay)  # one _decode_and_update per iteration
+            state.decoded += len(chunk)
+            calls["decodes"].append(len(chunk))
+            state.text = f"live {state.decoded / SR:.1f}s"
         return state
 
     streaming = types.ModuleType("mlx_qwen3_asr.streaming")
@@ -134,7 +154,7 @@ def test_live_partials_while_recording_then_whole_recording_final(fake_server, m
     assert messages.index(finals[0]) == len(messages) - 2, "nothing after final except completed"
     assert calls["init"][0]["context"] == "Type4Me Claude"
     assert calls["init"][0]["model"] == "/models/Qwen3-ASR-1.7B"
-    assert all(n == SR for n in calls["feed"]), "live decoder gets one chunk per call"
+    assert all(n % SR == 0 for n in calls["feed"]), "live decoder gets whole chunks only"
     assert fake_server.calls[-1] == (int(3.5 * SR), "Type4Me Claude")
 
 
@@ -162,6 +182,62 @@ def test_stop_does_not_wait_for_live_backlog(fake_server, monkeypatch):
     assert messages[-2]["text"] == "final 6.0s"
     assert len(calls["feed"]) < 6, "remaining chunks are skipped once stop arrives"
     assert elapsed < 1.5
+
+
+def test_slow_decode_coalesces_backlog_into_fewer_decodes(fake_server, monkeypatch):
+    calls = install_fake_streaming(monkeypatch, decode_delay=0.4)
+    with TestClient(server.app).websocket_connect("/ws/stream") as ws:
+        # Audio arrives faster than a decode takes: 8 x 1 s chunks in ~0.4 s.
+        for _ in range(8):
+            ws.send_bytes(pcm(1.0))
+            time.sleep(0.05)
+        previews = []
+        while True:
+            msg = ws.receive_json()
+            previews.append(msg["text"])
+            if msg["text"] == "live 8.0s":
+                break
+            assert len(previews) < 8, previews
+        decodes_during_recording = len(calls["decodes"])
+        ws.send_bytes(b"")
+        messages = receive_until_completed(ws)
+
+    # Without coalescing this would be 8 decodes (3.2 s); the backlog is
+    # decoded in one pass after the first chunk, so the preview catches up.
+    assert decodes_during_recording <= 3, calls["decodes"]
+    assert sum(calls["decodes"]) == 8 * SR, "every sample decoded exactly once"
+    assert sum(calls["feed"]) == 8 * SR
+    assert previews[-1] == "live 8.0s"
+    assert messages[-2] == {"type": "transcript", "text": "final 8.0s", "is_final": True}
+    assert fake_server.calls[-1][0] == 8 * SR
+
+
+def test_coalesced_decodes_stay_within_context_window(fake_server, monkeypatch):
+    calls = install_fake_streaming(monkeypatch, decode_delay=0.0)
+    with TestClient(server.app).websocket_connect("/ws/stream") as ws:
+        ws.send_bytes(pcm(70.0))  # a large backlog at once
+        while ws.receive_json()["text"] != "live 70.0s":
+            pass
+        ws.send_bytes(b"")
+        messages = receive_until_completed(ws)
+
+    limit = int((server.STREAM_MAX_CONTEXT_SEC - server.STREAM_COMMIT_LOOKBACK_SEC) * SR)
+    assert max(calls["decodes"]) <= limit
+    assert calls["window_max"] <= int(server.STREAM_MAX_CONTEXT_SEC * SR)
+    assert sum(calls["decodes"]) == 70 * SR, "no lost or duplicated audio"
+    assert len(calls["decodes"]) == 3  # 28 s + 28 s + 14 s instead of 70 passes
+    assert messages[-2]["text"] == "final 70.0s"
+
+
+def test_normal_cadence_decodes_one_chunk_at_a_time(fake_server, monkeypatch):
+    calls = install_fake_streaming(monkeypatch, decode_delay=0.0)
+    with TestClient(server.app).websocket_connect("/ws/stream") as ws:
+        for i in range(1, 4):
+            ws.send_bytes(pcm(1.0))
+            assert ws.receive_json()["text"] == f"live {i:.1f}s"
+        ws.send_bytes(b"")
+        receive_until_completed(ws)
+    assert calls["decodes"] == [SR, SR, SR]
 
 
 def test_fallback_without_library_streaming_uses_windowed_transcribe(fake_server, monkeypatch):

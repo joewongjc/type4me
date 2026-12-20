@@ -49,12 +49,211 @@ private final class FakeServerHost: @unchecked Sendable {
             engine: { [self] in engine },
             qwen3FinalEnabled: { [self] in qwen3Final },
             modelPath: { $0 == .qwen3Large ? Self.largePath : Self.standardPath },
-            launch: { [self] path in await launch(path) }
+            launch: { [self] path in .init(port: await launch(path)) }
         )
     }
 }
 
+/// Launches isolated `/bin/sh` subprocesses (never the user's server) so the
+/// manager's real stop / exit-wait path runs against real processes.
+private final class SubprocessHost: @unchecked Sendable {
+    enum Behavior {
+        /// Exits `delay` seconds after SIGTERM.
+        case exitsAfterTerm(delay: Double)
+        /// Ignores SIGTERM; only SIGKILL ends it.
+        case ignoresTerm
+    }
+
+    private let lock = NSLock()
+    private var _engine: LocalASREngine
+    private var _behavior: Behavior
+    private var _swallowKill = false
+    private var _processes: [Process] = []
+    private var _launches: [String] = []
+    private var _overlaps: [String] = []
+
+    init(engine: LocalASREngine, behavior: Behavior) {
+        _engine = engine
+        _behavior = behavior
+    }
+
+    var engine: LocalASREngine {
+        get { lock.withLock { _engine } }
+        set { lock.withLock { _engine = newValue } }
+    }
+    var swallowKill: Bool {
+        get { lock.withLock { _swallowKill } }
+        set { lock.withLock { _swallowKill = newValue } }
+    }
+    var processes: [Process] { lock.withLock { _processes } }
+    var launches: [String] { lock.withLock { _launches } }
+    /// Launches that happened while an earlier server process was still alive.
+    var overlaps: [String] { lock.withLock { _overlaps } }
+
+    func launch(_ path: String) throws -> Int {
+        let alive = processes.filter(\.isRunning)
+        let behavior = lock.withLock { _behavior }
+        let script: String
+        switch behavior {
+        case .exitsAfterTerm(let delay):
+            script = "trap 'sleep \(delay); exit 0' TERM; while :; do sleep 0.02; done"
+        case .ignoresTerm:
+            script = "trap '' TERM; exec /bin/sleep 60"
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = ["-c", script]
+        try proc.run()
+        lock.withLock {
+            if !alive.isEmpty { _overlaps.append(path) }
+            _launches.append(path)
+            _processes.append(proc)
+        }
+        Thread.sleep(forTimeInterval: 0.05)  // let the shell install its trap
+        return 41_000 + launches.count
+    }
+
+    func environment(graceful: Duration = .seconds(2), force: Duration = .seconds(1)) -> SenseVoiceServerManager.TestEnvironment {
+        SenseVoiceServerManager.TestEnvironment(
+            engine: { [self] in engine },
+            qwen3FinalEnabled: { true },
+            modelPath: { $0 == .qwen3Large ? FakeServerHost.largePath : FakeServerHost.standardPath },
+            launch: { [self] path in
+                let port = try launch(path)
+                return .init(port: port, process: processes.last)
+            },
+            signal: { [self] pid, sig in
+                if sig == SIGKILL && swallowKill { return }
+                kill(pid, sig)
+            },
+            gracefulStopTimeout: graceful,
+            forceStopTimeout: force
+        )
+    }
+
+    func killAll() {
+        for proc in processes where proc.isRunning {
+            kill(proc.processIdentifier, SIGKILL)
+            proc.waitUntilExit()
+        }
+    }
+}
+
 final class Qwen3LargeServerLifecycleTests: XCTestCase {
+
+    private var subprocessHosts: [SubprocessHost] = []
+
+    override func tearDown() {
+        subprocessHosts.forEach { $0.killAll() }
+        subprocessHosts = []
+        super.tearDown()
+    }
+
+    private func makeSubprocessHost(engine: LocalASREngine, behavior: SubprocessHost.Behavior) -> SubprocessHost {
+        let host = SubprocessHost(engine: engine, behavior: behavior)
+        subprocessHosts.append(host)
+        return host
+    }
+
+    func testEngineSwitchLaunchesOnlyAfterOldProcessExited() async throws {
+        let host = makeSubprocessHost(engine: .standard, behavior: .exitsAfterTerm(delay: 0.4))
+        let manager = SenseVoiceServerManager(testEnvironment: host.environment())
+        try await manager.start()
+        let old = try XCTUnwrap(host.processes.first)
+        XCTAssertTrue(old.isRunning)
+
+        host.engine = .qwen3Large
+        let started = ContinuousClock.now
+        try await manager.start()
+
+        XCTAssertFalse(old.isRunning)
+        XCTAssertEqual(host.launches, [FakeServerHost.standardPath, FakeServerHost.largePath])
+        XCTAssertTrue(host.overlaps.isEmpty, "the 1.7B launched while the 0.6B was still alive")
+        XCTAssertGreaterThanOrEqual(ContinuousClock.now - started, .milliseconds(300),
+                                    "replacement waited for the graceful exit")
+        let path = await manager.qwen3ModelPath
+        XCTAssertEqual(path, FakeServerHost.largePath)
+    }
+
+    func testProcessIgnoringTermIsForceKilledBeforeReplacement() async throws {
+        let host = makeSubprocessHost(engine: .standard, behavior: .ignoresTerm)
+        let manager = SenseVoiceServerManager(
+            testEnvironment: host.environment(graceful: .milliseconds(200), force: .seconds(1)))
+        try await manager.start()
+        let old = try XCTUnwrap(host.processes.first)
+
+        host.engine = .qwen3Large
+        try await manager.start()
+        XCTAssertFalse(old.isRunning)
+        XCTAssertTrue(host.overlaps.isEmpty)
+        XCTAssertEqual(host.launches.count, 2)
+    }
+
+    func testStuckProcessBlocksReplacementLaunch() async throws {
+        let host = makeSubprocessHost(engine: .standard, behavior: .ignoresTerm)
+        host.swallowKill = true  // simulate a process the kill cannot end in time
+        let manager = SenseVoiceServerManager(
+            testEnvironment: host.environment(graceful: .milliseconds(150), force: .milliseconds(150)))
+        try await manager.start()
+        let old = try XCTUnwrap(host.processes.first)
+
+        host.engine = .qwen3Large
+        do {
+            try await manager.start()
+            XCTFail("must not launch next to a live server")
+        } catch let error as SenseVoiceServerManager.ServerError {
+            guard case .previousServerStillRunning = error else { return XCTFail("\(error)") }
+        }
+        XCTAssertTrue(old.isRunning)
+        XCTAssertEqual(host.launches, [FakeServerHost.standardPath])
+
+        // A later attempt that can kill it proceeds, still without overlap.
+        host.swallowKill = false
+        try await manager.start()
+        XCTAssertFalse(old.isRunning)
+        XCTAssertEqual(host.launches, [FakeServerHost.standardPath, FakeServerHost.largePath])
+        XCTAssertTrue(host.overlaps.isEmpty)
+    }
+
+    func testConcurrentStartsAndStopThenStartNeverOverlap() async throws {
+        let host = makeSubprocessHost(engine: .standard, behavior: .exitsAfterTerm(delay: 0.15))
+        let manager = SenseVoiceServerManager(testEnvironment: host.environment())
+        try await manager.start()
+
+        host.engine = .qwen3Large
+        async let a: Void = manager.start()
+        async let b: Bool = manager.stop()
+        async let c: Void = manager.start()
+        async let d: Void = manager.start()
+        _ = try await (a, b, c, d)
+
+        // Stop then start right away.
+        _ = await manager.stop()
+        try await manager.start()
+
+        XCTAssertTrue(host.overlaps.isEmpty, "overlapping launches: \(host.overlaps)")
+        XCTAssertEqual(host.processes.filter(\.isRunning).count, 1)
+        let running = await manager.isRunning
+        XCTAssertTrue(running)
+        let path = await manager.qwen3ModelPath
+        XCTAssertEqual(path, FakeServerHost.largePath)
+    }
+
+    func testStopWaitsForExitAndTerminationCallbackIsIgnored() async throws {
+        let host = makeSubprocessHost(engine: .qwen3Large, behavior: .exitsAfterTerm(delay: 0.2))
+        let manager = SenseVoiceServerManager(testEnvironment: host.environment())
+        try await manager.start()
+        let proc = try XCTUnwrap(host.processes.first)
+
+        let exited = await manager.stop()
+        XCTAssertTrue(exited)
+        XCTAssertFalse(proc.isRunning, "stop() returns only after the process exited")
+        try await Task.sleep(for: .milliseconds(100))
+        // An intentional stop is not treated as a crash (no auto-restart).
+        XCTAssertEqual(host.launches.count, 1)
+        let running = await manager.isRunning
+        XCTAssertFalse(running)
+    }
 
     func testRepeatedStartBeforeEachRecordingReusesRunningServer() async throws {
         let host = FakeServerHost()

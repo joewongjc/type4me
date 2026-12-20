@@ -467,6 +467,182 @@ final class Qwen3LargeASRClientTests: XCTestCase {
         XCTAssertEqual(second.audioFrames.count, 1)
     }
 
+    // MARK: Hard end-of-audio deadline
+
+    private func makeDeadlineClient(
+        transport: FakeLiveTransport,
+        budget: TimeInterval,
+        finalTimeout: TimeInterval = 30,
+        fallback: Qwen3LargeASRClient.BatchFallback? = nil
+    ) -> Qwen3LargeASRClient {
+        let endpoint = self.endpoint
+        return Qwen3LargeASRClient(
+            endpointProvider: { endpoint },
+            transportFactory: { _ in transport },
+            batchFallback: fallback,
+            finalTimeout: finalTimeout,
+            overallBudget: budget
+        )
+    }
+
+    /// Collects every event until the stream finishes (on disconnect).
+    private func record(_ events: AsyncStream<RecognitionEvent>) -> Task<[RecognitionEvent], Never> {
+        Task {
+            var seen: [RecognitionEvent] = []
+            for await event in events { seen.append(event) }
+            return seen
+        }
+    }
+
+    private func finals(_ events: [RecognitionEvent]) -> [RecognitionTranscript] {
+        transcripts(events).filter(\.isFinal)
+    }
+
+    private func completions(_ events: [RecognitionEvent]) -> Int {
+        events.filter { if case .completed = $0 { return true }; return false }.count
+    }
+
+    func testDefaultBudgetLeavesHeadroomBeforeSessionTimeout() {
+        XCTAssertLessThanOrEqual(Qwen3LargeASRClient.defaultOverallBudget, BatchASRHTTP.requestTimeout)
+        XCTAssertLessThan(Qwen3LargeASRClient.defaultOverallBudget, BatchASRHTTP.requestTimeout + 5)
+    }
+
+    func testHungFallbackIgnoringCancellationStillFinishesAtDeadlineWithLastPartial() async throws {
+        let transport = FakeLiveTransport()
+        let gotDeadline = Counter()
+        let client = makeDeadlineClient(transport: transport, budget: 0.3, fallback: { _, _ in
+            _ = gotDeadline.next()
+            // Never returns and ignores cancellation (e.g. a stuck request).
+            await withCheckedContinuation { (_: CheckedContinuation<Void, Never>) in }
+            return "too late"
+        })
+        let collector = record(try await connect(client))
+        try await client.sendAudio(audio())
+        transport.partial("实时文字")
+        try await Task.sleep(for: .milliseconds(30))
+        transport.drop()  // live path gone, so the fallback runs
+        try await Task.sleep(for: .milliseconds(30))
+
+        let start = ContinuousClock.now
+        try await client.endAudio()
+        XCTAssertLessThan(ContinuousClock.now - start, .milliseconds(900))
+        XCTAssertEqual(gotDeadline.next(), 1, "fallback was attempted")
+
+        try await Task.sleep(for: .milliseconds(200))
+        await client.disconnect()
+        let seen = await collector.value
+        XCTAssertEqual(finals(seen).map(\.authoritativeText), ["实时文字"], "latest partial promoted once")
+        XCTAssertEqual(completions(seen), 1)
+        XCTAssertFalse(hasError(seen))
+    }
+
+    func testStalledEndFrameSendFinishesAtDeadline() async throws {
+        let transport = FakeLiveTransport()
+        transport.holdEndFrame = true  // never released
+        let client = makeDeadlineClient(transport: transport, budget: 0.3)
+        let collector = record(try await connect(client))
+        try await client.sendAudio(audio())
+        transport.partial("partial before stop")
+        try await Task.sleep(for: .milliseconds(30))
+
+        let start = ContinuousClock.now
+        try await client.endAudio()
+        XCTAssertLessThan(ContinuousClock.now - start, .milliseconds(900))
+        await client.disconnect()
+        let seen = await collector.value
+        XCTAssertEqual(finals(seen).map(\.authoritativeText), ["partial before stop"])
+        XCTAssertEqual(completions(seen), 1)
+    }
+
+    func testDeadlineWithoutAnyTextReportsErrorAndEmptyFinal() async throws {
+        let transport = FakeLiveTransport()  // never answers the end frame
+        let client = makeDeadlineClient(transport: transport, budget: 0.25)
+        let collector = record(try await connect(client))
+        try await client.sendAudio(audio())
+        try await client.endAudio()
+        await client.disconnect()
+        let seen = await collector.value
+        XCTAssertTrue(hasError(seen))
+        XCTAssertEqual(finals(seen).map(\.authoritativeText), [""])
+        XCTAssertEqual(completions(seen), 1)
+    }
+
+    func testLateServerFinalAndLateFallbackAfterDeadlineAreIgnored() async throws {
+        let transport = FakeLiveTransport()
+        let release = FakeLiveTransport()  // used only as a gate for the fallback
+        let client = makeDeadlineClient(transport: transport, budget: 0.3, finalTimeout: 0.1, fallback: { _, _ in
+            _ = try? await release.receive()  // returns only when the test pushes
+            return "late fallback"
+        })
+        let collector = record(try await connect(client))
+        try await client.sendAudio(audio())
+        transport.partial("live")
+        try await Task.sleep(for: .milliseconds(30))
+        try await client.endAudio()  // server final times out at 0.1 s, fallback hangs past 0.3 s
+
+        transport.final("late server final")
+        release.push("go")
+        try await Task.sleep(for: .milliseconds(200))
+        await client.disconnect()
+        let seen = await collector.value
+        XCTAssertEqual(finals(seen).map(\.authoritativeText), ["live"])
+        XCTAssertEqual(completions(seen), 1)
+    }
+
+    func testFallbackGetsTheRemainingDeadlineNotAFreshBudget() async throws {
+        let transport = FakeLiveTransport()  // server final never arrives
+        let observed = DeadlineBox()
+        let client = makeDeadlineClient(transport: transport, budget: 0.5, finalTimeout: 0.2, fallback: { _, deadline in
+            observed.set(deadline)
+            return "fallback"
+        })
+        let collector = record(try await connect(client))
+        try await client.sendAudio(audio())
+        let start = ContinuousClock.now
+        try await client.endAudio()
+        let elapsed = ContinuousClock.now - start
+        await client.disconnect()
+        let seen = await collector.value
+        XCTAssertEqual(finals(seen).map(\.authoritativeText), ["fallback"])
+        let deadline = try XCTUnwrap(observed.value)
+        XCTAssertLessThanOrEqual(deadline, start + .milliseconds(520))
+        XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(180), "waited for the server final first")
+    }
+
+    func testDisconnectDuringDeadlineWaitReturnsPromptlyWithoutFinal() async throws {
+        let transport = FakeLiveTransport()
+        let client = makeDeadlineClient(transport: transport, budget: 30)
+        let collector = record(try await connect(client))
+        try await client.sendAudio(audio())
+        transport.partial("live")
+        try await Task.sleep(for: .milliseconds(30))
+        let ending = Task { try await client.endAudio() }
+        try await Task.sleep(for: .milliseconds(50))
+        let start = ContinuousClock.now
+        await client.disconnect()
+        try await ending.value
+        XCTAssertLessThan(ContinuousClock.now - start, .milliseconds(500))
+        let seen = await collector.value
+        XCTAssertTrue(finals(seen).isEmpty, "a cancelled session publishes nothing")
+    }
+
+    func testHealthChecksStopAtDeadline() async throws {
+        // No server port is published in tests, so every attempt fails and
+        // would otherwise sleep 1 s between 30 attempts.
+        let start = ContinuousClock.now
+        do {
+            _ = try await Qwen3LargeASRClient.verifiedEndpoint(
+                expectedModelPath: "/models/Qwen3-ASR-1.7B",
+                attempts: 30,
+                deadline: start + .milliseconds(250)
+            )
+            XCTFail("expected serverUnavailable")
+        } catch let error as Qwen3LargeASRError {
+            XCTAssertEqual(error, .serverUnavailable)
+        }
+        XCTAssertLessThan(ContinuousClock.now - start, .milliseconds(700))
+    }
+
     // MARK: Session wiring helpers
 
     func testFinishHintShowsLiveTextAndWaitsForWholeRecording() {
@@ -499,6 +675,13 @@ final class Qwen3LargeASRClientTests: XCTestCase {
         XCTAssertTrue(SenseVoiceServerManager.samePath("/a/b/../b/Qwen3-ASR-1.7B/", "/a/b/Qwen3-ASR-1.7B"))
         XCTAssertFalse(SenseVoiceServerManager.samePath("/a/Qwen3-ASR", "/a/Qwen3-ASR-1.7B"))
     }
+}
+
+private final class DeadlineBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: ContinuousClock.Instant?
+    func set(_ value: ContinuousClock.Instant) { lock.withLock { stored = value } }
+    var value: ContinuousClock.Instant? { lock.withLock { stored } }
 }
 
 private final class Counter: @unchecked Sendable {

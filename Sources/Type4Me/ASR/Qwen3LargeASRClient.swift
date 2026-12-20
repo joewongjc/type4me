@@ -79,7 +79,9 @@ actor Qwen3LargeASRClient: SpeechRecognizer {
 
     typealias EndpointProvider = @Sendable () async throws -> Qwen3LiveEndpoint
     typealias TransportFactory = @Sendable (URL) -> any Qwen3LiveTransport
-    typealias BatchFallback = @Sendable (_ audio: Data, _ timeout: TimeInterval) async -> String?
+    /// Whole-recording retry. Must not outlive `deadline`; the client also
+    /// stops waiting for it at the deadline either way.
+    typealias BatchFallback = @Sendable (_ audio: Data, _ deadline: ContinuousClock.Instant) async -> String?
 
     private let logger = Logger(subsystem: "com.type4me.asr", category: "Qwen3Large")
 
@@ -87,9 +89,11 @@ actor Qwen3LargeASRClient: SpeechRecognizer {
     private let transportFactory: TransportFactory
     private let batchFallback: BatchFallback?
     private let finalTimeout: TimeInterval
-    /// RecognitionSession gives non-streaming local clients
-    /// `BatchASRHTTP.requestTimeout + 5` seconds for endAudio.
+    /// Hard limit for all of endAudio (end frame, final wait, health checks,
+    /// fallback). RecognitionSession allows non-streaming local clients
+    /// `BatchASRHTTP.requestTimeout + 5` (125 s); this stays below 120 s.
     private let overallBudget: TimeInterval
+    static let defaultOverallBudget: TimeInterval = 115
 
     private var eventContinuation: AsyncStream<RecognitionEvent>.Continuation?
     private var _events: AsyncStream<RecognitionEvent>?
@@ -110,6 +114,13 @@ actor Qwen3LargeASRClient: SpeechRecognizer {
     private var finalWaiter: CheckedContinuation<FinalOutcome, Never>?
     private var earlyFinal: FinalOutcome?
 
+    /// endAudio's caller, resumed by whichever of the final pass or the
+    /// deadline publishes first (or by disconnect).
+    private var endWaiter: CheckedContinuation<Void, Never>?
+    private var finalPublished = false
+    private var finalPassTask: Task<Void, Never>?
+    private var deadlineTask: Task<Void, Never>?
+
     private static let bytesPerSecond = 16_000 * 2
     private static let minimumAudioBytes = Int(0.3 * 16_000) * 2
     private static let maxAudioBytes = 30 * 60 * bytesPerSecond
@@ -119,7 +130,7 @@ actor Qwen3LargeASRClient: SpeechRecognizer {
         transportFactory: @escaping TransportFactory = { URLSessionQwen3LiveTransport(url: $0) },
         batchFallback: BatchFallback? = nil,
         finalTimeout: TimeInterval = 100,
-        overallBudget: TimeInterval = 120
+        overallBudget: TimeInterval = Qwen3LargeASRClient.defaultOverallBudget
     ) {
         self.endpointProvider = endpointProvider
         self.transportFactory = transportFactory
@@ -184,43 +195,77 @@ actor Qwen3LargeASRClient: SpeechRecognizer {
         guard !finalizing else { return }
         finalizing = true
         let myGeneration = generation
-        let startedAt = ContinuousClock.now
 
         guard allAudio.count >= Self.minimumAudioBytes else {
             DebugFileLogger.log("Qwen3Large endAudio: audio too short (\(allAudio.count) bytes)")
-            emitFinal("")
+            publishFinal(text: "", generation: myGeneration)
             return
         }
 
-        var finalText: String?
-        if let transport, !liveBroken {
+        let deadline = ContinuousClock.now + .seconds(overallBudget)
+        let liveTransport = liveBroken ? nil : transport
+        // The final pass and the deadline run as unstructured tasks: nothing
+        // here awaits a child that may ignore cancellation (a stalled send,
+        // a hung HTTP request), so the deadline always returns on time.
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            endWaiter = continuation
+            deadlineTask = Task { [weak self] in
+                try? await Task.sleep(until: deadline, clock: .continuous)
+                guard !Task.isCancelled else { return }
+                await self?.deadlineReached(generation: myGeneration)
+            }
+            finalPassTask = Task { [weak self] in
+                guard let self else { return }
+                let text = await self.runFinalPass(transport: liveTransport, deadline: deadline, generation: myGeneration)
+                await self.publishFinal(text: text, generation: myGeneration)
+            }
+        }
+        deadlineTask?.cancel()
+        deadlineTask = nil
+        finalPassTask?.cancel()
+        finalPassTask = nil
+    }
+
+    /// End frame, server final, then the HTTP fallback, all bounded by `deadline`.
+    /// Returns nil when no final text was obtained.
+    private func runFinalPass(
+        transport: (any Qwen3LiveTransport)?,
+        deadline: ContinuousClock.Instant,
+        generation gen: Int
+    ) async -> String? {
+        if let transport {
             do {
                 try await transport.send(Data())
-                // disconnect() may have run while the end frame was sending;
-                // its final-waiter cleanup already happened, so waiting now
-                // would block for the full final timeout.
-                guard myGeneration == generation else { return }
-                switch await waitForFinal() {
-                case .text(let text): finalText = text
-                case .failed: break
-                }
             } catch {
                 markLiveBroken("end frame failed: \(error.localizedDescription)")
             }
+            // disconnect() or the deadline may have finished the session
+            // while the end frame was sending.
+            guard gen == generation, !finalPublished else { return nil }
+            if !liveBroken || earlyFinal != nil {
+                if case .text(let text) = await waitForFinal(deadline: deadline) { return text }
+            }
         }
-        guard myGeneration == generation else { return }
+        guard gen == generation, !finalPublished, let batchFallback,
+              ContinuousClock.now < deadline else { return nil }
+        DebugFileLogger.log("Qwen3Large final: live path failed, using HTTP fallback (\(allAudio.count) bytes)")
+        return await batchFallback(allAudio, deadline)
+    }
 
-        if finalText == nil, let batchFallback {
-            DebugFileLogger.log("Qwen3Large final: live path failed, using HTTP fallback (\(allAudio.count) bytes)")
-            // Stay inside the session's end-of-audio budget.
-            let elapsed = (ContinuousClock.now - startedAt) / .seconds(1)
-            let remaining = max(10, overallBudget - elapsed)
-            finalText = await batchFallback(allAudio, remaining)
-            guard myGeneration == generation else { return }
-        }
+    private func deadlineReached(generation gen: Int) {
+        guard gen == generation, finalizing, !finalPublished else { return }
+        DebugFileLogger.log("Qwen3Large final: \(overallBudget)s deadline reached")
+        publishFinal(text: nil, generation: gen)
+    }
 
-        if let finalText {
-            emitFinal(sanitize(finalText))
+    /// Publishes the session's final exactly once: the final text when there
+    /// is one (an empty server final is kept as is), else the last live text,
+    /// else an error with an empty final.
+    private func publishFinal(text: String?, generation gen: Int) {
+        guard gen == generation, !finalPublished else { return }
+        finalPublished = true
+        if let text {
+            emitFinal(sanitize(text))
         } else if !latestPartial.isEmpty {
             DebugFileLogger.log("Qwen3Large final: unavailable, keeping last live text (\(latestPartial.count) chars)")
             emitFinal(latestPartial)
@@ -228,6 +273,14 @@ actor Qwen3LargeASRClient: SpeechRecognizer {
             eventContinuation?.yield(.error(Qwen3LargeASRError.serverUnavailable))
             emitFinal("")
         }
+        resolveFinal(.failed)  // release a final wait still in progress
+        resumeEndWaiter()
+    }
+
+    private func resumeEndWaiter() {
+        let waiter = endWaiter
+        endWaiter = nil
+        waiter?.resume()
     }
 
     // MARK: Disconnect
@@ -239,6 +292,11 @@ actor Qwen3LargeASRClient: SpeechRecognizer {
         transport?.close()
         transport = nil
         resolveFinal(.failed)
+        resumeEndWaiter()
+        deadlineTask?.cancel()
+        deadlineTask = nil
+        finalPassTask?.cancel()
+        finalPassTask = nil
         eventContinuation?.finish()
         eventContinuation = nil
         _events = nil
@@ -307,15 +365,15 @@ actor Qwen3LargeASRClient: SpeechRecognizer {
 
     // MARK: Final
 
-    private func waitForFinal() async -> FinalOutcome {
+    private func waitForFinal(deadline: ContinuousClock.Instant) async -> FinalOutcome {
         if let earlyFinal {
             self.earlyFinal = nil
             return earlyFinal
         }
-        let timeout = finalTimeout
+        let finalDeadline = min(deadline, ContinuousClock.now + .seconds(finalTimeout))
         let gen = generation
         let timeoutTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(timeout))
+            try? await Task.sleep(until: finalDeadline, clock: .continuous)
             guard !Task.isCancelled else { return }
             await self?.timeoutFinal(generation: gen)
         }
@@ -327,7 +385,7 @@ actor Qwen3LargeASRClient: SpeechRecognizer {
 
     private func timeoutFinal(generation gen: Int) {
         guard gen == generation, finalWaiter != nil else { return }
-        DebugFileLogger.log("Qwen3Large final: timed out after \(finalTimeout)s")
+        DebugFileLogger.log("Qwen3Large final: server final timed out")
         resolveFinal(.failed)
     }
 
@@ -370,6 +428,7 @@ actor Qwen3LargeASRClient: SpeechRecognizer {
         liveBroken = false
         finalizing = false
         earlyFinal = nil
+        finalPublished = false
     }
 }
 
@@ -383,8 +442,8 @@ extension Qwen3LargeASRClient {
     static func makeDefault() -> Qwen3LargeASRClient {
         Qwen3LargeASRClient(
             endpointProvider: defaultEndpoint,
-            batchFallback: { audio, timeout in
-                await httpFallback(audio: audio, timeout: timeout)
+            batchFallback: { audio, deadline in
+                await httpFallback(audio: audio, deadline: deadline)
             }
         )
     }
@@ -398,14 +457,24 @@ extension Qwen3LargeASRClient {
     }
 
     /// Waits for `/health` and checks the server reports the expected model.
+    /// With a `deadline`, every attempt, sleep, and health request fits before it.
     static func verifiedEndpoint(
         expectedModelPath: String,
-        attempts: Int = 30
+        attempts: Int = 30,
+        deadline: ContinuousClock.Instant? = nil
     ) async throws -> Qwen3LiveEndpoint {
+        func remaining() -> Duration? { deadline.map { $0 - ContinuousClock.now } }
         for attempt in 0..<attempts {
-            if attempt > 0 { try await Task.sleep(for: .seconds(1)) }
+            if attempt > 0 {
+                var pause = Duration.seconds(1)
+                if let left = remaining() { pause = min(pause, left) }
+                guard pause > .zero else { break }
+                try await Task.sleep(for: pause)
+            }
+            if let left = remaining(), left <= .zero { break }
+            let requestTimeout = remaining().map { min(5, max(0.05, $0 / .seconds(1))) } ?? 5
             guard let port = SenseVoiceServerManager.currentQwen3Port,
-                  let health = await SenseVoiceServerManager.health(port: port)
+                  let health = await SenseVoiceServerManager.health(port: port, timeout: requestTimeout)
             else { continue }
             guard SenseVoiceServerManager.samePath(health.modelPath, expectedModelPath) else {
                 throw Qwen3LargeASRError.wrongModelLoaded
@@ -415,16 +484,18 @@ extension Qwen3LargeASRClient {
         throw Qwen3LargeASRError.serverUnavailable
     }
 
-    private static func httpFallback(audio: Data, timeout: TimeInterval) async -> String? {
+    private static func httpFallback(audio: Data, deadline: ContinuousClock.Instant) async -> String? {
         guard let expected = Qwen3LargeModel.installedModelPath(),
-              let endpoint = try? await verifiedEndpoint(expectedModelPath: expected, attempts: 3),
+              let endpoint = try? await verifiedEndpoint(expectedModelPath: expected, attempts: 3, deadline: deadline),
               let url = URL(string: "http://127.0.0.1:\(endpoint.port)/transcribe")
         else { return nil }
+        let left = (deadline - ContinuousClock.now) / .seconds(1)
+        guard left > 0 else { return nil }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.httpBody = audio
-        request.timeoutInterval = timeout
+        request.timeoutInterval = left  // idle timeout only; the client deadline is the hard cap
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
