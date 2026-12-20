@@ -53,9 +53,10 @@ actor SenseVoiceWSClient: SpeechRecognizer {
             throw SenseVoiceWSError.allModelsDisabled
         }
         // start() restarts a leftover 1.7B server; health must not still be 1.7B.
+        // A short retry covers a transient health miss without the old 30 s wait.
         let port: Int
         do {
-            port = try await SenseVoiceServerManager.shared.ensureStandardQwen3Endpoint()
+            port = try await Self.ensureStandardEndpointWithHealthRetry()
         } catch let error as SenseVoiceServerManager.ServerError {
             switch error {
             case .wrongModelLoaded:
@@ -70,6 +71,25 @@ actor SenseVoiceWSClient: SpeechRecognizer {
         }
         eventContinuation?.yield(.ready)
         logger.info("Qwen3 ASR client ready (port \(port))")
+    }
+
+    /// Retries only `serverNotHealthy`. Other failures stay immediate.
+    private static let healthRetryAttempts = 5
+
+    private static func ensureStandardEndpointWithHealthRetry() async throws -> Int {
+        var lastError: Error = SenseVoiceServerManager.ServerError.serverNotHealthy
+        for attempt in 0..<healthRetryAttempts {
+            do {
+                return try await SenseVoiceServerManager.shared.ensureStandardQwen3Endpoint()
+            } catch let error as SenseVoiceServerManager.ServerError {
+                guard case .serverNotHealthy = error else { throw error }
+                lastError = error
+                if attempt + 1 < healthRetryAttempts {
+                    try await Task.sleep(for: .seconds(1))
+                }
+            }
+        }
+        throw lastError
     }
 
     // MARK: - Send Audio

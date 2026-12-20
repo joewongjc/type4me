@@ -32,6 +32,41 @@ private final class LaunchRecorder: @unchecked Sendable {
     }
 }
 
+private final class HungResolver: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Int, Never>?
+    private var released = false
+
+    func wait() async -> Int {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if released {
+                lock.unlock()
+                continuation.resume(returning: 0)
+                return
+            }
+            self.continuation = continuation
+            lock.unlock()
+        }
+    }
+
+    func release() {
+        lock.lock()
+        released = true
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume(returning: 0)
+    }
+}
+
+private final class CallFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _called = false
+    var called: Bool { lock.withLock { _called } }
+    func mark() { lock.withLock { _called = true } }
+}
+
 private final class TranscribeRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var _ports: [Int] = []
@@ -121,6 +156,55 @@ final class SenseVoiceStandardEndpointTests: XCTestCase {
         let text = await client.runQwen3CalibrationForTest(fallbackText: "sensevoice")
         XCTAssertNil(text, "rejected calibration must keep the SenseVoice fallback")
         XCTAssertTrue(recorder.ports.isEmpty, "audio must not be sent to a 1.7B server")
+    }
+
+    func testSenseVoiceCalibrationSkipsImmediatelyWhenNoServerPortExists() async throws {
+        let client = SenseVoiceASRClient()
+        let recorder = TranscribeRecorder()
+        let resolver = CallFlag()
+        await client.configureStandardCalibrationTest(
+            portAvailable: false,
+            resolveEndpoint: {
+                resolver.mark()
+                try await Task.sleep(for: .seconds(30))
+                return 43_001
+            },
+            transcribe: { audio, port in recorder.transcribe(audio, port: port) }
+        )
+        await client.seedCalibrationAudioForTest(Data(count: 4000))
+
+        let started = ContinuousClock.now
+        let text = await client.runQwen3CalibrationForTest(fallbackText: "sensevoice")
+        let elapsed = ContinuousClock.now - started
+
+        XCTAssertNil(text, "missing port must keep the SenseVoice fallback")
+        XCTAssertEqual(text ?? "sensevoice", "sensevoice")
+        XCTAssertLessThan(elapsed, .milliseconds(200), "no port must not wait for start()")
+        XCTAssertFalse(resolver.called, "calibration must not resolve or launch while endAudio is waiting")
+        XCTAssertTrue(recorder.ports.isEmpty)
+        let backgroundStarts = await client.testBackgroundStartCount
+        XCTAssertEqual(backgroundStarts, 1)
+    }
+
+    func testHungEndpointResolverReturnsFallbackWithinDeadline() async throws {
+        let client = SenseVoiceASRClient()
+        let recorder = TranscribeRecorder()
+        let hang = HungResolver()
+        await client.configureStandardCalibrationTest(
+            endpointDeadline: .milliseconds(200),
+            resolveEndpoint: { await hang.wait() },
+            transcribe: { audio, port in recorder.transcribe(audio, port: port) }
+        )
+        await client.seedCalibrationAudioForTest(Data(count: 4000))
+
+        let started = ContinuousClock.now
+        let text = await client.runQwen3CalibrationForTest(fallbackText: "sensevoice")
+        let elapsed = ContinuousClock.now - started
+        hang.release()
+
+        XCTAssertNil(text, "a hung resolver must keep the SenseVoice fallback")
+        XCTAssertLessThan(elapsed, .seconds(2), "the hard deadline must return without waiting for the hung resolver")
+        XCTAssertTrue(recorder.ports.isEmpty, "audio must not be sent after an endpoint timeout")
     }
 
     func testSenseVoiceCalibrationTranscribesOnlyAfterStandardEndpointResolves() async throws {
