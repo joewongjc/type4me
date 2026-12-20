@@ -1,6 +1,17 @@
 {
-  "latest": "3.4.1",
+  "latest": "3.4.2",
   "releases": [
+    {
+      "version": "3.4.2",
+      "date": "2026-12-19",
+      "notes": "本次更新修复随便问页面的「新建会话」按钮。\n\n- **「新建会话」直接开始提问 (#446)**：在「随便问」页面点「新建会话」，会打开一个空白会话并马上开始录音，说完问题就能得到回答，和在这个页面按随便问快捷键的效果一样。以前还没有会话、或者没选中会话时，点这个按钮没有任何反应。\n- **回答中按钮变灰**：上一个问题还在回答或正在录音时，「新建会话」按钮会变灰并提示稍后再试，不会再点了没反应。",
+      "cloud_dmg_url": "https://github.com/joewongjc/type4me/releases/download/v3.4.2/Type4Me-v3.4.2-cloud.dmg",
+      "cloud_dmg_size": 18415499,
+      "cloud_dmg_sha256": "0443441be3bd3a22a33c33890becaac8fe74d302ff93259dfbd519721e458929",
+      "local_dmg_url": "https://github.com/joewongjc/type4me/releases/download/v3.4.2/Type4Me-v3.4.2-local-apple-silicon.dmg",
+      "local_dmg_size": 718189665,
+      "local_dmg_sha256": "ef823d3f6a028ac979e1c8e197b216d831cb3ee830deb175e33fb6c921fe77a3"
+    },
     {
       "version": "3.4.1",
       "date": "2026-12-17",
