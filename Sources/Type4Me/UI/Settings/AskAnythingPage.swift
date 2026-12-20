@@ -182,11 +182,17 @@ struct AskAnythingPage: View {
 
                 Button {
                     selectedSessionID = nil
-                    coordinator.createEmptyDraftForMainWindow()
+                    coordinator.startNewConversationFromMainWindow()
                 } label: {
                     Label(L("新建会话", "New conversation"), systemImage: "square.and.pencil")
                 }
                 .buttonStyle(.tf(.primary, size: .large, fillsWidth: true))
+                .disabled(!coordinator.canStartNewConversation)
+                .settingsTooltip(
+                    coordinator.canStartNewConversation
+                        ? L("新建会话并开始语音提问", "Start a new conversation and ask by voice")
+                        : L("当前提问结束后才能新建会话", "Finish the current question first")
+                )
             }
             .padding(14)
 

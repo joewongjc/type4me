@@ -474,8 +474,25 @@ final class AskAnythingCoordinator {
         clearActiveConversation()
     }
 
+    /// False while an answer is streaming or a question is being recorded;
+    /// the page's New conversation button is disabled then instead of
+    /// silently ignoring the click.
+    var canStartNewConversation: Bool {
+        activeBinding == nil && !state.isRecordingFollowUp
+    }
+
+    /// The page's New conversation button: open an empty conversation and
+    /// start recording its first question right away, the same as pressing
+    /// the Ask Anything shortcut on this page with no conversation open.
+    @discardableResult
+    func startNewConversationFromMainWindow() -> Bool {
+        guard canStartNewConversation else { return false }
+        createEmptyDraftForMainWindow()
+        return startNewQuestionRecording()
+    }
+
     func createEmptyDraftForMainWindow() {
-        guard activeBinding == nil, !state.isRecordingFollowUp else { return }
+        guard canStartNewConversation else { return }
         activeConversation = nil
         selectedConversation = nil
         selectedSessionID = nil
