@@ -77,6 +77,13 @@ actor SenseVoiceASRClient: SpeechRecognizer {
 
     /// Whether a partial recognition is currently running in the background.
     private var partialRecognitionInFlight = false
+
+    #if DEBUG
+    /// Test overrides so calibration can run without models or a live server.
+    private var testCalibrationEnabled: Bool?
+    private var testEndpointResolver: (@Sendable () async throws -> Int)?
+    private var testTranscribe: (@Sendable (Data, Int) async -> String?)?
+    #endif
     /// Set to true in endAudio() to reject late-arriving partial results.
     private var finalized = false
     /// Number of confirmed segment decodes currently in flight.
@@ -635,9 +642,18 @@ actor SenseVoiceASRClient: SpeechRecognizer {
     }
 
     private func runQwen3Calibration(fallbackText: String) async -> String? {
-        let qwen3Enabled = UserDefaults.standard.object(forKey: "tf_qwen3FinalEnabled") as? Bool ?? true
-        guard qwen3Enabled, let port = SenseVoiceServerManager.currentQwen3Port, allAudioData.count > 3200 else {
-            DebugFileLogger.log("Qwen3 calibration skipped: enabled=\(qwen3Enabled) port=\(SenseVoiceServerManager.currentQwen3Port ?? -1) bytes=\(allAudioData.count)")
+        let qwen3Enabled = qwen3CalibrationEnabled
+        guard qwen3Enabled, allAudioData.count > 3200 else {
+            DebugFileLogger.log("Qwen3 calibration skipped: enabled=\(qwen3Enabled) bytes=\(allAudioData.count)")
+            return nil
+        }
+
+        let port: Int
+        do {
+            port = try await resolveStandardCalibrationEndpoint()
+        } catch {
+            DebugFileLogger.log("Qwen3 calibration skipped: standard server unavailable (\(error))")
+            logger.info("Qwen3 calibration skipped, keeping SenseVoice text: \(error.localizedDescription)")
             return nil
         }
 
@@ -661,7 +677,46 @@ actor SenseVoiceASRClient: SpeechRecognizer {
         return sanitizedText
     }
 
+    private var qwen3CalibrationEnabled: Bool {
+        #if DEBUG
+        if let testCalibrationEnabled { return testCalibrationEnabled }
+        #endif
+        return UserDefaults.standard.object(forKey: "tf_qwen3FinalEnabled") as? Bool ?? true
+    }
+
+    /// Resolve the standard calibration port only when audio is about to be
+    /// sent. Streaming preview never waits on this check.
+    private func resolveStandardCalibrationEndpoint() async throws -> Int {
+        #if DEBUG
+        if let testEndpointResolver { return try await testEndpointResolver() }
+        #endif
+        return try await SenseVoiceServerManager.shared.ensureStandardQwen3Endpoint()
+    }
+
+    #if DEBUG
+    func configureStandardCalibrationTest(
+        enabled: Bool = true,
+        resolveEndpoint: @escaping @Sendable () async throws -> Int,
+        transcribe: @escaping @Sendable (Data, Int) async -> String?
+    ) {
+        testCalibrationEnabled = enabled
+        testEndpointResolver = resolveEndpoint
+        testTranscribe = transcribe
+    }
+
+    func seedCalibrationAudioForTest(_ audio: Data) {
+        allAudioData = audio
+    }
+
+    func runQwen3CalibrationForTest(fallbackText: String) async -> String? {
+        await runQwen3Calibration(fallbackText: fallbackText)
+    }
+    #endif
+
     private func qwen3Calibrate(audio: Data, port: Int) async -> String? {
+        #if DEBUG
+        if let testTranscribe { return await testTranscribe(audio, port) }
+        #endif
         let url = URL(string: "http://127.0.0.1:\(port)/transcribe")!
         var request = URLRequest(url: url)
         request.httpMethod = "POST"

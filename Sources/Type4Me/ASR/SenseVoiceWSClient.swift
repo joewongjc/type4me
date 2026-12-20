@@ -52,26 +52,21 @@ actor SenseVoiceWSClient: SpeechRecognizer {
         if SenseVoiceServerManager.currentQwen3Port == nil && !q3Enabled {
             throw SenseVoiceWSError.allModelsDisabled
         }
-        // Always go through start(): it reuses a matching server or restarts
-        // when the 1.7B model is still loaded from the single-model engine.
-        try await SenseVoiceServerManager.shared.start()
-        guard let port = SenseVoiceServerManager.currentQwen3Port else {
-            throw q3Enabled ? SenseVoiceWSError.serverNotRunning : SenseVoiceWSError.allModelsDisabled
-        }
-        let mgr = SenseVoiceServerManager.shared
-        var healthy = false
-        for _ in 0..<30 {
-            if await mgr.isHealthy() { healthy = true; break }
-            try await Task.sleep(for: .seconds(1))
-        }
-        guard healthy else {
-            throw SenseVoiceWSError.serverNotHealthy
-        }
-        if let health = await SenseVoiceServerManager.health(port: port),
-           SenseVoiceServerManager.standardClientRejectsHealth(
-            health, largeModelPath: Qwen3LargeModel.installedModelPath()
-           ) {
-            throw SenseVoiceWSError.wrongModelLoaded
+        // start() restarts a leftover 1.7B server; health must not still be 1.7B.
+        let port: Int
+        do {
+            port = try await SenseVoiceServerManager.shared.ensureStandardQwen3Endpoint()
+        } catch let error as SenseVoiceServerManager.ServerError {
+            switch error {
+            case .wrongModelLoaded:
+                throw SenseVoiceWSError.wrongModelLoaded
+            case .serverNotHealthy:
+                throw SenseVoiceWSError.serverNotHealthy
+            case .serverNotRunning:
+                throw q3Enabled ? SenseVoiceWSError.serverNotRunning : SenseVoiceWSError.allModelsDisabled
+            default:
+                throw error
+            }
         }
         eventContinuation?.yield(.ready)
         logger.info("Qwen3 ASR client ready (port \(port))")

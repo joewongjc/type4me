@@ -111,6 +111,8 @@ actor SenseVoiceServerManager {
         var launch: @Sendable (String) async throws -> Launched
         /// Delivers stop signals; tests can swallow one to simulate a stuck process.
         var signal: @Sendable (pid_t, Int32) -> Void = { pid, sig in _ = kill(pid, sig) }
+        /// Stand-in for `/health` so tests never talk to a real server.
+        var health: (@Sendable (Int) async -> Health?)? = nil
         var gracefulStopTimeout: Duration = .seconds(3)
         var forceStopTimeout: Duration = .seconds(2)
     }
@@ -239,6 +241,37 @@ actor SenseVoiceServerManager {
         }
 
         DebugFileLogger.log("start() done: q3Port=\(qwen3Port ?? -1)")
+    }
+
+    /// Brings the local server to the standard 0.6B model and returns its port.
+    /// `start()` restarts or stops a server still holding the 1.7B weights;
+    /// `/health` must then report a model path other than the installed 1.7B.
+    func ensureStandardQwen3Endpoint() async throws -> Int {
+        try await start()
+        guard currentEngine() == .standard else {
+            throw ServerError.wrongModelLoaded
+        }
+        guard let port = qwen3Port else {
+            throw ServerError.serverNotRunning
+        }
+        guard let health = await fetchHealth(port: port) else {
+            throw ServerError.serverNotHealthy
+        }
+        if Self.standardClientRejectsHealth(
+            health, largeModelPath: desiredModelPath(for: .qwen3Large)
+        ) {
+            throw ServerError.wrongModelLoaded
+        }
+        return port
+    }
+
+    private func fetchHealth(port: Int) async -> Health? {
+        #if DEBUG
+        if let health = testEnvironment?.health {
+            return await health(port)
+        }
+        #endif
+        return await Self.health(port: port)
     }
 
     /// Launch the Qwen3-ASR server (final calibration + LLM).
@@ -906,6 +939,9 @@ actor SenseVoiceServerManager {
         case portDiscoveryFailed
         case previousServerStillRunning
         case launchCancelled
+        case serverNotRunning
+        case serverNotHealthy
+        case wrongModelLoaded
 
         var errorDescription: String? {
             switch self {
@@ -923,6 +959,12 @@ actor SenseVoiceServerManager {
                 return L("上一个识别服务仍未退出，请稍后重试", "The previous recognition service has not exited yet. Try again shortly.")
             case .launchCancelled:
                 return L("服务启动已取消", "Server start was cancelled")
+            case .serverNotRunning:
+                return L("识别服务未启动", "ASR server not running")
+            case .serverNotHealthy:
+                return L("识别服务未就绪", "ASR server not ready")
+            case .wrongModelLoaded:
+                return L("本地识别服务加载的模型不正确，请稍后重试", "The local recognition service loaded a different model. Try again shortly.")
             }
         }
     }
