@@ -52,6 +52,8 @@ actor SenseVoiceServerManager {
 
     private var qwen3Process: Process?
     private(set) var qwen3Port: Int?
+    /// Model directory the running server was launched with.
+    private(set) var qwen3ModelPath: String?
     private var qwen3StdoutPipe: Pipe?
     private var qwen3StderrPipe: Pipe?
     private var qwen3CrashRestarts = 0
@@ -73,18 +75,36 @@ actor SenseVoiceServerManager {
         killOrphanedServers()
         Self.syncHotwordsFile()
 
+        let engine = LocalASREngine.effective
         let qwen3Enabled = UserDefaults.standard.object(forKey: "tf_qwen3FinalEnabled") as? Bool ?? true
+        // The single-model engine always needs the server; the standard
+        // pipeline only when Qwen3 calibration is enabled.
+        let needsServer = engine == .qwen3Large || qwen3Enabled
 
-        DebugFileLogger.log("start(): q3=\(qwen3Enabled)")
+        DebugFileLogger.log("start(): q3=\(qwen3Enabled) engine=\(engine.rawValue)")
 
-        if qwen3Enabled {
+        if !needsServer, qwen3Process != nil, qwen3ModelPath != nil,
+           !Self.samePath(qwen3ModelPath, resolveQwen3ModelPath()) {
+            // Leaving the single-model engine with calibration off: release the 1.7B model.
+            DebugFileLogger.log("start(): stopping server loaded with another engine's model")
+            stop()
+        }
+
+        if needsServer {
             if qwen3Starting {
                 DebugFileLogger.log("start(): Qwen3 start already in progress")
                 return
             }
             if let proc = qwen3Process, proc.isRunning, qwen3Port != nil {
-                DebugFileLogger.log("start(): Qwen3 already running q3Port=\(qwen3Port ?? -1)")
-                return
+                let desired = desiredModelPath(for: engine)
+                if Self.samePath(qwen3ModelPath, desired) {
+                    DebugFileLogger.log("start(): Qwen3 already running q3Port=\(qwen3Port ?? -1)")
+                    return
+                }
+                // Running with the other engine's model: relaunch so a session
+                // never talks to a stale model.
+                DebugFileLogger.log("start(): restarting Qwen3 for engine \(engine.rawValue)")
+                stop()
             }
             qwen3Starting = true
             defer { qwen3Starting = false }
@@ -105,7 +125,7 @@ actor SenseVoiceServerManager {
         let proc = Process()
         var args: [String] = []
 
-        try configureQwen3Server(proc: proc, args: &args)
+        let modelPath = try configureQwen3Server(proc: proc, args: &args)
 
         proc.arguments = args
 
@@ -133,6 +153,7 @@ actor SenseVoiceServerManager {
             throw ServerError.launchFailed(error)
         }
         self.qwen3Process = proc
+        self.qwen3ModelPath = modelPath
         self.intentionalStop = false
 
         proc.terminationHandler = { [weak self] terminatedProc in
@@ -221,6 +242,7 @@ actor SenseVoiceServerManager {
         qwen3StdoutPipe = nil
         qwen3StderrPipe = nil
         qwen3Port = nil
+        qwen3ModelPath = nil
         Self.currentQwen3Port = nil
         savePidsToFile()
     }
@@ -357,9 +379,51 @@ actor SenseVoiceServerManager {
         }
     }
 
+    struct Health: Sendable, Equatable {
+        let modelPath: String?
+        let liveStreaming: Bool
+    }
+
+    /// Fetch `/health` from a server on `port`; nil when it does not answer OK.
+    nonisolated static func health(port: Int) async -> Health? {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/health") else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 5
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200
+        else { return nil }
+        return parseHealth(data)
+    }
+
+    nonisolated static func parseHealth(_ data: Data) -> Health? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              json["status"] as? String == "ok"
+        else { return nil }
+        return Health(
+            modelPath: json["model_path"] as? String,
+            liveStreaming: json["live_streaming"] as? Bool ?? false
+        )
+    }
+
+    nonisolated static func samePath(_ lhs: String?, _ rhs: String?) -> Bool {
+        guard let lhs, let rhs else { return false }
+        let l = URL(fileURLWithPath: lhs).standardizedFileURL.resolvingSymlinksInPath().path
+        let r = URL(fileURLWithPath: rhs).standardizedFileURL.resolvingSymlinksInPath().path
+        return l == r
+    }
+
     // MARK: - Qwen3-ASR
 
-    private func configureQwen3Server(proc: Process, args: inout [String]) throws {
+    /// Model the server should load for `engine`.
+    private func desiredModelPath(for engine: LocalASREngine) -> String? {
+        switch engine {
+        case .qwen3Large: return Qwen3LargeModel.installedModelPath()
+        case .standard: return resolveQwen3ModelPath()
+        }
+    }
+
+    @discardableResult
+    private func configureQwen3Server(proc: Process, args: inout [String]) throws -> String {
         let serverScript: String
         let executable: String
 
@@ -384,8 +448,9 @@ actor SenseVoiceServerManager {
             serverScript = ""
         }
 
-        // Model path: bundled or ModelScope cache
-        guard let modelPath = resolveQwen3ModelPath() else {
+        // Model path: the installed 1.7B in single-model mode, otherwise
+        // bundled or ModelScope cache
+        guard let modelPath = desiredModelPath(for: LocalASREngine.effective) else {
             throw ServerError.modelNotFound
         }
         logger.info("Qwen3-ASR model: \(modelPath)")
@@ -407,6 +472,7 @@ actor SenseVoiceServerManager {
             "--hotwords-file", hotwordsFile,
         ]
         logger.info("Starting Qwen3-ASR server")
+        return modelPath
     }
 
     private func resolveQwen3ModelPath() -> String? {

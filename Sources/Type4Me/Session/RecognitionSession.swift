@@ -283,6 +283,8 @@ actor RecognitionSession {
     /// Model label computed when the recording started. `currentConfig` is cleared before
     /// history is written, so the label is captured up front.
     private var sessionASRModelLabel: String?
+    /// Local engine captured when the recording started (Sherpa provider only).
+    private var sessionLocalEngine: LocalASREngine = .standard
 
     private func currentASRModelLabel(for provider: ASRProvider) -> String? {
         if let sessionASRModelLabel { return sessionASRModelLabel }
@@ -291,11 +293,30 @@ actor RecognitionSession {
         return Self.asrModelLabel(for: provider, config: config)
     }
 
-    static func asrModelLabel(for provider: ASRProvider, config: (any ASRProviderConfig)?) -> String? {
+    /// Single-model mode shows live text, then re-transcribes the whole
+    /// recording on stop (presented like calibration).
+    static func qwen3LargeFinishHint(runsLLM: Bool, shortTextExemption: Int) -> RecordingFinishHint {
+        RecordingFinishHint(
+            waitsForFullAudioRecognition: true,
+            performsCalibration: true,
+            runsLLM: runsLLM,
+            shortTextExemption: shortTextExemption,
+            supportsRealtimeRecognition: true
+        )
+    }
+
+    static func asrModelLabel(
+        for provider: ASRProvider,
+        config: (any ASRProviderConfig)?,
+        localEngine: LocalASREngine = .standard
+    ) -> String? {
         let providerName = provider.displayName
         let isBatch = config.map { ASRProviderRegistry.recognitionMode(of: $0) == .batch } ?? false
 
         if provider == .sherpa {
+            if localEngine == .qwen3Large {
+                return "\(providerName) · Qwen3-ASR 1.7B"
+            }
             return "\(providerName) · \(ModelManager.selectedStreamingModel.displayName)"
         }
         if provider == .cartesia {
@@ -1129,6 +1150,7 @@ actor RecognitionSession {
         let provider = KeychainService.selectedASRProvider
         activeProvider = provider
         sessionASRModelLabel = nil
+        sessionLocalEngine = .standard
 
         #if HAS_CLOUD_SUBSCRIPTION
         if provider == .cloud && !manualInput {
@@ -1331,7 +1353,17 @@ actor RecognitionSession {
 
         resetPromptContextCapture(for: purpose, generation: myGeneration)
 
+        // Decided once per recording so the hint, the client, and the history
+        // label all describe the same local engine even if Settings change mid-session.
+        let localEngine: LocalASREngine = provider == .sherpa ? LocalASREngine.effective : .standard
+
         func makeFinishHint(for provider: ASRProvider, config: any ASRProviderConfig) -> RecordingFinishHint {
+            if provider == .sherpa, localEngine == .qwen3Large {
+                return Self.qwen3LargeFinishHint(
+                    runsLLM: Self.shouldRunInputModeLLM(recordingPurpose: recordingPurpose, mode: currentMode),
+                    shortTextExemption: currentMode.shortTextExemption
+                )
+            }
             let capabilities = ASRProviderRegistry.capabilities(for: provider, config: config)
             let isStreaming = capabilities.isStreaming
             let isQwen3Only: Bool = {
@@ -1445,11 +1477,15 @@ actor RecognitionSession {
         }
 
         self.currentConfig = config
-        sessionASRModelLabel = Self.asrModelLabel(for: provider, config: config)
+        sessionASRModelLabel = Self.asrModelLabel(for: provider, config: config, localEngine: localEngine)
+        sessionLocalEngine = localEngine
         let hint = makeFinishHint(for: provider, config: config)
         onASREvent?(.finishHint(hint))
 
-        guard let client = ASRProviderRegistry.createClient(for: provider, config: config) else {
+        let resolvedClient: (any SpeechRecognizer)? = localEngine == .qwen3Large
+            ? Qwen3LargeASRClient.makeDefault()
+            : ASRProviderRegistry.createClient(for: provider, config: config)
+        guard let client = resolvedClient else {
             NSLog("[Session] No client implementation for provider=%@", provider.rawValue)
             SoundFeedback.playError()
             state = .idle
@@ -4093,6 +4129,12 @@ actor RecognitionSession {
         #if DEBUG
         if let batchFallbackForTesting { return await batchFallbackForTesting() }
         #endif
+        // The single-model client already retried the whole recording on the
+        // same verified 1.7B server; a fresh Sherpa client would load other models.
+        if provider == .sherpa, sessionLocalEngine == .qwen3Large {
+            DebugFileLogger.log("batch fallback: skipped for Qwen3-ASR 1.7B single-model mode")
+            return nil
+        }
         // Soniox: use async REST API instead of re-streaming
         if provider == .soniox, let sonioxConfig = config as? SonioxASRConfig {
             let bypass = ProxyBypassMode.current.bypassASR

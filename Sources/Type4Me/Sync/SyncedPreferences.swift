@@ -41,6 +41,7 @@ enum SyncedPreferences {
         "tf_savedSystemVolumeTransaction", "tf_launchAtLogin", "tf_didInitialLoginItemSetup",
         // Local models installed on this Mac
         "tf_sensevoiceEnabled", "tf_qwen3FinalEnabled", "tf_qwen3SpeculativeEnabled", "tf_selectedStreamingModel",
+        "tf_localASREngine",
         // State, counters and one-time migrations
         "tf_hasCompletedSetup", "tf_lastSelectedModeID", "tf_lastDataBackupAt", "tf_lastPricingSync",
         "tf_lastSeenVersion", "tf_lastUpdateCheck", "tf_asrUsageSeconds", "tf_asrUID",
