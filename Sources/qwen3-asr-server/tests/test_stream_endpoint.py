@@ -29,6 +29,10 @@ def pcm(seconds: float, amplitude: int = 3000) -> bytes:
     return wave.tobytes()
 
 
+def silence(seconds: float) -> bytes:
+    return b"\x00\x00" * int(seconds * SR)
+
+
 class FakeResult:
     def __init__(self, text):
         self.text = text
@@ -91,7 +95,11 @@ def install_fake_streaming(monkeypatch, decode_delay: float = 0.0):
                 time.sleep(decode_delay)  # one _decode_and_update per iteration
             state.decoded += len(chunk)
             calls["decodes"].append(len(chunk))
-            state.text = f"live {state.decoded / SR:.1f}s"
+            # Real Qwen3 echoes the hotword context on silent audio.
+            if server._too_short_or_silent(state.audio_accum):
+                state.text = state.context
+            else:
+                state.text = f"live {state.decoded / SR:.1f}s"
         return state
 
     streaming = types.ModuleType("mlx_qwen3_asr.streaming")
@@ -303,6 +311,79 @@ def test_disconnect_during_pending_final_cancels_queued_decode(fake_server, monk
     assert elapsed < 1.0, "skipped final must not keep the next decode waiting"
     # The cancelled final never entered sess.transcribe; only the HTTP call did.
     assert fake_server.calls == [(int(1.0 * SR), "Type4Me Claude")]
+
+
+def test_leading_silence_never_decodes_or_sends_hotword_text(fake_server, monkeypatch):
+    calls = install_fake_streaming(monkeypatch)
+    with TestClient(server.app).websocket_connect("/ws/stream") as ws:
+        ws.send_bytes(silence(2.0))
+        time.sleep(0.15)
+        assert calls["feed"] == []
+        assert calls["decodes"] == []
+        ws.send_bytes(pcm(1.0))
+        first = ws.receive_json()
+        ws.send_bytes(b"")
+        messages = [first] + receive_until_completed(ws)
+
+    partials = [m["text"] for m in messages if m["type"] == "transcript" and not m["is_final"]]
+    assert first == {"type": "transcript", "text": "live 1.0s", "is_final": False}
+    assert "Type4Me Claude" not in partials
+    assert all(text for text in partials)
+    assert calls["feed"] == [SR]
+    assert calls["decodes"] == [SR]
+    # Final pass still covers the leading silence plus the speech.
+    assert fake_server.calls[-1] == (int(3.0 * SR), "Type4Me Claude")
+    assert messages[-2]["text"] == "final 3.0s"
+
+
+def test_sub_chunk_and_short_audio_skip_library_decode(fake_server, monkeypatch):
+    calls = install_fake_streaming(monkeypatch)
+    live = server._LiveStream(fake_server, chunk_sec=1.0)
+    token = server.CancelToken()
+    short = server._bytes_to_audio(pcm(0.2))
+    silent = server._bytes_to_audio(silence(1.0))
+
+    assert live.feed(short, token) == ""
+    assert live.feed(silent, token) == ""
+    assert calls["feed"] == []
+    assert calls["decodes"] == []
+    assert live.state is None
+
+    spoken = live.feed(server._bytes_to_audio(pcm(1.0)), token)
+    assert spoken == "live 1.0s"
+    assert calls["decodes"] == [SR]
+
+
+def test_speech_after_leading_silence_decodes(fake_server, monkeypatch):
+    calls = install_fake_streaming(monkeypatch)
+    with TestClient(server.app).websocket_connect("/ws/stream") as ws:
+        ws.send_bytes(silence(1.0))
+        ws.send_bytes(pcm(1.0))
+        first = ws.receive_json()
+        ws.send_bytes(b"")
+        messages = [first] + receive_until_completed(ws)
+
+    assert first["text"] == "live 1.0s"
+    assert first["text"] != "Type4Me Claude"
+    assert calls["decodes"] == [SR]
+    assert messages[-2]["text"] == "final 2.0s"
+
+
+def test_quiet_chunk_after_speech_still_decodes(fake_server, monkeypatch):
+    calls = install_fake_streaming(monkeypatch)
+    with TestClient(server.app).websocket_connect("/ws/stream") as ws:
+        ws.send_bytes(pcm(1.0))
+        first = ws.receive_json()
+        assert first["text"] == "live 1.0s"
+        ws.send_bytes(silence(1.0))
+        second = ws.receive_json()
+        ws.send_bytes(b"")
+        messages = [first, second] + receive_until_completed(ws)
+
+    assert second == {"type": "transcript", "text": "live 2.0s", "is_final": False}
+    assert calls["decodes"] == [SR, SR]
+    assert "Type4Me Claude" not in [m.get("text") for m in messages]
+    assert messages[-2]["text"] == "final 2.0s"
 
 
 def test_legacy_ws_endpoint_is_unchanged(fake_server, monkeypatch):

@@ -194,6 +194,18 @@ async def _send_partial(ws: WebSocket, sess, audio: np.ndarray,
         pass
 
 
+# Qwen3 echoes the hotword context when given empty or silent audio.
+# Keep these thresholds identical at every decode entry point.
+_MIN_DECODE_SAMPLES = int(0.3 * SAMPLE_RATE)  # 0.3 s = 4800 samples at 16 kHz
+_SILENCE_RMS = 1e-4
+
+
+def _too_short_or_silent(audio: np.ndarray) -> bool:
+    """True when Qwen3 would see too little signal and echo the hotword list."""
+    return len(audio) < _MIN_DECODE_SAMPLES or \
+        np.sqrt(np.mean(audio ** 2)) < _SILENCE_RMS
+
+
 def _streaming_supported() -> bool:
     """Whether mlx-qwen3-asr provides the windowed re-decode streaming API.
 
@@ -239,6 +251,21 @@ class _LiveStream:
             try:
                 if self.use_library:
                     from mlx_qwen3_asr import streaming as streaming_mod
+                    # Guard the window feed_audio would decode, not only this
+                    # chunk: a quiet chunk after real speech still has speech
+                    # in audio_accum and must decode. Leading silence is not
+                    # appended to the library buffer, because feed_audio would
+                    # decode it and Qwen3 would echo the hotword list. The
+                    # final pass still covers every sample in the recording.
+                    window = audio
+                    if self.state is not None:
+                        accum = getattr(self.state, "audio_accum", None)
+                        if accum is not None and len(accum):
+                            window = np.concatenate(
+                                [np.asarray(accum, dtype=np.float32), audio]
+                            )
+                    if _too_short_or_silent(window):
+                        return ""
                     if self.state is None:
                         self.state = streaming_mod.init_streaming(
                             model=_model_path,
@@ -258,8 +285,7 @@ class _LiveStream:
                 max_samples = MAX_PARTIAL_AUDIO_SEC * SAMPLE_RATE
                 if len(self.window) > max_samples:
                     self.window = self.window[-max_samples:]
-                if len(self.window) < int(0.3 * SAMPLE_RATE) or \
-                        np.sqrt(np.mean(self.window ** 2)) < 1e-4:
+                if _too_short_or_silent(self.window):
                     return ""
                 result = self.sess.transcribe(self.window, context=_hotword_context)
                 return (result.text or "").strip() if result else ""
@@ -309,6 +335,10 @@ async def websocket_stream_endpoint(ws: WebSocket):
                 print(f"live stream decode failed: {e}", file=sys.stderr, flush=True)
                 continue
             if text is None or cancel_token.is_cancelled:
+                continue
+            # A silent window returns "". Do not send that blank preview, and
+            # do not let it replace a previous non-empty live transcript.
+            if not text:
                 continue
             if text != last_text:
                 last_text = text
@@ -445,8 +475,7 @@ def _transcribe_sync(sess, audio: np.ndarray, strip_punct: bool = False,
 
         # Guard: skip transcription if audio is too short or silent.
         # Prevents Qwen3 from echoing the hotword list on empty input.
-        min_samples = int(0.3 * SAMPLE_RATE)  # 0.3s = 4800 samples at 16kHz
-        if len(audio) < min_samples or np.sqrt(np.mean(audio ** 2)) < 1e-4:
+        if _too_short_or_silent(audio):
             return ""
 
         try:
