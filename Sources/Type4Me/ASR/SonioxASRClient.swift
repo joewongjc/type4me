@@ -89,7 +89,11 @@ actor SonioxASRClient: SpeechRecognizer {
     /// Runs a short session (start, half a second of silence, end) and waits
     /// for Soniox to finish it, since a bad key or a missing permission is
     /// only reported after the start message.
-    static func validateCredentials(config: any ASRProviderConfig, options: ASRRequestOptions) async throws {
+    static func validateCredentials(
+        config: any ASRProviderConfig,
+        options: ASRRequestOptions,
+        timeout: Duration = .seconds(10)
+    ) async throws {
         guard let config = config as? SonioxASRConfig else {
             throw SonioxASRError.unsupportedProvider
         }
@@ -99,7 +103,6 @@ actor SonioxASRClient: SpeechRecognizer {
         defer { session.invalidateAndCancel() }
         let task = session.webSocketTask(with: request)
         task.resume()
-        defer { task.cancel(with: .normalClosure, reason: nil) }
 
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
@@ -121,10 +124,15 @@ actor SonioxASRClient: SpeechRecognizer {
                 }
             }
             group.addTask {
-                try await Task.sleep(for: .seconds(10))
+                try await Task.sleep(for: timeout)
                 throw SonioxProtocolError.validationTimedOut
             }
-            defer { group.cancelAll() }
+            // The group waits for both children, and a pending receive() ignores
+            // task cancellation, so only closing the socket lets a timeout through.
+            defer {
+                group.cancelAll()
+                task.cancel(with: .normalClosure, reason: nil)
+            }
             try await group.next()
         }
     }
