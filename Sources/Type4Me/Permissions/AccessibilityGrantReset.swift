@@ -1,4 +1,35 @@
 import Foundation
+import Observation
+
+/// "Remove it for me" asks before it removes anything.
+@MainActor
+@Observable
+final class AccessibilityGrantRemoval {
+    enum Phase { case idle, asking, removing, failed }
+
+    private(set) var phase = Phase.idle
+    var isAsking: Bool { phase == .asking || phase == .removing }
+
+    func ask() {
+        if phase != .removing { phase = .asking }
+    }
+
+    func cancel() {
+        if phase == .asking { phase = .idle }
+    }
+
+    func confirm(_ remove: () async -> Bool) async {
+        guard phase == .asking else { return }
+        phase = .removing
+        phase = await remove() ? .idle : .failed
+    }
+
+    static func warning(affectsAnotherCopy: Bool) -> String {
+        affectsAnotherCopy
+            ? L("另一份也会失去授权，不能撤回", "The other copy loses access too. This can't be undone")
+            : L("删掉后不能撤回", "This can't be undone")
+    }
+}
 
 /// Removes this app's own entry from the Accessibility list with Apple's
 /// `tccutil`, the same as selecting it in System Settings and clicking −.

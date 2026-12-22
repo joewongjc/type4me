@@ -112,9 +112,7 @@ struct AccessibilityGrantGuideView: View {
 
     @AppStorage(SettingsTheme.storageKey) private var settingsTheme = SettingsTheme.defaultValue.rawValue
     @AppStorage("tf_language") private var language = AppLanguage.systemDefault
-    @State private var isConfirmingRemoval = false
-    @State private var isRemoving = false
-    @State private var removalFailed = false
+    @State private var removal = AccessibilityGrantRemoval()
 
     /// Transparent margin for the shadow. The controller subtracts it when it
     /// lines the card up with System Settings.
@@ -239,46 +237,32 @@ struct AccessibilityGrantGuideView: View {
 
     @ViewBuilder
     private var removalActions: some View {
-        if isConfirmingRemoval {
-            Text(state.app.conflictingCopies.isEmpty
-                 ? L("删掉后不能撤回", "This can't be undone")
-                 : L("另一份也会失去授权，不能撤回", "The other copy loses access too. This can't be undone"))
+        if removal.isAsking {
+            Text(AccessibilityGrantRemoval.warning(affectsAnotherCopy: !state.app.conflictingCopies.isEmpty))
                 .font(.system(size: 11))
                 .foregroundStyle(TF.settingsTextSecondary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 6) {
-                Button(L("确认删掉", "Remove"), action: removeForMe)
+                Button(L("确认删掉", "Remove")) { Task { await removal.confirm(onRemoveForMe) } }
                     .buttonStyle(.tf(.destructive, size: .small))
-                Button(L("取消", "Cancel")) { isConfirmingRemoval = false }
+                Button(L("取消", "Cancel"), action: removal.cancel)
                     .buttonStyle(.tf(.secondary, size: .small))
             }
-            .disabled(isRemoving)
-            .onDisappear { isConfirmingRemoval = false }
+            .disabled(removal.phase == .removing)
+            .onDisappear(perform: removal.cancel)
         } else {
             HStack(spacing: 6) {
-                Button(L("帮我删掉", "Remove it for me")) {
-                    removalFailed = false
-                    isConfirmingRemoval = true
-                }
-                .buttonStyle(.tf(.primary, size: .small))
+                Button(L("帮我删掉", "Remove it for me"), action: removal.ask)
+                    .buttonStyle(.tf(.primary, size: .small))
                 Button(L("已删掉", "Removed"), action: onRemoved)
                     .buttonStyle(.tf(.secondary, size: .small))
             }
             .padding(.top, 2)
         }
-        if removalFailed {
+        if removal.phase == .failed {
             Text(L("没删成，请手动删", "Didn't work. Remove it by hand."))
                 .font(.system(size: 11))
                 .foregroundStyle(TF.settingsAccentRed)
-        }
-    }
-
-    private func removeForMe() {
-        isRemoving = true
-        Task {
-            removalFailed = !(await onRemoveForMe())
-            isRemoving = false
-            isConfirmingRemoval = false
         }
     }
 
