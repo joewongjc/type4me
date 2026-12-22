@@ -400,7 +400,9 @@ final class MenuBarActionCoordinator {
         let updater = appDelegate.appUpdater
         switch updater.state {
         case .idle:
-            if let release = appDelegate.appState.availableUpdates.first {
+            if !updater.canInstallUpdates {
+                NSWorkspace.shared.open(AppUpdater.releasesPage)
+            } else if let release = appDelegate.appState.availableUpdates.first {
                 updater.downloadUpdate(release: release)
             }
         case .downloading:
@@ -408,7 +410,7 @@ final class MenuBarActionCoordinator {
         case .readyToInstall:
             updater.installAndRestart()
         case .failed:
-            updater.retryDownload()
+            updater.retryDownload(latest: appDelegate.appState.availableUpdates.first)
         case .verifying, .installing:
             break
         }
@@ -814,7 +816,9 @@ struct MenuBarControlCenterView: View {
         case .installing:
             return L("正在安装更新…", "Installing Update…")
         case .failed:
-            return L("重试更新下载", "Retry Update Download")
+            return appUpdater.canRetry(latest: appState.availableUpdates.first)
+                ? L("重试更新下载", "Retry Update Download")
+                : L("手动下载更新…", "Download Update Manually…")
         }
     }
 

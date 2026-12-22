@@ -88,8 +88,8 @@ struct AboutTab: View {
                 }
             }
 
-            if appState.availableUpdates.isEmpty && !appState.isCheckingUpdate {
-                if appState.lastUpdateCheck != nil {
+            if appState.availableUpdates.isEmpty && appUpdater.state == .idle {
+                if appState.lastUpdateCheck != nil && !appState.isCheckingUpdate {
                     HStack(spacing: 6) {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundStyle(.green)
@@ -99,7 +99,8 @@ struct AboutTab: View {
                             .foregroundStyle(TF.settingsTextSecondary)
                     }
                 }
-            } else if !appState.availableUpdates.isEmpty {
+            } else {
+                // A failure is shown even if nothing is available any more.
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(appState.availableUpdates) { update in
                         updateCard(update)
@@ -110,14 +111,14 @@ struct AboutTab: View {
                 updateActionArea
 
                 // GitHub link as secondary option
-                Button {
-                    if let url = URL(string: "https://github.com/joewongjc/type4me/releases") {
-                        NSWorkspace.shared.open(url)
+                if appUpdater.canInstallUpdates {
+                    Button {
+                        NSWorkspace.shared.open(AppUpdater.releasesPage)
+                    } label: {
+                        Label(L("在 GitHub 上查看", "View on GitHub"), systemImage: "arrow.up.right")
                     }
-                } label: {
-                    Label(L("在 GitHub 上查看", "View on GitHub"), systemImage: "arrow.up.right")
+                    .buttonStyle(.tf(.ghost, size: .small))
                 }
-                .buttonStyle(.tf(.ghost, size: .small))
             }
         }
     }
@@ -127,6 +128,21 @@ struct AboutTab: View {
     @ViewBuilder
     private var updateActionArea: some View {
         switch appUpdater.state {
+        case .idle where !appUpdater.canInstallUpdates:
+            VStack(alignment: .leading, spacing: 6) {
+                Button {
+                    NSWorkspace.shared.open(AppUpdater.releasesPage)
+                } label: {
+                    Label(L("手动下载", "Download Manually"), systemImage: "arrow.up.right")
+                }
+                .buttonStyle(.tf(.primary))
+
+                Text(L("这是开发版或自行编译的版本，不能在应用内更新。",
+                       "This is a development or self-built version and cannot update itself."))
+                    .font(.system(size: 10))
+                    .foregroundStyle(TF.settingsTextTertiary)
+            }
+
         case .idle:
             if let latest = appState.availableUpdates.first {
                 let sizeText = latest.formattedSize(isLocalInstallation: appUpdater.isLocalInstallation)
@@ -190,27 +206,32 @@ struct AboutTab: View {
         case .installing:
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text(L("安装中，请勿关闭应用...", "Installing, do not close the app..."))
+                Text(appUpdater.isWaitingForIdle
+                    ? L("新版本已就绪，录音和回答结束后自动重启",
+                        "Update ready. Type4Me will restart after the current recording or answer.")
+                    : L("安装中，请勿关闭应用...", "Installing, do not close the app..."))
                     .font(.system(size: 12))
                     .foregroundStyle(TF.settingsTextSecondary)
             }
 
-        case .failed(let message):
+        case .failed(let failure):
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                         .font(.system(size: 12))
-                    Text(message)
+                    Text(failure.message(currentVersion: AppBuildInfo.current.version))
                         .font(.system(size: 11))
                         .foregroundStyle(TF.settingsTextSecondary)
-                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Button {
-                    appUpdater.retryDownload()
+                    appUpdater.retryDownload(latest: appState.availableUpdates.first)
                 } label: {
-                    Text(L("重试", "Retry"))
+                    Text(appUpdater.canRetry(latest: appState.availableUpdates.first)
+                        ? L("重试", "Retry")
+                        : L("手动下载", "Download Manually"))
                 }
                 .buttonStyle(.tf(.primary, size: .small))
             }

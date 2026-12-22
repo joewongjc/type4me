@@ -43,7 +43,7 @@ enum SyncedPreferences {
         "tf_sensevoiceEnabled", "tf_qwen3FinalEnabled", "tf_qwen3SpeculativeEnabled", "tf_selectedStreamingModel",
         // State, counters and one-time migrations
         "tf_hasCompletedSetup", "tf_lastSelectedModeID", "tf_lastDataBackupAt", "tf_lastPricingSync",
-        "tf_lastSeenVersion", "tf_lastUpdateCheck", "tf_asrUsageSeconds", "tf_asrUID",
+        "tf_lastSeenVersion", "tf_lastUpdateCheck", "tf_availableUpdates", "tf_asrUsageSeconds", "tf_asrUID",
         "tf_appearancePreviewBackdrop", "tf_recordingVisualStyleSchemaVersion", "tf_agentModeSeeded",
         "tf_snippetExampleSeeded", "tf_hotwords_migrated_to_file_v2", "tf_snippets_migrated_to_file_v2",
         "tf_intelliSenseSettingsMigratedV1", "tf_reviseSettingsMigratedV1", "tf_shortTextExemptionMigrated",
