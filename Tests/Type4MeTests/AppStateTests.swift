@@ -952,6 +952,58 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(appState.barPhase, .recording)
     }
 
+    func testBlockedStartShowsABriefHintThenCloses() async throws {
+        let previousLanguage = UserDefaults.standard.string(forKey: "tf_language")
+        defer { UserDefaults.standard.set(previousLanguage, forKey: "tf_language") }
+        let expected = [("zh", "上一段还在识别"), ("en", "Still transcribing the last one")]
+        for (language, message) in expected {
+            UserDefaults.standard.set(language, forKey: "tf_language")
+            let appState = AppState()
+            var hideCount = 0
+            appState.onHidePanel = { _ in hideCount += 1 }
+            appState.startRecording()
+
+            XCTAssertTrue(appState.showStartBlocked())
+            XCTAssertEqual(appState.barPhase, .error)
+            XCTAssertEqual(appState.feedbackMessage, message)
+            XCTAssertEqual(appState.feedbackKind, .standard)
+            XCTAssertEqual(hideCount, 0)
+
+            try await Task.sleep(for: .milliseconds(2300))
+            XCTAssertEqual(appState.barPhase, .hidden)
+            XCTAssertEqual(hideCount, 1)
+
+            appState.startRecording()
+            appState.markRecordingReady(generation: 1)
+            XCTAssertEqual(appState.barPhase, .recording)
+        }
+    }
+
+    func testBlockedStartHintDoesNotCloseARecordingStartedMeanwhile() async throws {
+        let appState = AppState()
+        appState.startRecording()
+        XCTAssertTrue(appState.showStartBlocked())
+
+        appState.startRecording()
+        appState.markRecordingReady(generation: 1)
+        try await Task.sleep(for: .milliseconds(2300))
+
+        XCTAssertEqual(appState.barPhase, .recording)
+    }
+
+    /// Released or cancelled while waiting, or showing something else by now.
+    func testBlockedStartIsIgnoredUnlessTheBarWaitsForIt() {
+        for phase in [FloatingBarPhase.hidden, .recording, .finishing, .processing, .recovering, .done, .error] {
+            let appState = AppState()
+            appState.barPhase = phase
+            let message = appState.feedbackMessage
+
+            XCTAssertFalse(appState.showStartBlocked())
+            XCTAssertEqual(appState.barPhase, phase)
+            XCTAssertEqual(appState.feedbackMessage, message)
+        }
+    }
+
     func testFinalizeWithLLMFailureShowsWarningAndFallbackMessage() {
         let appState = AppState()
         appState.barPhase = .processing

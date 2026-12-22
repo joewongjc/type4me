@@ -318,10 +318,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     case .ready:
                         break
                     case .startBlocked:
-                        // Showing the bar would look like recording.
-                        guard appState.barPhase == .preparing else { break }
+                        guard appState.showStartBlocked() else { break }
                         self.askAnythingRecordingDidEnd(.cancel)
-                        appState.cancel()
                         self.hotkeyManager.resetActiveState()
                     case .finishHint(let hint):
                         appState.recordingFinishHint = hint

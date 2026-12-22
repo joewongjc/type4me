@@ -221,7 +221,7 @@ final class RecordingCancellationTests: XCTestCase {
             (.volcano, FinishingASRStub()),
             (.stepfun, FinishingASRStub()),
             (.volcano, FinishingASRStub(partialEvery: .milliseconds(400))),
-            (.volcano, FinishingASRStub(endAudioHangs: true)),
+            (.volcano, FinishingASRStub(endAudioTime: .seconds(20))),
         ]
         try await inParallel(Array(clients.enumerated())) { index, item in
             let (provider, client) = item
@@ -245,7 +245,7 @@ final class RecordingCancellationTests: XCTestCase {
     func testShortRecordingWithoutTextEndsAtTheLimitToo() async throws {
         let retryCount = OSAllocatedUnfairLock(initialState: 0)
         let session = try await makeSession(
-            client: FinishingASRStub(endAudioHangs: true), retryCount: retryCount, provider: .volcano
+            client: FinishingASRStub(endAudioTime: .seconds(20)), retryCount: retryCount, provider: .volcano
         )
         // `.ready` restarts the recording clock, which makes it a short recording.
         await session.ingestASREventForTesting(.ready)
@@ -313,6 +313,9 @@ final class RecordingCancellationTests: XCTestCase {
             await session.abortInjection()
             let stopTask = Task { await session.stopRecording() }
             try await Task.sleep(for: .milliseconds(100))
+            await session.setOnASREvent { event in
+                if case .startBlocked = event { XCTFail("\(policy) hasText=\(hasText)") }
+            }
 
             // As the app does when a shortcut is pressed.
             let ready = await session.awaitIdle()
@@ -331,21 +334,49 @@ final class RecordingCancellationTests: XCTestCase {
         }
     }
 
-    /// An upload can take longer than a new recording waits. The app then closes
-    /// the bar instead of pretending to record.
-    func testStartWhileThePreviousRecordingIsStillFinishingIsReported() async throws {
-        let blocked = expectation(description: "start reported as blocked")
+    /// An upload can take longer than a new recording waits. The bar then says so
+    /// instead of pretending to record, and the next attempt records.
+    @MainActor
+    func testStartWhileAnUploadIsStillRunningShowsAHint() async throws {
+        let client = FinishingASRStub(finalText: "uploaded speech", endAudioTime: .milliseconds(6500))
         let session = try await makeSession(
-            client: FinishingASRStub(), retryCount: OSAllocatedUnfairLock(initialState: 0), recognitionMode: .batch
+            client: client, retryCount: OSAllocatedUnfairLock(initialState: 0), recognitionMode: .batch,
+            policy: .cancelRawTranscript, audioEngine: MockAudioCaptureEngine()
         )
+        let blockedCount = OSAllocatedUnfairLock(initialState: 0)
         await session.setOnASREvent { event in
-            if case .startBlocked = event { blocked.fulfill() }
+            if case .startBlocked = event { blockedCount.withLock { $0 += 1 } }
         }
+        let appState = AppState()
+        appState.barPhase = .recording
+        appState.stopRecording(suppressProcessingUI: true)
+        await session.abortInjection()
         let stopTask = Task { await session.stopRecording() }
         try await Task.sleep(for: .milliseconds(100))
+
+        appState.startRecording()
+        let ready = await session.awaitIdle()
+        XCTAssertFalse(ready)
         await session.startRecording(mode: .direct)
-        await fulfillment(of: [blocked], timeout: 1)
+        XCTAssertEqual(blockedCount.withLock { $0 }, 1)
+        XCTAssertTrue(appState.showStartBlocked())
+        XCTAssertEqual(appState.barPhase, .error)
+
         await stopTask.value
+        let text = await session.stoppedTextForTesting()
+        XCTAssertEqual(text, "uploaded speech")
+        try await Task.sleep(for: .seconds(2))
+        XCTAssertEqual(appState.barPhase, .hidden)
+
+        appState.startRecording()
+        let readyAgain = await session.awaitIdle()
+        XCTAssertTrue(readyAgain)
+        await session.setInjectedASRClientForTesting(FinishingASRStub())
+        await session.startRecording(mode: .direct)
+        let state = await session.state
+        XCTAssertEqual(state, .recording)
+        XCTAssertEqual(blockedCount.withLock { $0 }, 1)
+        await session.cancelRecording()
     }
 
     /// With these settings the bar is hidden right away. A partial result would
@@ -448,7 +479,7 @@ private actor FinishingASRStub: SpeechRecognizer {
     private let emitsError: Bool
     private let finalText: String?
     private let finalDelay: Duration
-    private let endAudioHangs: Bool
+    private let endAudioTime: Duration
     private let partialEvery: Duration?
     private let onEndAudio: @Sendable () -> Void
     private var finalTask: Task<Void, Never>?
@@ -459,7 +490,7 @@ private actor FinishingASRStub: SpeechRecognizer {
         emitsError: Bool = false,
         finalText: String? = nil,
         finalDelay: Duration = .zero,
-        endAudioHangs: Bool = false,
+        endAudioTime: Duration = .zero,
         partialEvery: Duration? = nil,
         onEndAudio: @escaping @Sendable () -> Void = {}
     ) {
@@ -468,7 +499,7 @@ private actor FinishingASRStub: SpeechRecognizer {
         self.emitsError = emitsError
         self.finalText = finalText
         self.finalDelay = finalDelay
-        self.endAudioHangs = endAudioHangs
+        self.endAudioTime = endAudioTime
         self.partialEvery = partialEvery
         self.onEndAudio = onEndAudio
     }
@@ -479,7 +510,7 @@ private actor FinishingASRStub: SpeechRecognizer {
     func endAudio() async throws {
         onEndAudio()
         if endAudioFails { throw StubError.transportFailure }
-        if endAudioHangs { try? await Task.sleep(for: .seconds(20)) }
+        try? await Task.sleep(for: endAudioTime)
         if let partialEvery {
             let continuation = continuation
             finalTask = Task {

@@ -1923,6 +1923,16 @@ final class AppState {
         scheduleAutoHide(for: .error, delay: .seconds(1.8))
     }
 
+    /// The session refused a new recording, because the previous one is still
+    /// being finished. Returns false if the bar no longer waits for that start.
+    func showStartBlocked() -> Bool {
+        guard barPhase == .preparing else { return false }
+        activityKind = .standard
+        segments = []
+        showError(L("上一段还在识别", "Still transcribing the last one"))
+        return true
+    }
+
     /// Reuses the existing floating-bar completion presentation for a brief,
     /// application-local notification. It is intentionally deferred whenever
     /// a recognition or recovery session owns the bar.
