@@ -82,7 +82,7 @@ final class RecordingCancellationTests: XCTestCase {
             // A whitespace-only authoritative update must not mask composed text.
             RecognitionTranscript(confirmedSegments: [], partialText: "composed speech", authoritativeText: " ", isFinal: false),
         ]
-        for transcript in transcripts {
+        for (transcript, spoken) in zip(transcripts, ["partial speech", "authoritative speech", "composed speech"]) {
             let retryCount = OSAllocatedUnfairLock(initialState: 0)
             let session = try await makeSession(
                 client: FinishingASRStub(), retryCount: retryCount, retryResult: "recovered speech"
@@ -93,9 +93,9 @@ final class RecordingCancellationTests: XCTestCase {
             await session.abortInjection()
             await session.stopRecording()
 
-            XCTAssertEqual(retryCount.withLock { $0 }, 1)
+            XCTAssertEqual(retryCount.withLock { $0 }, 0)
             let text = await session.stoppedTextForTesting()
-            XCTAssertEqual(text, "recovered speech")
+            XCTAssertEqual(text, spoken)
         }
     }
 
@@ -114,7 +114,7 @@ final class RecordingCancellationTests: XCTestCase {
         XCTAssertTrue(canStart)
     }
 
-    func testCancelledEmptyStreamStillRetriesWhenEndAudioFails() async throws {
+    func testCancelledStreamDoesNotRetryWhenEndAudioFails() async throws {
         let retryCount = OSAllocatedUnfairLock(initialState: 0)
         let session = try await makeSession(
             client: FinishingASRStub(endAudioFails: true), retryCount: retryCount
@@ -123,10 +123,12 @@ final class RecordingCancellationTests: XCTestCase {
         await session.abortInjection()
         await session.stopRecording()
 
-        XCTAssertEqual(retryCount.withLock { $0 }, 1)
+        XCTAssertEqual(retryCount.withLock { $0 }, 0)
+        let canStart = await session.canStartRecording
+        XCTAssertTrue(canStart)
     }
 
-    func testCancelledEmptyStreamStillRetriesAfterExplicitStreamingError() async throws {
+    func testCancelledStreamDoesNotRetryAfterExplicitStreamingError() async throws {
         let retryCount = OSAllocatedUnfairLock(initialState: 0)
         let session = try await makeSession(
             client: FinishingASRStub(emitsError: true), retryCount: retryCount
@@ -135,10 +137,12 @@ final class RecordingCancellationTests: XCTestCase {
         await session.abortInjection()
         await session.stopRecording()
 
-        XCTAssertEqual(retryCount.withLock { $0 }, 1)
+        XCTAssertEqual(retryCount.withLock { $0 }, 0)
+        let canStart = await session.canStartRecording
+        XCTAssertTrue(canStart)
     }
 
-    func testCancelledEmptyStreamStillRetriesAfterUploadFailure() async throws {
+    func testCancelledStreamDoesNotRetryAfterUploadFailure() async throws {
         let retryCount = OSAllocatedUnfairLock(initialState: 0)
         let session = try await makeSession(
             client: FinishingASRStub(), retryCount: retryCount, uploadFailed: true
@@ -147,10 +151,12 @@ final class RecordingCancellationTests: XCTestCase {
         await session.abortInjection()
         await session.stopRecording()
 
-        XCTAssertEqual(retryCount.withLock { $0 }, 1)
+        XCTAssertEqual(retryCount.withLock { $0 }, 0)
+        let canStart = await session.canStartRecording
+        XCTAssertTrue(canStart)
     }
 
-    func testCancelledEmptyStreamStillRetriesIfAudioUploadDidNotDrain() async throws {
+    func testCancelledStreamDoesNotRetryIfAudioUploadDidNotDrain() async throws {
         let sender = Task<Void, Never> { try? await Task.sleep(for: .seconds(30)) }
         defer { sender.cancel() }
         let retryCount = OSAllocatedUnfairLock(initialState: 0)
@@ -161,7 +167,21 @@ final class RecordingCancellationTests: XCTestCase {
         await session.abortInjection()
         await session.stopRecording()
 
-        XCTAssertEqual(retryCount.withLock { $0 }, 1)
+        XCTAssertEqual(retryCount.withLock { $0 }, 0)
+        let canStart = await session.canStartRecording
+        XCTAssertTrue(canStart)
+    }
+
+    func testCancelledStreamDoesNotRetryWhenItNeverConnected() async throws {
+        let retryCount = OSAllocatedUnfairLock(initialState: 0)
+        let session = try await makeSession(client: FinishingASRStub(), retryCount: retryCount, connected: false)
+
+        await session.abortInjection()
+        await session.stopRecording()
+
+        XCTAssertEqual(retryCount.withLock { $0 }, 0)
+        let canStart = await session.canStartRecording
+        XCTAssertTrue(canStart)
     }
 
     func testCancelledBatchProviderStillRetriesWithoutStreamingText() async throws {
@@ -177,6 +197,198 @@ final class RecordingCancellationTests: XCTestCase {
         XCTAssertEqual(retryCount.withLock { $0 }, 1)
     }
 
+    // MARK: - Limit after Escape
+
+    func testTextArrivingWithinTheLimitIsKept() async throws {
+        for provider in [ASRProvider.volcano, .stepfun] {
+            let retryCount = OSAllocatedUnfairLock(initialState: 0)
+            let client = FinishingASRStub(finalText: "late speech", finalDelay: .milliseconds(2600))
+            let session = try await makeSession(client: client, retryCount: retryCount, provider: provider)
+
+            await session.abortInjection()
+            await session.stopRecording()
+
+            let text = await session.stoppedTextForTesting()
+            XCTAssertEqual(text, "late speech", "\(provider)")
+            XCTAssertEqual(retryCount.withLock { $0 }, 0)
+        }
+    }
+
+    /// Neither a quiet server, one that keeps sending text, nor an end packet
+    /// that is stuck may hold a cancelled recording any longer.
+    func testWaitingEndsAfterTheLimitWithTheTextSoFar() async throws {
+        let clients: [(ASRProvider, FinishingASRStub)] = [
+            (.volcano, FinishingASRStub()),
+            (.stepfun, FinishingASRStub()),
+            (.volcano, FinishingASRStub(partialEvery: .milliseconds(400))),
+            (.volcano, FinishingASRStub(endAudioHangs: true)),
+        ]
+        try await inParallel(Array(clients.enumerated())) { index, item in
+            let (provider, client) = item
+            let retryCount = OSAllocatedUnfairLock(initialState: 0)
+            let session = try await self.makeSession(
+                client: client, retryCount: retryCount, provider: provider, retryResult: "retried"
+            )
+            await session.ingestASREventForTesting(.transcript(Self.partial("text so far")))
+
+            let start = ContinuousClock.now
+            await session.abortInjection()
+            await session.stopRecording()
+
+            self.assertEndedAtLimit(since: start, "case \(index)")
+            let text = await session.stoppedTextForTesting()
+            XCTAssertEqual(text, "text so far", "case \(index)")
+            XCTAssertEqual(retryCount.withLock { $0 }, 0, "case \(index)")
+        }
+    }
+
+    func testShortRecordingWithoutTextEndsAtTheLimitToo() async throws {
+        let retryCount = OSAllocatedUnfairLock(initialState: 0)
+        let session = try await makeSession(
+            client: FinishingASRStub(endAudioHangs: true), retryCount: retryCount, provider: .volcano
+        )
+        // `.ready` restarts the recording clock, which makes it a short recording.
+        await session.ingestASREventForTesting(.ready)
+
+        let start = ContinuousClock.now
+        await session.abortInjection()
+        await session.stopRecording()
+
+        XCTAssertLessThan(ContinuousClock.now - start, .milliseconds(3700))
+        XCTAssertEqual(retryCount.withLock { $0 }, 0)
+        let canStart = await session.canStartRecording
+        XCTAssertTrue(canStart)
+    }
+
+    /// The limit counts from the key press, and pressing again does not extend it.
+    func testEscapeWhileAlreadyWaitingStartsTheLimit() async throws {
+        let retryCount = OSAllocatedUnfairLock(initialState: 0)
+        let session = try await makeSession(client: FinishingASRStub(), retryCount: retryCount, provider: .volcano)
+        await session.ingestASREventForTesting(.transcript(Self.partial("text so far")))
+        let stopTask = Task { await session.stopRecording() }
+        try await Task.sleep(for: .milliseconds(1500))
+
+        let start = ContinuousClock.now
+        await session.abortInjection()
+        try await Task.sleep(for: .seconds(1))
+        await session.abortInjection()
+        await stopTask.value
+
+        assertEndedAtLimit(since: start)
+        let text = await session.stoppedTextForTesting()
+        XCTAssertEqual(text, "text so far")
+        XCTAssertEqual(retryCount.withLock { $0 }, 0)
+    }
+
+    func testEscapeDuringARetryWaitsNoLongerThanTheLimit() async throws {
+        for (retryTime, expected) in [(Duration.seconds(30), "text so far"), (.milliseconds(1500), "retried")] {
+            let retryCount = OSAllocatedUnfairLock(initialState: 0)
+            let retryStarted = expectation(description: "retry started")
+            let session = try await makeSession(
+                client: FinishingASRStub(emitsError: true), retryCount: retryCount,
+                retryResult: "retried", retryTime: retryTime, onRetry: { retryStarted.fulfill() }
+            )
+            await session.ingestASREventForTesting(.transcript(Self.partial("text so far")))
+            let stopTask = Task { await session.stopRecording() }
+            await fulfillment(of: [retryStarted], timeout: 5)
+
+            let start = ContinuousClock.now
+            await session.abortInjection()
+            await stopTask.value
+
+            XCTAssertLessThan(ContinuousClock.now - start, .milliseconds(3700))
+            let text = await session.stoppedTextForTesting()
+            XCTAssertEqual(text, expected)
+        }
+    }
+
+    func testNewRecordingStartsRightAfterACancelledOne() async throws {
+        let cases = ClipboardOutputPolicy.allCases.flatMap { [($0, true), ($0, false)] }
+        try await inParallel(cases) { policy, hasText in
+            let session = try await self.makeSession(
+                client: FinishingASRStub(), retryCount: OSAllocatedUnfairLock(initialState: 0), provider: .volcano,
+                policy: policy, retryResult: "retried", retryTime: .seconds(5), audioEngine: MockAudioCaptureEngine()
+            )
+            if hasText { await session.ingestASREventForTesting(.transcript(Self.partial("text so far"))) }
+            await session.abortInjection()
+            let stopTask = Task { await session.stopRecording() }
+            try await Task.sleep(for: .milliseconds(100))
+
+            // As the app does when a shortcut is pressed.
+            let ready = await session.awaitIdle()
+            XCTAssertTrue(ready, "\(policy) hasText=\(hasText)")
+            await session.setInjectedASRClientForTesting(FinishingASRStub())
+            await session.startRecording(mode: .direct)
+            let state = await session.state
+            XCTAssertEqual(state, .recording, "\(policy) hasText=\(hasText)")
+
+            // Nothing left over from the cancelled recording may end the new one.
+            await stopTask.value
+            try await Task.sleep(for: .milliseconds(300))
+            let later = await session.state
+            XCTAssertEqual(later, .recording)
+            await session.cancelRecording()
+        }
+    }
+
+    /// With these settings the bar is hidden right away. A partial result would
+    /// make the hotkey busy again.
+    func testHiddenCancellationKeepsTheTextAndStaysQuiet() async throws {
+        for policy in [ClipboardOutputPolicy.cancelRawTranscript, .neverCopy] {
+            let retryCount = OSAllocatedUnfairLock(initialState: 0)
+            let shown = OSAllocatedUnfairLock(initialState: [String]())
+            let session = try await makeSession(
+                client: FinishingASRStub(), retryCount: retryCount, provider: .volcano, policy: policy
+            )
+            await session.ingestASREventForTesting(.transcript(Self.partial("text so far")))
+            await session.setOnASREvent { event in
+                if case .processingResult(let text) = event { shown.withLock { $0.append(text) } }
+            }
+            let hidden = await session.cancellationHidesProcessingUI()
+            XCTAssertTrue(hidden)
+
+            await session.abortInjection()
+            await session.stopRecording()
+
+            let text = await session.stoppedTextForTesting()
+            XCTAssertEqual(text, "text so far")
+            XCTAssertEqual(shown.withLock { $0 }, [])
+            XCTAssertEqual(retryCount.withLock { $0 }, 0)
+        }
+    }
+
+    /// Its only result comes from this one upload.
+    func testBatchProviderIsNotLimited() async throws {
+        let retryCount = OSAllocatedUnfairLock(initialState: 0)
+        let client = FinishingASRStub(finalText: "uploaded speech", finalDelay: .milliseconds(3800))
+        let session = try await makeSession(client: client, retryCount: retryCount, recognitionMode: .batch)
+
+        await session.abortInjection()
+        await session.stopRecording()
+
+        let text = await session.stoppedTextForTesting()
+        XCTAssertEqual(text, "uploaded speech")
+    }
+
+    private func inParallel<Item>(
+        _ items: [Item], _ body: @escaping @Sendable (Item) async throws -> Void
+    ) async throws {
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for item in items { group.addTask { try await body(item) } }
+            try await group.waitForAll()
+        }
+    }
+
+    private func assertEndedAtLimit(since start: ContinuousClock.Instant, _ message: String = "") {
+        let elapsed = ContinuousClock.now - start
+        XCTAssertGreaterThan(elapsed, .milliseconds(2900), message)
+        XCTAssertLessThan(elapsed, .milliseconds(3700), message)
+    }
+
+    private static func partial(_ text: String) -> RecognitionTranscript {
+        RecognitionTranscript(confirmedSegments: [], partialText: text, authoritativeText: "", isFinal: false)
+    }
+
     private func makeSession(
         client: FinishingASRStub,
         retryCount: OSAllocatedUnfairLock<Int>,
@@ -185,18 +397,24 @@ final class RecordingCancellationTests: XCTestCase {
         policy: ClipboardOutputPolicy = .cancelProcessed,
         uploadFailed: Bool = false,
         audioSender: Task<Void, Never>? = nil,
-        retryResult: String? = nil
+        connected: Bool = true,
+        retryResult: String? = nil,
+        retryTime: Duration = .zero,
+        onRetry: @escaping @Sendable () -> Void = {},
+        audioEngine: MockAudioCaptureEngine? = nil
     ) async throws -> RecognitionSession {
-        let config = try XCTUnwrap(StepFunASRConfig(credentials: [
-            "apiKey": "test-not-used",
-            "recognitionMode": recognitionMode.rawValue,
-        ]))
-        let session = RecognitionSession()
+        let credentials = ["apiKey": "test-not-used", "recognitionMode": recognitionMode.rawValue]
+        let config: any ASRProviderConfig = provider == .volcano
+            ? try XCTUnwrap(VolcanoASRConfig(credentials: credentials))
+            : try XCTUnwrap(StepFunASRConfig(credentials: credentials))
+        let session = audioEngine.map { RecognitionSession(audioEngine: $0) } ?? RecognitionSession()
         await session.prepareRecordingStopForTesting(
             client: client, config: config, provider: provider, policy: policy,
-            uploadFailed: uploadFailed, audioSender: audioSender
+            uploadFailed: uploadFailed, audioSender: audioSender, connected: connected
         ) {
             retryCount.withLock { $0 += 1 }
+            onRetry()
+            try? await Task.sleep(for: retryTime)
             return retryResult
         }
         return session
@@ -213,6 +431,8 @@ private actor FinishingASRStub: SpeechRecognizer {
     private let emitsError: Bool
     private let finalText: String?
     private let finalDelay: Duration
+    private let endAudioHangs: Bool
+    private let partialEvery: Duration?
     private let onEndAudio: @Sendable () -> Void
     private var finalTask: Task<Void, Never>?
     private(set) var disconnectCount = 0
@@ -222,6 +442,8 @@ private actor FinishingASRStub: SpeechRecognizer {
         emitsError: Bool = false,
         finalText: String? = nil,
         finalDelay: Duration = .zero,
+        endAudioHangs: Bool = false,
+        partialEvery: Duration? = nil,
         onEndAudio: @escaping @Sendable () -> Void = {}
     ) {
         (stream, continuation) = AsyncStream.makeStream()
@@ -229,6 +451,8 @@ private actor FinishingASRStub: SpeechRecognizer {
         self.emitsError = emitsError
         self.finalText = finalText
         self.finalDelay = finalDelay
+        self.endAudioHangs = endAudioHangs
+        self.partialEvery = partialEvery
         self.onEndAudio = onEndAudio
     }
 
@@ -238,6 +462,18 @@ private actor FinishingASRStub: SpeechRecognizer {
     func endAudio() async throws {
         onEndAudio()
         if endAudioFails { throw StubError.transportFailure }
+        if endAudioHangs { try? await Task.sleep(for: .seconds(20)) }
+        if let partialEvery {
+            let continuation = continuation
+            finalTask = Task {
+                while !Task.isCancelled {
+                    continuation.yield(.transcript(RecognitionTranscript(
+                        confirmedSegments: [], partialText: "text so far", authoritativeText: "", isFinal: false
+                    )))
+                    try? await Task.sleep(for: partialEvery)
+                }
+            }
+        }
         if emitsError {
             continuation.yield(.error(StubError.transportFailure))
             continuation.finish()
