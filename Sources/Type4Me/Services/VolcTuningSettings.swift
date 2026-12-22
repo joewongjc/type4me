@@ -2,8 +2,8 @@ import Foundation
 
 /// Request parameters and stop-flow handling for one Volcano streaming session.
 ///
-/// The defaults are the "accurate" preset: the endpointing that shipped before
-/// presets existed, plus CJK-aware sentence joining.
+/// The defaults are the endpointing that shipped before presets existed, plus
+/// CJK-aware sentence joining. Other streaming providers use them as they are.
 struct VolcTuningSettings: Codable, Sendable, Equatable {
 
     // MARK: Server request (sent in full_client_request)
@@ -48,15 +48,20 @@ struct VolcTuningSettings: Codable, Sendable, Equatable {
     /// When the final wait times out: `true` commits the current text at once,
     /// `false` keeps draining the stream for up to 5 s (shipped behavior).
     var commitOnFinalTimeout: Bool = false
-    /// Short recordings (< 5 s) with no text yet wait this long for any text
-    /// before being treated as silence.
+    /// Short recordings (< 5 s) with no text yet send the end packet and wait
+    /// this long for any text before being treated as silence. The wait ends
+    /// early when the server closes the stream.
     var shortRecordingFirstTextWaitMs: Int = 1000
     /// Size of each audio packet sent while recording.
     var audioChunkMs: Int = 200
 
     /// Waits for about 3 s of silence before closing a sentence, so a thinking
     /// pause stays inside one sentence and is punctuated as a whole.
-    static let accurate = VolcTuningSettings()
+    static let accurate: VolcTuningSettings = {
+        var settings = VolcTuningSettings()
+        settings.shortRecordingFirstTextWaitMs = 3000
+        return settings
+    }()
 
     /// Lets the server close sentences after its default 0.8 s of silence, for a
     /// faster release at the cost of extra full stops at pauses. Stop returns as
@@ -73,6 +78,7 @@ struct VolcTuningSettings: Codable, Sendable, Equatable {
         settings.contextHistoryLength = 50
         settings.finalWaitMs = 7000
         settings.commitOnFinalTimeout = true
+        settings.shortRecordingFirstTextWaitMs = 3000
         return settings
     }()
 
@@ -260,9 +266,9 @@ enum VolcTuningStorage {
     }
 
     /// Settings that apply to the session about to start: the selected preset
-    /// for Volcano, the accurate defaults for every other provider.
+    /// for Volcano, the defaults for every other provider.
     static func effective(for provider: ASRProvider) -> VolcTuningSettings {
-        provider == .volcano ? load() : .accurate
+        provider == .volcano ? load() : VolcTuningSettings()
     }
 }
 

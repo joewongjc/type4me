@@ -125,6 +125,7 @@ final class VolcTuningSettingsTests: XCTestCase {
         XCTAssertTrue(VolcTuningSettings.accurate.cjkAwareJoin)
         XCTAssertEqual(VolcTuningSettings.accurate.finalWaitMs, 2000)
         XCTAssertFalse(VolcTuningSettings.accurate.commitOnFinalTimeout)
+        XCTAssertEqual(VolcTuningSettings.accurate.shortRecordingFirstTextWaitMs, 3000)
     }
 
     func testFastPresetLetsServerEndpoint() throws {
@@ -135,6 +136,7 @@ final class VolcTuningSettingsTests: XCTestCase {
         XCTAssertTrue(VolcTuningSettings.fast.cjkAwareJoin)
         XCTAssertEqual(VolcTuningSettings.fast.finalWaitMs, 7000)
         XCTAssertTrue(VolcTuningSettings.fast.commitOnFinalTimeout)
+        XCTAssertEqual(VolcTuningSettings.fast.shortRecordingFirstTextWaitMs, 3000)
     }
 
     func testProfileEffectiveSettings() {

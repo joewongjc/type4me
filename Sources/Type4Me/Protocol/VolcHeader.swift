@@ -109,6 +109,11 @@ enum VolcProtocolError: Error, Sendable {
     case serverError(code: Int?, message: String?)
 }
 
+extension VolcProtocolError {
+    /// Documented as 空音频 (empty audio).
+    static let emptyAudioCode = 45000002
+}
+
 extension VolcProtocolError: LocalizedError {
     /// The session surfaces errors through `LocalizedError`, so a server error
     /// without this conformance reaches the user as Foundation's generic

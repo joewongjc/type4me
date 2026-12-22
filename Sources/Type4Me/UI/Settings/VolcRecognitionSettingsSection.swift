@@ -327,8 +327,8 @@ struct VolcRecognitionSettingsSection: View, SettingsCardHelpers {
             millisecondsSliderRow(
                 L("短录音首字等待", "Short Recording First-Text Wait"),
                 subtitle: L(
-                    "录音不足 5 秒且还没有任何识别文本时的等待上限，超时后视为没有语音。",
-                    "For recordings under 5 s with no text yet, the wait limit before treating the recording as silent."
+                    "录音不足 5 秒且还没有任何识别文本时，发送结束包后的等待上限，超时后视为没有语音。服务端提前结束时不再等待。",
+                    "For recordings under 5 s with no text yet, the wait limit after the end packet before treating the recording as silent. Ends early if the server finishes first."
                 ),
                 milliseconds: customBinding(\.shortRecordingFirstTextWaitMs),
                 range: VolcTuningSettings.shortRecordingWaitRange
