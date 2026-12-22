@@ -43,14 +43,14 @@ final class VolcLateFinalStopTests: XCTestCase {
     }
 
     /// After the server has closed the stream no final can arrive.
-    func testServerInitiatedStopKeepsTheThreeSecondLimit() async throws {
+    func testServerInitiatedStopDoesNotWait() async throws {
         let (session, _) = try await makeSession(finalAfter: nil)
         let start = ContinuousClock.now
         await session.ingestASREventForTesting(.completed)
         while await session.stoppedTextForTesting() == nil, ContinuousClock.now - start < .seconds(9) {
             try await Task.sleep(for: .milliseconds(50))
         }
-        XCTAssertLessThan(ContinuousClock.now - start, .milliseconds(4500))
+        XCTAssertLessThan(ContinuousClock.now - start, .milliseconds(1500))
         let text = await session.stoppedTextForTesting()
         XCTAssertEqual(text, "前半段")
     }

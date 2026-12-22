@@ -490,6 +490,7 @@ actor RecognitionSession {
         recordingStartTime = Date().addingTimeInterval(-10)
         currentTranscript = .empty
         hasReceivedASRText = false
+        asrStreamCompleted = false
         self.speechDetected = speechDetected
         asrClient = client
         currentConfig = config
@@ -632,8 +633,6 @@ actor RecognitionSession {
     /// Keep evidence of speech even if a provider later clears its partial text.
     /// Audio levels alone cannot distinguish speech from background noise.
     private var hasReceivedASRText = false
-    /// The server closed the stream during recording, which triggered the stop.
-    private var serverEndedStream = false
     private var eventConsumptionTask: Task<Void, Never>?
     private var maxDurationTask: Task<Void, Never>?
     private var asrCleanupTask: Task<Void, Never>?
@@ -965,7 +964,7 @@ actor RecognitionSession {
     private var finalTranscriptCont: CheckedContinuation<String?, Never>?
     /// Continuation resumed when first non-empty streaming text arrives (for short-recording wait).
     private var firstStreamingTextCont: CheckedContinuation<Bool, Never>?
-    /// The ASR stream ended after a short recording's endAudio was sent.
+    /// The ASR stream of this recording ended; nothing more will arrive.
     private var asrStreamCompleted = false
 
     // MARK: - Toggle
@@ -1120,7 +1119,7 @@ actor RecognitionSession {
         let myGeneration = sessionGeneration
         state = .starting
         hasReceivedASRText = false
-        serverEndedStream = false
+        asrStreamCompleted = false
 
         let frontmostApplication = NSWorkspace.shared.frontmostApplication
         let isSelf = frontmostApplication?.bundleIdentifier == Bundle.main.bundleIdentifier
@@ -1999,7 +1998,6 @@ actor RecognitionSession {
                 // Phase 1. endAudio runs alongside the wait: some clients only
                 // return from it once they have a result.
                 DebugFileLogger.log("stop: short recording (\(String(format: "%.1f", duration))s) with no streaming text, sending endAudio and waiting for text")
-                asrStreamCompleted = false
                 let endAudioFailed = OSAllocatedUnfairLock(initialState: false)
                 let endAudioTask = asrClient.map { client in
                     Task {
@@ -2049,10 +2047,7 @@ actor RecognitionSession {
                 if let client = asrClient {
                     if gotText {
                         await endAudioTask?.value
-                        // The stream may already have ended while we were resuming.
-                        if !asrStreamCompleted {
-                            _ = await awaitFinalTranscript(timeout: .milliseconds(tuning.shortRecordingFinalWaitMs))
-                        }
+                        _ = await awaitFinalTranscript(timeout: .milliseconds(tuning.shortRecordingFinalWaitMs))
                     }
                     DebugFileLogger.log("stop: phase 2 done, streamCompleted=\(asrStreamCompleted) +\(ContinuousClock.now - stopT0)")
 
@@ -2108,9 +2103,9 @@ actor RecognitionSession {
             }
 
             // The wait ends as soon as the final arrives, so a long limit costs
-            // nothing on a healthy network. Keep it short when no complete final
-            // can come: audio was left unsent, or the server already hung up.
-            let finalWaitMs = audioUploadDrained && !serverEndedStream
+            // nothing on a healthy network. Keep it short when audio was left
+            // unsent, because the final cannot be complete then.
+            let finalWaitMs = audioUploadDrained
                 ? tuning.finalWaitMs
                 : min(tuning.finalWaitMs, VolcTuningSettings.hopelessFinalWaitMs)
             let finalArrived = providerIsStreaming
@@ -3251,6 +3246,9 @@ actor RecognitionSession {
         // recording become recoverable interruptions, not red error toasts.
         if case .error = event, state == .recording {
             // beginStreamRecovery surfaces the user-facing state.
+        } else if case .error(VolcASRError.connectionLost) = event {
+            // The stop flow retries the whole recording; an error toast here
+            // would end the floating bar's session before the text arrives.
         } else {
             onASREvent?(event)
         }
@@ -3321,7 +3319,6 @@ actor RecognitionSession {
                 } else if activeProvider != .grok {
                     NSLog("[Session] Server closed ASR while recording, initiating stop")
                     DebugFileLogger.log("server-initiated stop from recording state")
-                    serverEndedStream = true
                     Task {
                         await self.stopRecording()
                     }
@@ -4021,6 +4018,12 @@ actor RecognitionSession {
         if isTranscriptEffectivelyFinal {
             return currentTranscript.displayText
         }
+        // The stream can end before this wait starts, e.g. when the connection
+        // drops during release. Waiting would only run into the timeout.
+        if asrStreamCompleted {
+            let text = currentTranscript.displayText
+            return text.isEmpty ? nil : text
+        }
         return await withCheckedContinuation { continuation in
             self.finalTranscriptTimeoutTask?.cancel()
             self.finalTranscriptCont = continuation
@@ -4065,6 +4068,7 @@ actor RecognitionSession {
         let text = currentTranscript.composedText
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if !text.isEmpty { return true }
+        if asrStreamCompleted { return false }
         return await withCheckedContinuation { continuation in
             self.firstStreamingTextTimeoutTask?.cancel()
             self.firstStreamingTextCont = continuation

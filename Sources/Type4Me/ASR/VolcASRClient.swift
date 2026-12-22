@@ -4,12 +4,16 @@ import os
 enum VolcASRError: Error, LocalizedError {
     case unsupportedProvider
     case serverRejected(statusCode: Int, message: String?)
+    /// The connection dropped after the end packet, before the server finished.
+    case connectionLost
 
     var errorDescription: String? {
         switch self {
         case .unsupportedProvider: return L("火山引擎识别配置无效", "VolcASRClient requires VolcanoASRConfig")
         case .serverRejected(let code, let message):
             return message ?? L("HTTP \(code)", "HTTP \(code)")
+        case .connectionLost:
+            return L("识别完成前连接中断", "The connection was lost before recognition finished")
         }
     }
 
@@ -263,6 +267,7 @@ actor VolcASRClient: SpeechRecognizer {
         audioPacketCount = 0
         totalAudioBytes = 0
         didRequestEnd = false
+        receivedLastResponse = false
         sessionStartTime = ContinuousClock.now
         lastTranscriptTime = nil
         transcriptAccumulator = VolcTranscriptAccumulator(cjkAwareJoin: tuning.cjkAwareJoin)
@@ -400,6 +405,8 @@ actor VolcASRClient: SpeechRecognizer {
     private var audioPacketCount = 0
     private var totalAudioBytes = 0
     private var didRequestEnd = false
+    /// The server flagged a response as its last one.
+    private var receivedLastResponse = false
     private var lastTranscript: RecognitionTranscript = .empty
     private var lastTranscriptTime: ContinuousClock.Instant?
     private var sessionStartTime: ContinuousClock.Instant?
@@ -483,8 +490,17 @@ actor VolcASRClient: SpeechRecognizer {
             }
         case .failure(let error):
             NSLog("[ASR] Receive loop error: %@", String(describing: error))
-            if didRequestEnd {
+            // `receive` fails with the same error whether the server hung up or
+            // the network dropped. Only the former comes with a close frame.
+            DebugFileLogger.log(
+                "volc stream ended endSent=\(didRequestEnd) lastResponse=\(receivedLastResponse) "
+                    + "closeCode=\(task.closeCode.rawValue) error=\((error as NSError).domain) \((error as NSError).code)"
+            )
+            if didRequestEnd, receivedLastResponse || Self.isNormalClosure(task.closeCode) {
                 NSLog("[ASR] Treating as normal session end (sent %d packets)", audioPacketCount)
+            } else if didRequestEnd {
+                NSLog("[ASR] Connection lost before the server finished (sent %d packets)", audioPacketCount)
+                emitEvent(.error(VolcASRError.connectionLost))
             } else if audioPacketCount == 0 {
                 emitEvent(.error(error))
             } else {
@@ -494,6 +510,11 @@ actor VolcASRClient: SpeechRecognizer {
             emitEvent(.completed)
             finishReceiveLoop()
         }
+    }
+
+    /// `.invalid` means that no close frame arrived.
+    static func isNormalClosure(_ code: URLSessionWebSocketTask.CloseCode) -> Bool {
+        code == .normalClosure || code == .noStatusReceived
     }
 
     private func finishReceiveLoop() {
@@ -552,6 +573,7 @@ actor VolcASRClient: SpeechRecognizer {
 
             do {
                 let response = try VolcProtocol.decodeServerResponse(data)
+                if response.header.flags.marksLastMessage { receivedLastResponse = true }
                 let accumulation = transcriptAccumulator.apply(
                     result: response.result,
                     isFinal: response.header.flags.marksLastMessage

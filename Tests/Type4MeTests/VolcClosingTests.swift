@@ -27,6 +27,32 @@ final class VolcClosingTests: XCTestCase {
         XCTAssertNil(silence)
     }
 
+    /// `receive` fails with the same error as after a regular close.
+    func testDroppedConnectionReportsAnErrorBeforeCompleting() async throws {
+        let events = try await eventsAfterEndPacket(.cut)
+        XCTAssertEqual(events, ["把链接", "connectionLost", "completed"])
+    }
+
+    func testEitherSignalOfARegularEndingIsEnough() async throws {
+        let noCloseFrame = try await eventsAfterEndPacket(.lastResponseThenCut)
+        XCTAssertEqual(noCloseFrame, ["把链接", "把链接发给我。 (final)", "completed"])
+        let noFlag = try await eventsAfterEndPacket(.unflagged)
+        XCTAssertEqual(noFlag, ["把链接", "把链接发给我。", "completed"])
+    }
+
+    func testRetryThatIsCutOffFailsInsteadOfReturningHalfTheText() async throws {
+        let text = try await retry(.cut)
+        XCTAssertNil(text)
+    }
+
+    func testOnlyRegularCloseCodesCountAsNormal() {
+        XCTAssertTrue(VolcASRClient.isNormalClosure(.normalClosure))
+        XCTAssertTrue(VolcASRClient.isNormalClosure(.noStatusReceived))
+        for code in [URLSessionWebSocketTask.CloseCode.invalid, .abnormalClosure, .internalServerError, .goingAway] {
+            XCTAssertFalse(VolcASRClient.isNormalClosure(code))
+        }
+    }
+
     func testAnEmptyLastResponseKeepsEarlierText() {
         var accumulator = VolcTranscriptAccumulator(cjkAwareJoin: true)
         _ = accumulator.apply(
@@ -59,6 +85,7 @@ final class VolcClosingTests: XCTestCase {
             switch event {
             case .transcript(let transcript):
                 seen.append(transcript.displayText + (transcript.isFinal ? " (final)" : ""))
+            case .error(VolcASRError.connectionLost): seen.append("connectionLost")
             case .error(let error): seen.append("\(error)")
             case .completed: seen.append("completed")
             default: break
