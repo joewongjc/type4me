@@ -15,6 +15,7 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
     @State private var asrTestStatus: SettingsTestStatus = .idle
     @State private var testTask: Task<Void, Never>?
     @State private var didTestVolcanoModel1 = false
+    @State private var draftRegistration: SettingsDraftCoordinator.Registration?
 
     private var isDirty: Bool {
         asrCredentialValues != savedASRValues
@@ -351,7 +352,7 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
         }
         .onDisappear {
             testTask?.cancel()
-            draftCoordinator?.unregister(.asrCredentials)
+            draftCoordinator?.unregister(draftRegistration)
         }
         .onChange(of: provider) { _, newProvider in
             testTask?.cancel()
@@ -364,7 +365,7 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
     }
 
     private func registerDraftParticipant() {
-        draftCoordinator?.register(
+        draftRegistration = draftCoordinator?.register(
             .asrCredentials,
             isDirty: { isDirty },
             save: { saveCredentials() },

@@ -3,6 +3,9 @@ import Foundation
 
 @MainActor
 final class SettingsDraftCoordinator {
+    /// The settings window's.
+    static let shared = SettingsDraftCoordinator()
+
     enum ParticipantID: Hashable {
         case modes
         case asrCredentials
@@ -15,27 +18,44 @@ final class SettingsDraftCoordinator {
         let discard: () -> Void
     }
 
+    /// Returned by `register`, needed to unregister.
+    struct Registration: Equatable {
+        fileprivate let id: ParticipantID
+        fileprivate let number: Int
+    }
+
     private var participants: [ParticipantID: Participant] = [:]
+    private var numbers: [ParticipantID: Int] = [:]
+    private var lastNumber = 0
 
     var hasUnsavedChanges: Bool {
         participants.values.contains { $0.isDirty() }
     }
 
+    @discardableResult
     func register(
         _ id: ParticipantID,
         isDirty: @escaping () -> Bool,
         save: @escaping () -> Bool,
         discard: @escaping () -> Void
-    ) {
+    ) -> Registration {
         participants[id] = Participant(
             isDirty: isDirty,
             save: save,
             discard: discard
         )
+        lastNumber += 1
+        numbers[id] = lastNumber
+        return Registration(id: id, number: lastNumber)
     }
 
-    func unregister(_ id: ParticipantID) {
-        participants.removeValue(forKey: id)
+    /// Does nothing if someone else has registered since. When SwiftUI replaces a
+    /// page by another of the same kind, the new one appears before the old one
+    /// disappears.
+    func unregister(_ registration: Registration?) {
+        guard let registration, numbers[registration.id] == registration.number else { return }
+        participants[registration.id] = nil
+        numbers[registration.id] = nil
     }
 
     @discardableResult

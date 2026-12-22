@@ -126,6 +126,17 @@ enum RecordingStartSource: String {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
 
+    override init() {
+        super.init()
+        appUpdater.isBusy = { [weak self] in
+            guard let self else { return false }
+            return self.isTakingInput || !self.askAnythingCoordinator.canStartNewConversation
+                || SettingsDraftCoordinator.shared.hasUnsavedChanges
+                // The app cannot quit while a sheet is open.
+                || NSApp.modalWindow != nil || NSApp.windows.contains { $0.attachedSheet != nil }
+        }
+    }
+
     let appState = AppState()
     let appUpdater = AppUpdater()
     let permissionGuideModel = PermissionGuideModel()
@@ -429,6 +440,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Start periodic update checking
         UpdateChecker.shared.startPeriodicChecking(appState: appState)
         LLMPricingSyncService.shared.start()
+        appUpdater.onInstallFailure = { [weak self] in
+            self?.navigationModel.selectedTab = .about
+            self?.presentSettings()
+        }
         appUpdater.checkPostUpdateStatus()
 
         // Reconcile current mode against the active provider before hotkeys are registered.
@@ -1914,13 +1929,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             appState: appState,
             askAnythingStore: askAnythingStore,
             isBusy: { [weak self] in
-                guard let self else { return true }
-                return ![.hidden, .done, .error].contains(self.appState.barPhase) || self.isEditingManualInput
+                self?.isTakingInput ?? true
             }
         ))
     }
 
+    /// A dictation is being recorded, processed or edited.
+    private var isTakingInput: Bool {
+        ![.hidden, .done, .error].contains(appState.barPhase) || isEditingManualInput
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        appUpdater.appWillTerminate()
         SyncController.shared.stop()
         hotkeyManager.stop()
         inputDeviceChangeObservers.forEach(NotificationCenter.default.removeObserver)

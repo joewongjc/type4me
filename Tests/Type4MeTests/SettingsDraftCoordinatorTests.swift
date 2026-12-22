@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Type4Me
 
@@ -50,7 +51,7 @@ final class SettingsDraftCoordinatorTests: XCTestCase {
         let coordinator = SettingsDraftCoordinator()
         var dirty = true
         var discardCount = 0
-        coordinator.register(
+        let registration = coordinator.register(
             .modes,
             isDirty: { dirty },
             save: { true },
@@ -64,7 +65,7 @@ final class SettingsDraftCoordinatorTests: XCTestCase {
 
         XCTAssertEqual(discardCount, 1)
         XCTAssertFalse(coordinator.hasUnsavedChanges)
-        coordinator.unregister(.modes)
+        coordinator.unregister(registration)
         XCTAssertTrue(coordinator.saveAll())
     }
 
@@ -97,5 +98,80 @@ final class SettingsDraftCoordinatorTests: XCTestCase {
         XCTAssertTrue(coordinator.hasUnsavedChanges)
         XCTAssertTrue(coordinator.saveAll())
         XCTAssertEqual(savedProvider, "gemini", "Re-registering participant must override the previous save closure")
+    }
+
+    func testUnregisteringAReplacedParticipantKeepsTheNewOne() {
+        let coordinator = SettingsDraftCoordinator()
+        let old = coordinator.register(.asrCredentials, isDirty: { false }, save: { true }, discard: {})
+        let new = coordinator.register(.asrCredentials, isDirty: { true }, save: { true }, discard: {})
+
+        coordinator.unregister(old)
+        XCTAssertTrue(coordinator.hasUnsavedChanges)
+        coordinator.unregister(nil)
+        XCTAssertTrue(coordinator.hasUnsavedChanges)
+        coordinator.unregister(new)
+        XCTAssertFalse(coordinator.hasUnsavedChanges)
+    }
+
+    /// The same with the order in which SwiftUI really calls the pages.
+    func testUnsavedChangesAreKnownAfterSwitchingProviders() {
+        let coordinator = SettingsDraftCoordinator()
+        let host = NSHostingView(rootView: Page(coordinator: coordinator, provider: 1).id(1))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 50, height: 50), styleMask: [], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        for provider in 1...4 {
+            host.rootView = Page(coordinator: coordinator, provider: provider).id(provider)
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            XCTAssertTrue(coordinator.hasUnsavedChanges, "on page \(provider)")
+        }
+        XCTAssertFalse(window.isVisible)
+    }
+
+    /// Registers like the provider pages.
+    private struct Page: View {
+        let coordinator: SettingsDraftCoordinator
+        let provider: Int
+        @State private var registration: SettingsDraftCoordinator.Registration?
+
+        var body: some View {
+            Text("\(provider)")
+                .onAppear {
+                    registration = coordinator.register(.asrCredentials, isDirty: { true }, save: { true }, discard: {})
+                }
+                .onDisappear { coordinator.unregister(registration) }
+        }
+    }
+
+    // MARK: - Quitting for an update
+
+    func testTheAppIsBusyForAnUpdateWithUnsavedSettingsOrAnOpenSheet() {
+        _ = NSApplication.shared
+        let app = AppDelegate()
+        XCTAssertFalse(app.appUpdater.isBusy())
+
+        var dirty = true
+        let registration = SettingsDraftCoordinator.shared.register(.modes, isDirty: { dirty }, save: { true }, discard: {})
+        defer { SettingsDraftCoordinator.shared.unregister(registration) }
+        XCTAssertTrue(app.appUpdater.isBusy())
+        dirty = false
+        XCTAssertFalse(app.appUpdater.isBusy())
+
+        // Never shown.
+        let window = WindowWithSheet(contentRect: .init(x: 0, y: 0, width: 50, height: 50), styleMask: [], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.fakeSheet = NSWindow()
+        XCTAssertTrue(app.appUpdater.isBusy())
+        window.fakeSheet = nil
+        XCTAssertFalse(app.appUpdater.isBusy())
+
+        app.appState.barPhase = .recording
+        XCTAssertTrue(app.appUpdater.isBusy())
+    }
+
+    private final class WindowWithSheet: NSWindow {
+        var fakeSheet: NSWindow?
+        override var attachedSheet: NSWindow? { fakeSheet }
     }
 }
