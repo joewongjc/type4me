@@ -57,6 +57,13 @@ final class LLMProviderModelOptionsTests: XCTestCase {
         XCTAssertEqual(LLMProvider.mimo.defaultBaseURL, "https://api.xiaomimimo.com/v1")
         XCTAssertEqual(LLMProvider.mimo.thinkingDisableField(for: "mimo-v2.6-pro"), .thinking)
 
+        XCTAssertTrue(LLMProvider.azure.optionValues.isEmpty)
+        XCTAssertEqual(LLMProvider.azure.defaultBaseURL, "")
+        XCTAssertNil(LLMProvider.azure.thinkingDisableField(for: "any-deployment"))
+        XCTAssertTrue(LLMProvider.azure.requiresAPIKey)
+        XCTAssertTrue(LLMProvider.azure.isOpenAICompatible)
+        XCTAssertFalse(LLMProvider.azure.isLocal)
+
         XCTAssertTrue(LLMProvider.magpie.optionValues.isEmpty)
         XCTAssertEqual(LLMProvider.magpie.defaultBaseURL, "http://127.0.0.1:3425/v1")
         XCTAssertEqual(LLMProvider.magpie.thinkingDisableField(for: "any"), .lowestReasoningEffort)

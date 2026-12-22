@@ -416,7 +416,7 @@ struct LLMProviderDetailView: View, SettingsCardHelpers {
                 get: { llmCredentialValues[field.key] ?? "" },
                 set: { llmCredentialValues[field.key] = $0 }
             )
-            settingsOptionRow(field.label, controlWidth: SettingsControlWidth.input) {
+            settingsOptionRow(field.label, subtitle: field.hint, controlWidth: SettingsControlWidth.input) {
                 VStack(alignment: .trailing, spacing: 8) {
                     HStack(spacing: 6) {
                         if isFetchingModels {
@@ -468,7 +468,7 @@ struct LLMProviderDetailView: View, SettingsCardHelpers {
                 get: { llmCredentialValues[field.key] ?? "" },
                 set: { llmCredentialValues[field.key] = $0 }
             )
-            settingsOptionRow(field.label, controlWidth: SettingsControlWidth.input) {
+            settingsOptionRow(field.label, subtitle: field.hint, controlWidth: SettingsControlWidth.input) {
                 VStack(alignment: .trailing, spacing: 8) {
                     HStack(spacing: 6) {
                         if field.key == "model", provider.isOpenAICompatible {
@@ -527,7 +527,7 @@ struct LLMProviderDetailView: View, SettingsCardHelpers {
                     llmCredentialValues[field.key] = $0
                 }
             )
-            settingsField(field.label, text: binding, prompt: field.placeholder)
+            settingsField(field.label, subtitle: field.hint, text: binding, prompt: field.placeholder)
         }
     }
 

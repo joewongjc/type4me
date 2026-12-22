@@ -18,6 +18,7 @@ enum LLMProvider: String, CaseIterable, Codable, Sendable {
     case codexCLI
     case ollama
     case magpie
+    case azure
     case custom
 
     var displayName: String {
@@ -37,6 +38,7 @@ enum LLMProvider: String, CaseIterable, Codable, Sendable {
         case .codexCLI:    return L("Codex CLI（本地账号）", "Codex CLI (Local Account)")
         case .ollama:      return L("Ollama (本地模型)", "Ollama (Local)")
         case .magpie:      return L("Magpie（本机模型网关）", "Magpie (Local Gateway)")
+        case .azure:       return L("Azure (Microsoft)", "Azure (Microsoft)")
         case .custom:      return L("自定义 (OpenAI 兼容)", "Custom (OpenAI Compatible)")
         }
     }
@@ -58,6 +60,9 @@ enum LLMProvider: String, CaseIterable, Codable, Sendable {
         case .codexCLI:    return ""
         case .ollama:      return "http://localhost:11434/v1"
         case .magpie:      return "http://127.0.0.1:3425/v1"
+        // The resource name differs per user, so there is no usable default;
+        // the settings field shows the expected shape as a placeholder.
+        case .azure:       return ""
         case .custom:      return ""
         }
     }
@@ -165,7 +170,9 @@ enum LLMProvider: String, CaseIterable, Codable, Sendable {
                 FieldOption(value: "gpt-6-astra", label: "GPT-6 Astra"),
                 FieldOption(value: "gpt-5.6-luna", label: "GPT-5.6 Luna"),
             ]
-        case .openrouter, .ollama, .magpie, .custom:
+        // Azure model names are user-chosen deployment names, so there is
+        // nothing meaningful to suggest; the field is free-form.
+        case .openrouter, .ollama, .magpie, .azure, .custom:
             return []
         }
     }
@@ -234,6 +241,12 @@ enum LLMProvider: String, CaseIterable, Codable, Sendable {
         case .magpie:
             // reasoning_effort: <lowest level supported by model>
             return .lowestReasoningEffort
+        case .azure, .custom:
+            // The deployment behind the name is unknown here, and sending
+            // reasoning_effort: "none" to a non-reasoning deployment can fail
+            // the request. The user picks a level (including "none") in the
+            // Reasoning Effort field instead, like Custom.
+            return nil
         default:
             // Gemini: OpenAI-compat layer can't turn thinking off on 3.x models
             // MiniMax: API doesn't support disabling reasoning (use needsReasoningSplit instead)

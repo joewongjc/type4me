@@ -232,6 +232,7 @@ enum ModelSettingsHelpers {
         case .codexCLI:    return "terminal.fill"
         case .ollama:      return "server.rack"
         case .magpie:      return "terminal.fill"
+        case .azure:       return "square.grid.2x2.fill"
         case .custom:      return "gearshape.fill"
         }
     }

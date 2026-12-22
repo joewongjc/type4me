@@ -472,8 +472,9 @@ final class DoubaoChatClientTests: XCTestCase {
         XCTAssertNil(body["reasoning_effort"])
     }
 
-    func testReasoningEffortSettingIsOnlyOfferedForCustomProvider() throws {
+    func testReasoningEffortSettingIsOnlyOfferedForCustomAndAzureProviders() throws {
         XCTAssertTrue(OpenAICompatibleLLMConfig<CustomLLMTag>.credentialFields.contains { $0.key == "reasoningEffort" })
+        XCTAssertTrue(OpenAICompatibleLLMConfig<AzureLLMTag>.credentialFields.contains { $0.key == "reasoningEffort" })
         XCTAssertFalse(OpenAICompatibleLLMConfig<OpenAILLMTag>.credentialFields.contains { $0.key == "reasoningEffort" })
 
         let saved = try XCTUnwrap(OpenAICompatibleLLMConfig<CustomLLMTag>(credentials: [
@@ -511,6 +512,33 @@ final class DoubaoChatClientTests: XCTestCase {
         }
     }
 
+    func testAzureProviderSurfacesServerErrorMessage() async throws {
+        MockStreamProtocol.setHandler { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil,
+                                           headerFields: ["Content-Type": "application/json"])!
+            return (response, Data(#"{"error":{"message":"The API deployment for this resource does not exist."}}"#.utf8))
+        }
+        defer { MockStreamProtocol.clearHandler() }
+
+        let client = DoubaoChatClient(provider: .azure, customSession: makeMockSession())
+        let config = try XCTUnwrap(OpenAICompatibleLLMConfig<AzureLLMTag>(credentials: [
+            "apiKey": "test",
+            "model": "my-deployment",
+            "baseURL": "https://my-resource.openai.azure.com/openai/v1",
+        ])).toLLMConfig()
+        do {
+            _ = try await client.process(
+                text: "hi", prompt: "{text}", config: config, inputBoundary: .inline
+            )
+            XCTFail("Should have thrown")
+        } catch let LLMError.requestFailedWithDetail(code, detail) {
+            XCTAssertEqual(code, 404)
+            XCTAssertEqual(detail, "The API deployment for this resource does not exist.")
+        } catch {
+            XCTFail("Expected .requestFailedWithDetail, got: \(error)")
+        }
+    }
+
     func testCustomProviderKeepsAPIKeyHintOn401() async throws {
         MockStreamProtocol.setHandler { request in
             let response = HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!
@@ -542,5 +570,86 @@ final class DoubaoChatClientTests: XCTestCase {
         let detail = DoubaoChatClient.serverErrorDetail(from: #"{"error":{"message":"\#(long)"}}"#)
         XCTAssertEqual(detail?.count, 201)
         XCTAssertEqual(detail?.hasSuffix("…"), true)
+    }
+
+    func testCustomBaseURLTrailingSlashesAreStripped() throws {
+        for raw in [
+            "https://example.openai.azure.com/openai/v1/",
+            "https://example.openai.azure.com/openai/v1//",
+            "  https://example.openai.azure.com/openai/v1/  ",
+        ] {
+            let config = try XCTUnwrap(OpenAICompatibleLLMConfig<CustomLLMTag>(credentials: [
+                "apiKey": "test",
+                "model": "gpt-5-mini",
+                "baseURL": raw,
+            ]))
+            XCTAssertEqual(config.baseURL, "https://example.openai.azure.com/openai/v1")
+            XCTAssertEqual(
+                config.toLLMConfig().baseURL + "/chat/completions",
+                "https://example.openai.azure.com/openai/v1/chat/completions"
+            )
+        }
+    }
+
+    func testCustomBaseURLWithoutTrailingSlashIsUnchanged() throws {
+        let config = try XCTUnwrap(OpenAICompatibleLLMConfig<CustomLLMTag>(credentials: [
+            "apiKey": "test",
+            "model": "gpt-5-mini",
+            "baseURL": "https://gateway.example.com/v1",
+        ]))
+        XCTAssertEqual(config.baseURL, "https://gateway.example.com/v1")
+    }
+
+    func testAzureConfigBuildsFromCredentialsAndKeepsReasoningEffort() throws {
+        let config = try XCTUnwrap(OpenAICompatibleLLMConfig<AzureLLMTag>(credentials: [
+            "apiKey": "test",
+            "model": "my-deployment",
+            "baseURL": "https://my-resource.openai.azure.com/openai/v1",
+            "reasoningEffort": "low",
+        ]))
+        XCTAssertEqual(config.model, "my-deployment")
+        XCTAssertEqual(config.baseURL, "https://my-resource.openai.azure.com/openai/v1")
+        XCTAssertEqual(config.reasoningEffort, "low")
+        XCTAssertEqual(config.toLLMConfig().reasoningEffort, "low")
+        XCTAssertEqual(config.toCredentials()["reasoningEffort"], "low")
+        XCTAssertEqual(OpenAICompatibleLLMConfig<AzureLLMTag>.provider, .azure)
+    }
+
+    func testAzureConfigRequiresDeploymentNameAndBaseURL() {
+        // Azure routes by deployment name and has no default address, so
+        // neither may be empty (unlike Custom's lenient model handling).
+        XCTAssertNil(OpenAICompatibleLLMConfig<AzureLLMTag>(credentials: [
+            "apiKey": "test",
+            "baseURL": "https://my-resource.openai.azure.com/openai/v1",
+        ]))
+        XCTAssertNil(OpenAICompatibleLLMConfig<AzureLLMTag>(credentials: [
+            "apiKey": "test",
+            "model": "my-deployment",
+        ]))
+        XCTAssertNil(OpenAICompatibleLLMConfig<AzureLLMTag>(credentials: [
+            "model": "my-deployment",
+            "baseURL": "https://my-resource.openai.azure.com/openai/v1",
+        ]))
+    }
+
+    func testAzureCredentialFieldsGuideDeploymentAndResource() throws {
+        let fields = OpenAICompatibleLLMConfig<AzureLLMTag>.credentialFields
+        let model = try XCTUnwrap(fields.first { $0.key == "model" })
+        XCTAssertFalse(model.isOptional)
+        XCTAssertTrue(model.allowCustomInput)
+        XCTAssertTrue(model.options.isEmpty)
+        let baseURL = try XCTUnwrap(fields.first { $0.key == "baseURL" })
+        XCTAssertFalse(baseURL.isOptional)
+        XCTAssertEqual(baseURL.placeholder, "https://<resource>.openai.azure.com/openai/v1")
+        XCTAssertNotNil(fields.first { $0.key == "reasoningEffort" })
+    }
+
+    func testAzureBaseURLTrailingSlashIsStripped() throws {
+        let config = try XCTUnwrap(OpenAICompatibleLLMConfig<AzureLLMTag>(credentials: [
+            "apiKey": "test",
+            "model": "my-deployment",
+            "baseURL": "https://my-resource.openai.azure.com/openai/v1/",
+        ]))
+        XCTAssertEqual(config.baseURL, "https://my-resource.openai.azure.com/openai/v1")
     }
 }

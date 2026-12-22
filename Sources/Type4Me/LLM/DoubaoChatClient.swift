@@ -287,7 +287,7 @@ actor DoubaoChatClient: LLMClient {
             }
             // Gateways often reject unsupported fields (e.g. reasoning_effort) with a body naming
             // the culprit; surface it. Custom 401 keeps the generic API Key hint.
-            if provider == .magpie || (provider == .custom && http.statusCode != 401) {
+            if provider == .magpie || ((provider == .custom || provider == .azure) && http.statusCode != 401) {
                 var errBody = ""
                 for try await line in bytes.lines {
                     errBody += line

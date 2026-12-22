@@ -316,7 +316,7 @@ Serverless sync through Type4Me's own iCloud Drive folder (container `iCloud.com
 | `Sources/Type4MeIntelliSenseCore/` | Intelli Sense context, guard, and preference-learning core |
 | `Sources/Type4MeReviseCore/` | Voice Revise tracking, slot targeting, and replacement core |
 | `Sources/Type4Me/LLM/Magpie/` | Magpie local gateway discovery, agent file parsing, model catalog, and reconciliation |
-| `Sources/Type4Me/LLM/LLMProvider.swift` | 16 LLM providers, including Xiaomi MiMo, Codex CLI, local Ollama, and Magpie |
+| `Sources/Type4Me/LLM/LLMProvider.swift` | 17 LLM providers, including Xiaomi MiMo, Codex CLI, local Ollama, Magpie, and Azure |
 | `Sources/Type4Me/LLM/LLMProviderRegistry.swift` | LLM provider → config + client factory |
 | `Sources/Type4Me/Session/SoundFeedback.swift` | Start/stop/error sounds, multiple sound styles |
 | `Sources/qwen3-asr-server/server.py` | Qwen3-ASR calibration engine (MLX/Metal, Apple Silicon) |

@@ -22,6 +22,7 @@ enum DeepSeekLLMTag:    OpenAICompatibleLLMTag { static let provider = LLMProvid
 enum ZhipuLLMTag:       OpenAICompatibleLLMTag { static let provider = LLMProvider.zhipu }
 enum MiMoLLMTag:        OpenAICompatibleLLMTag { static let provider = LLMProvider.mimo }
 enum OllamaLLMTag:      OpenAICompatibleLLMTag { static let provider = LLMProvider.ollama }
+enum AzureLLMTag:       OpenAICompatibleLLMTag { static let provider = LLMProvider.azure }
 enum CustomLLMTag:      OpenAICompatibleLLMTag { static let provider = LLMProvider.custom }
 
 // MARK: - Generic Config
@@ -37,6 +38,9 @@ struct OpenAICompatibleLLMConfig<Tag: OpenAICompatibleLLMTag>: LLMProviderConfig
             if p == .custom {
                 return L("https://your-api.com/v1", "https://your-api.com/v1")
             }
+            if p == .azure {
+                return "https://<resource>.openai.azure.com/openai/v1"
+            }
             return p.defaultBaseURL
         }()
         var fields = [
@@ -47,18 +51,32 @@ struct OpenAICompatibleLLMConfig<Tag: OpenAICompatibleLLMTag>: LLMProviderConfig
             ),
             CredentialField(
                 key: "model", label: L("模型", "Model"),
-                placeholder: L("模型名称或 endpoint ID", "Model name or endpoint ID"),
+                placeholder: p == .azure
+                    ? L("部署名称 (deployment name)", "Deployment name")
+                    : L("模型名称或 endpoint ID", "Model name or endpoint ID"),
+                // Azure routes by deployment name, so an empty model can never
+                // work; Custom stays lenient because some gateways pick a
+                // default model server-side.
                 isSecure: false, isOptional: p == .custom,
                 defaultValue: models.first?.value ?? "",
-                options: models, allowCustomInput: true
+                options: models, allowCustomInput: true,
+                hint: p == .azure
+                    ? L("填 Azure 里创建的部署名称，不是模型 ID", "Enter the deployment name you created in Azure, not the model ID")
+                    : nil
             ),
             CredentialField(
                 key: "baseURL", label: L("Base URL", "Base URL"),
                 placeholder: baseURLPlaceholder,
-                isSecure: false, isOptional: true, defaultValue: p.defaultBaseURL
+                // Azure has no default address (the resource name is the
+                // user's), so the field is required there; elsewhere empty
+                // falls back to the provider default.
+                isSecure: false, isOptional: p != .azure, defaultValue: p.defaultBaseURL,
+                hint: p == .azure
+                    ? L("把 <resource> 换成你的 Azure 资源名", "Replace <resource> with your Azure resource name")
+                    : nil
             ),
         ]
-        if p == .custom {
+        if p == .custom || p == .azure {
             fields.append(CredentialField(
                 key: "reasoningEffort", label: L("推理强度", "Reasoning Effort"),
                 placeholder: "", isSecure: false, isOptional: true, defaultValue: "",
@@ -93,17 +111,28 @@ struct OpenAICompatibleLLMConfig<Tag: OpenAICompatibleLLMTag>: LLMProviderConfig
             guard !key.isEmpty else { return nil }
         }
         let model = credentials["model"] ?? ""
+        // Only Custom may omit the model (some gateways default it
+        // server-side); Azure needs the deployment name to route at all.
         if Tag.provider != .custom {
             guard !model.isEmpty else { return nil }
         }
         self.apiKey = key
         self.model = model
-        let url = credentials["baseURL"]?.isEmpty == false
-            ? credentials["baseURL"]!
-            : Tag.provider.defaultBaseURL
+        let rawURL = credentials["baseURL"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var url = rawURL.isEmpty ? Tag.provider.defaultBaseURL : rawURL
+        // Users often paste a base URL with a trailing slash (e.g. Azure
+        // Foundry's .../openai/v1/); the client appends "/chat/completions",
+        // so strip trailing slashes to avoid a double-slash path.
+        while url.hasSuffix("/") {
+            url = String(url.dropLast())
+        }
+        // Azure has no default address to fall back to.
+        if Tag.provider == .azure {
+            guard !url.isEmpty else { return nil }
+        }
         self.baseURL = url
         let effort = credentials["reasoningEffort"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        self.reasoningEffort = Tag.provider == .custom && !effort.isEmpty ? effort : nil
+        self.reasoningEffort = (Tag.provider == .custom || Tag.provider == .azure) && !effort.isEmpty ? effort : nil
     }
 
     func toCredentials() -> [String: String] {

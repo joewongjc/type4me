@@ -290,6 +290,7 @@ struct LLMSettingsView: View {
     @State private var apiKey: String
     @State private var modelName: String
     @State private var baseURL: String
+    @State private var reasoningEffort: String
     @State private var test = ConnectionTest.State.idle
     @State private var saveError: String?
     @State private var confirmRemove = false
@@ -302,6 +303,7 @@ struct LLMSettingsView: View {
         _apiKey = State(initialValue: saved?.fields["apiKey"] ?? "")
         _modelName = State(initialValue: saved?.fields["model"] ?? preset.models.first ?? "")
         _baseURL = State(initialValue: saved?.fields["baseURL"] ?? preset.baseURL)
+        _reasoningEffort = State(initialValue: saved?.fields["reasoningEffort"] ?? "")
     }
 
     private var preset: LLMProviderPreset { LLMProviderPreset.preset(for: providerID) }
@@ -317,7 +319,8 @@ struct LLMSettingsView: View {
     private var effectiveBaseURL: String { trimmedBaseURL.isEmpty ? preset.baseURL : trimmedBaseURL }
 
     private var endpoint: Type4MeTransferPayload.Endpoint {
-        preset.endpoint(apiKey: apiKey, model: modelName, baseURL: effectiveBaseURL)
+        preset.endpoint(apiKey: apiKey, model: modelName, baseURL: effectiveBaseURL,
+                        reasoningEffort: reasoningEffort)
     }
 
     private var config: LLMEndpointConfig? {
@@ -331,7 +334,7 @@ struct LLMSettingsView: View {
     private var isUnchanged: Bool {
         guard let saved = ConfigStore.llm else { return false }
         return saved.provider == endpoint.provider
-            && ["apiKey", "model", "baseURL"].allSatisfy { saved.fields[$0] == endpoint.fields[$0] }
+            && ["apiKey", "model", "baseURL", "reasoningEffort"].allSatisfy { saved.fields[$0] == endpoint.fields[$0] }
     }
 
     var body: some View {
@@ -346,7 +349,8 @@ struct LLMSettingsView: View {
                 }
                 CredentialInput(title: "API Key", text: $apiKey, secret: true)
                 HStack {
-                    TextField(L("模型", "Model"), text: $modelName)
+                    TextField(L("模型", "Model"), text: $modelName,
+                              prompt: preset.isAzure ? Text(L("部署名称 (deployment name)", "Deployment name")) : nil)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                     if !preset.models.isEmpty {
@@ -363,23 +367,35 @@ struct LLMSettingsView: View {
                         .accessibilityLabel(L("选择模型", "Choose a model"))
                     }
                 }
+                if preset.supportsReasoningEffort {
+                    Picker(L("推理强度", "Reasoning Effort"), selection: $reasoningEffort) {
+                        Text(L("不指定（服务默认）", "Not set (service default)")).tag("")
+                        Text(L("关闭（none）", "Off (none)")).tag("none")
+                        Text(L("最低（minimal）", "Minimal")).tag("minimal")
+                        Text(L("低（low）", "Low")).tag("low")
+                        Text(L("中（medium）", "Medium")).tag("medium")
+                        Text(L("高（high）", "High")).tag("high")
+                    }
+                }
             } header: {
                 Text(L("服务", "Service"))
             }
 
             Section {
-                TextField(L("接口地址", "Base URL"), text: $baseURL, prompt: Text(preset.isCustom ? "https://…/v1" : preset.baseURL))
+                TextField(L("接口地址", "Base URL"), text: $baseURL, prompt: Text(preset.isAzure ? "https://<resource>.openai.azure.com/openai/v1" : preset.isCustom ? "https://…/v1" : preset.baseURL))
                     .keyboardType(.URL)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                     .font(.system(size: 15, design: .monospaced))
-                if !preset.isCustom, !trimmedBaseURL.isEmpty, trimmedBaseURL != preset.baseURL {
+                if !preset.needsEnteredBaseURL, !trimmedBaseURL.isEmpty, trimmedBaseURL != preset.baseURL {
                     Button(L("恢复默认地址", "Restore Default URL")) { baseURL = preset.baseURL }
                 }
             } header: {
                 Text(L("接口地址", "Base URL"))
             } footer: {
-                Text(preset.isCustom
+                Text(preset.isAzure
+                    ? L("把 <resource> 换成你的 Azure 资源名，模型填部署名称。会请求它的 /chat/completions。", "Replace <resource> with your Azure resource name, and enter the deployment name as the model. Type4Me calls its /chat/completions.")
+                    : preset.isCustom
                     ? L("填写 OpenAI 兼容接口的地址，会请求它的 /chat/completions。", "Enter an OpenAI-compatible base URL. Type4Me calls its /chat/completions.")
                     : preset.usesMessagesAPI
                         ? L("一般不用改，和 Mac 版默认一致，留空则使用默认地址。会请求它的 /messages。", "Usually no need to change this. It matches the Mac default; leave it empty to use the default. Type4Me calls its /messages.")
@@ -419,12 +435,19 @@ struct LLMSettingsView: View {
                 apiKey = saved.fields["apiKey"] ?? ""
                 modelName = saved.fields["model"] ?? newPreset.models.first ?? ""
                 baseURL = saved.fields["baseURL"] ?? newPreset.baseURL
+                reasoningEffort = saved.fields["reasoningEffort"] ?? ""
                 return
             }
             if ConfigStore.profile(for: old) != nil { apiKey = "" }
             // Switch the defaults along with the provider, but keep anything typed by hand.
-            if baseURL.isEmpty || baseURL == oldPreset.baseURL { baseURL = newPreset.baseURL }
-            if modelName.isEmpty || oldPreset.models.contains(modelName) { modelName = newPreset.models.first ?? "" }
+            // Leaving a provider whose address was entered by hand (Custom/Azure)
+            // for one with a default must not carry the entered address and
+            // model over: a key typed for the new provider would go to the old
+            // address. Custom <-> Azure keeps both, easing migration.
+            let leavesEnteredURL = oldPreset.needsEnteredBaseURL && !newPreset.needsEnteredBaseURL
+            if leavesEnteredURL || baseURL.isEmpty || baseURL == oldPreset.baseURL { baseURL = newPreset.baseURL }
+            if leavesEnteredURL || modelName.isEmpty || oldPreset.models.contains(modelName) { modelName = newPreset.models.first ?? "" }
+            if !newPreset.supportsReasoningEffort { reasoningEffort = "" }
         }
         .onChange(of: endpoint) { _, _ in test = .idle }
         .alert(L("保存失败", "Couldn't Save"), isPresented: Binding(get: { saveError != nil }, set: { if !$0 { saveError = nil } })) {

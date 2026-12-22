@@ -18,6 +18,7 @@ enum LLMProviderRegistry {
         .codexCLI:    CodexCLILLMConfig.self,
         .ollama:      OpenAICompatibleLLMConfig<OllamaLLMTag>.self,
         .magpie:      MagpieLLMConfig.self,
+        .azure:       OpenAICompatibleLLMConfig<AzureLLMTag>.self,
         .custom:      OpenAICompatibleLLMConfig<CustomLLMTag>.self,
     ]
 

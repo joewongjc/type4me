@@ -119,6 +119,7 @@ struct BrandIconView: View {
             case .codexCLI:    return "codex"
             case .ollama:      return "ollama"
             case .magpie:      return "magpie"
+            case .azure:       return "microsoft"
             case .custom:      return "custom"
             }
         }

@@ -476,7 +476,7 @@ public enum Type4MeTransferSupport {
     /// OpenAI compatible except Claude, which uses Anthropic's Messages API.
     public static let llmProviders: [String] = [
         "doubao", "deepseek", "bailian", "kimi", "zhipu", "mimo",
-        "minimaxCN", "minimaxIntl", "openrouter", "openai", "gemini", "claude", "custom",
+        "minimaxCN", "minimaxIntl", "openrouter", "openai", "gemini", "claude", "azure", "custom",
     ]
 
     public static let llmFieldKeys = ["apiKey", "model", "baseURL", "reasoningEffort"]
