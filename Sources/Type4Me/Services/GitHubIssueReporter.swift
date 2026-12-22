@@ -272,7 +272,7 @@ private enum GitHubTokenStore {
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+        guard SecItemStore.current.copyMatching(query as CFDictionary, &item) == errSecSuccess,
               let data = item as? Data else { return nil }
         return try? JSONDecoder().decode(StoredGitHubCredential.self, from: data)
     }
@@ -292,7 +292,7 @@ private enum GitHubTokenStore {
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
             kSecValueData as String: data,
         ]
-        let status = SecItemAdd(query as CFDictionary, nil)
+        let status = SecItemStore.current.add(query as CFDictionary)
         guard status == errSecSuccess else {
             throw GitHubReporterError.keychainFailure(status)
         }
@@ -304,7 +304,7 @@ private enum GitHubTokenStore {
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        SecItemDelete(query as CFDictionary)
+        _ = SecItemStore.current.delete(query as CFDictionary)
     }
 }
 

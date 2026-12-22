@@ -67,9 +67,14 @@ var targets: [Target] = [
             .linkedFramework("MediaPlayer"),
         ]
     ),
+    .target(
+        name: "TestBootstrap",
+        path: "Tests/TestBootstrap",
+        linkerSettings: [.linkedFramework("Security")]
+    ),
     .testTarget(
         name: "Type4MeTests",
-        dependencies: ["Type4Me", "Type4MeIntelliSenseCore", "Type4MeReviseCore", "Type4MeTransferCore", "Type4MeCorrectionCore"],
+        dependencies: ["TestBootstrap", "Type4Me", "Type4MeIntelliSenseCore", "Type4MeReviseCore", "Type4MeTransferCore", "Type4MeCorrectionCore"],
         path: "Tests/Type4MeTests",
         swiftSettings: swiftDefines
     ),
