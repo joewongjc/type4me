@@ -19,6 +19,8 @@ final class TerminalASRErrorPresentationTests: XCTestCase {
 
         // A malformed frame is a parsing problem, not a verdict about the
         // account, so it must still take the recovery path.
+        // A packet timeout comes from the connection, so a retry can help.
+        XCTAssertFalse((VolcProtocolError.serverError(code: 45000081, message: nil) as TerminalASRError).isTerminalServerError)
         XCTAssertFalse((VolcProtocolError.invalidPayload as TerminalASRError).isTerminalServerError)
         XCTAssertFalse((VolcProtocolError.decompressionFailed as TerminalASRError).isTerminalServerError)
 
