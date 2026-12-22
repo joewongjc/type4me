@@ -126,6 +126,17 @@ enum RecordingStartSource: String {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
 
+    override init() {
+        super.init()
+        appUpdater.isBusy = { [weak self] in
+            guard let self else { return false }
+            return self.isTakingInput || !self.askAnythingCoordinator.canStartNewConversation
+                || SettingsDraftCoordinator.shared.hasUnsavedChanges
+                // The app cannot quit while a sheet is open.
+                || NSApp.modalWindow != nil || NSApp.windows.contains { $0.attachedSheet != nil }
+        }
+    }
+
     let appState = AppState()
     let appUpdater = AppUpdater()
     let permissionGuideModel = PermissionGuideModel()
@@ -432,13 +443,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appUpdater.onInstallFailure = { [weak self] in
             self?.navigationModel.selectedTab = .about
             self?.presentSettings()
-        }
-        appUpdater.isBusy = { [weak self] in
-            guard let self else { return false }
-            return self.isTakingInput || !self.askAnythingCoordinator.canStartNewConversation
-                || SettingsDraftCoordinator.shared.hasUnsavedChanges
-                // Quitting is refused with a beep while a sheet is open.
-                || NSApp.modalWindow != nil || NSApp.windows.contains { $0.attachedSheet != nil }
         }
         appUpdater.checkPostUpdateStatus()
 

@@ -183,6 +183,7 @@ final class AppUpdater {
 
         let process = UpdateInstallScript.makeProcess(.init(
             appPID: ProcessInfo.processInfo.processIdentifier,
+            appName: ProcessInfo.processInfo.processName,
             appPath: targetAppURL.path,
             runningPath: Bundle.main.bundlePath,
             dmgPath: dmgPath.path,

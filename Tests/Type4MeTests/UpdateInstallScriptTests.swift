@@ -295,6 +295,24 @@ final class UpdateInstallScriptTests: XCTestCase {
         XCTAssertEqual(processNames(), [])
     }
 
+    /// The first instance quit and its PID went to another program, while the
+    /// installer still waits for a second instance.
+    func testLeavesAProgramAloneThatGotThePIDOfTheApp() throws {
+        let second = try startInstalledApp()
+        let unrelated = Process()
+        unrelated.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        unrelated.arguments = ["600"]
+        try unrelated.run()
+        defer { unrelated.terminate() }
+        let run = try install(dmg: makeDMG(version: "2.0"), app: unrelated, quits: false, marksQuitting: true,
+                              overrides: ["CONFIRM": "2.0", "EXIT_TIMEOUT": "1"], whenAsked: {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) { second.terminate() }
+        })
+        XCTAssertNil(run.reason)
+        XCTAssertEqual(installedVersion, "2.0")
+        XCTAssertTrue(unrelated.isRunning)
+    }
+
     func testReopensTheAppWhenInterruptedWhileItQuits() throws {
         let run = try install(dmg: makeDMG(version: "2.0"), quits: false, stubborn: true, marksQuitting: true, interrupt: true)
         XCTAssertEqual(run.reason, .unexpected)
@@ -370,16 +388,16 @@ final class UpdateInstallScriptTests: XCTestCase {
     }
 
     private func install(
-        dmg: URL, version: String = "2.0", appAlreadyQuit: Bool = false, quits: Bool = true,
+        dmg: URL, version: String = "2.0", app other: Process? = nil, appAlreadyQuit: Bool = false, quits: Bool = true,
         stubborn: Bool = false, marksQuitting: Bool = false, interrupt: Bool = false, overrides: [String: String] = [:],
         whenAsked: () throws -> Void = {}, afterQuit: () throws -> Void = {}
     ) throws -> Run {
-        let app = try startInstalledApp(arguments: stubborn ? ["60", "stubborn"] : ["60"])
-        defer { kill(app.processIdentifier, SIGKILL) }
+        let app = try other ?? startInstalledApp(arguments: stubborn ? ["600", "stubborn"] : ["60"])
+        defer { if other == nil { kill(app.processIdentifier, SIGKILL) } }
         if appAlreadyQuit { app.terminate(); app.waitUntilExit() }
 
         let plan = UpdateInstallScript.Plan(
-            appPID: app.processIdentifier, appPath: appURL.path, runningPath: appURL.path,
+            appPID: app.processIdentifier, appName: "Sample", appPath: appURL.path, runningPath: appURL.path,
             dmgPath: dmg.path, version: version, stateDirectory: stateURL.path, isLocal: false,
             policy: UpdatePolicy(bundleID: Self.bundleID, teamID: "NONE", requiresNotarization: false,
                                  fallbackInstallPath: appURL.path))
@@ -390,6 +408,10 @@ final class UpdateInstallScriptTests: XCTestCase {
             "LAUNCH_TIMEOUT": "1",
         ].merging(overrides) { $1 })
         try process.run()
+        // Ends the script as if interrupted, which no test here takes for a success.
+        let limit = DispatchWorkItem { if process.isRunning { process.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 90, execute: limit)
+        defer { limit.cancel() }
 
         let ready = stateURL.appendingPathComponent("ready")
         func isAsked() -> Bool {

@@ -23,6 +23,8 @@ enum UpdateInstallScript {
 
     struct Plan {
         var appPID: Int32
+        /// The process's own name, to recognize it by if its PID is reused.
+        var appName: String
         var appPath: String
         var runningPath: String
         var dmgPath: String
@@ -37,6 +39,7 @@ enum UpdateInstallScript {
             [
                 "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
                 "APP_PID": "\(appPID)",
+                "APP_NAME": appName,
                 "APP_PATH": appPath,
                 "RUNNING_PATH": runningPath,
                 "DMG_PATH": dmgPath,
@@ -94,25 +97,30 @@ enum UpdateInstallScript {
         }'
     }
 
+    # named <name> <pid,...>: those of the processes that were started from a file with
+    # this name. ps shows the path each was started with, so only its last part counts.
+    named() {
+        ps -ww -p "$2" -o pid=,comm= \
+            | NAME="$1" awk '{ pid = $1; sub(/^ *[0-9]+ +/, ""); sub(/.*\//, "") } $0 == ENVIRON["NAME"] { print pid }'
+    }
+
     # pids <bundle>: processes running its main executable. lsof compares files, not
     # names: it works for any path, and still tells the two versions apart after
     # they were renamed. It also lists processes that only read the file through
-    # mmap (Spotlight, virus scanners); ps knows what each process really is. Only
-    # the last part of the ps path counts, the rest is where it was started from.
+    # mmap (Spotlight, virus scanners), which have another name.
     pids() {
         local name users
         name=$(plist "$1" CFBundleExecutable)
         [ -f "$1/Contents/MacOS/$name" ] || return 0
         users=$(lsof -w -t -a -d txt -- "$1/Contents/MacOS/$name" | paste -sd, -)
-        [ -n "$users" ] || return 0
-        ps -ww -p "$users" -o pid=,comm= \
-            | NAME="$name" awk '{ pid = $1; sub(/^ *[0-9]+ +/, ""); sub(/.*\//, "") } $0 == ENVIRON["NAME"] { print pid }'
+        [ -z "$users" ] || named "$name" "$users"
     }
     running() { [ -n "$(pids "$1")" ]; }
 
     # Every instance of the installed app: `staying` ones can be used, `leaving` ones
-    # have started to quit.
-    instances() { { ! kill -0 "$APP_PID" 2>/dev/null || echo "$APP_PID"; pids "$APP_PATH"; } | sort -u; }
+    # have started to quit. The one that started this script may run from another
+    # place. Its PID can belong to something else once it is gone.
+    instances() { { named "$APP_NAME" "$APP_PID"; pids "$APP_PATH"; } | sort -u; }
     staying() { local pid; for pid in $(instances); do [ -e "$STATE_DIR/quitting.$pid" ] || echo "$pid"; done; }
     leaving() { local pid; for pid in $(instances); do [ ! -e "$STATE_DIR/quitting.$pid" ] || echo "$pid"; done; }
 
