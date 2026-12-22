@@ -88,8 +88,8 @@ struct AboutTab: View {
                 }
             }
 
-            if appState.availableUpdates.isEmpty && !appState.isCheckingUpdate {
-                if appState.lastUpdateCheck != nil {
+            if appState.availableUpdates.isEmpty && appUpdater.state == .idle {
+                if appState.lastUpdateCheck != nil && !appState.isCheckingUpdate {
                     HStack(spacing: 6) {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundStyle(.green)
@@ -99,7 +99,8 @@ struct AboutTab: View {
                             .foregroundStyle(TF.settingsTextSecondary)
                     }
                 }
-            } else if !appState.availableUpdates.isEmpty {
+            } else {
+                // A failure is shown even if nothing is available any more.
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(appState.availableUpdates) { update in
                         updateCard(update)
@@ -205,7 +206,9 @@ struct AboutTab: View {
         case .installing:
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text(L("安装中，请勿关闭应用...", "Installing, do not close the app..."))
+                Text(appUpdater.isWaitingForIdle
+                    ? L("新版本已就绪，当前的录音或回答结束后自动重启", "The update is ready. Type4Me restarts when the current recording or answer is finished")
+                    : L("安装中，请勿关闭应用...", "Installing, do not close the app..."))
                     .font(.system(size: 12))
                     .foregroundStyle(TF.settingsTextSecondary)
             }
@@ -225,7 +228,9 @@ struct AboutTab: View {
                 Button {
                     appUpdater.retryDownload(latest: appState.availableUpdates.first)
                 } label: {
-                    Text(L("重试", "Retry"))
+                    Text(appUpdater.canRetry(latest: appState.availableUpdates.first)
+                        ? L("重试", "Retry")
+                        : L("手动下载", "Download Manually"))
                 }
                 .buttonStyle(.tf(.primary, size: .small))
             }

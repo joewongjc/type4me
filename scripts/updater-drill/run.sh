@@ -96,11 +96,11 @@ SERVER=$!
 
 stop_apps() { pkill -f "^$OUT/cases/.*/Contents/MacOS/drill" 2>/dev/null || true; }
 # `hdiutil create` sometimes leaves its image attached when several run at once.
-detach_images() {
-    hdiutil info | awk -v out="$OUT/" '/^image-path/ { ours = index($0, out) } /^\/dev\/disk[0-9]+[ \t]/ && ours { print $1; ours = 0 }' \
+detach_images() { # path prefix
+    hdiutil info | awk -v out="$1" '/^image-path/ { ours = index($0, out) } /^\/dev\/disk[0-9]+[ \t]/ && ours { print $1; ours = 0 }' \
         | while read -r disk; do hdiutil detach -quiet "$disk" 2>/dev/null || true; done
 }
-cleanup() { rm -rf "$SIGN_DIR"; kill "$SERVER" 2>/dev/null || true; wait "$SERVER" 2>/dev/null || true; stop_apps; detach_images; }
+cleanup() { rm -rf "$SIGN_DIR"; kill "$SERVER" 2>/dev/null || true; wait "$SERVER" 2>/dev/null || true; stop_apps; detach_images "$OUT/"; }
 trap cleanup EXIT
 for _ in $(seq 50); do [ -s "$PORT_FILE" ] && break; sleep 0.1; done
 PORT=$(cat "$PORT_FILE")
@@ -123,7 +123,8 @@ make_app() {
     sign "$app" "$identity" || { echo "  FAIL  could not sign $app"; tail -3 "$SIGN_DIR/codesign.log"; exit 1; }
 }
 
-# publish <case> <announced version> <app or file> [sha256]
+# publish <case> <announced version> <app or disk image> [sha256]
+# DMG_IDENTITY signs the disk image with something else than the certificate.
 publish() {
     local name="$1" version="$2" content="$3" dmg="$OUT/www/$1.dmg" sha
     if [ -d "$content" ]; then
@@ -133,6 +134,8 @@ publish() {
     else
         cp "$content" "$dmg"
     fi
+    detach_images "$dmg"
+    sign "$dmg" "${DMG_IDENTITY:-$IDENTITY}" || { echo "  FAIL  could not sign $dmg"; exit 1; }
     sha="${4-$(shasum -a 256 "$dmg" | cut -d' ' -f1)}"
     cat > "$OUT/www/$name.json" <<JSON
 {"latest":"$version","releases":[{"version":"$version","date":"2026-12-21","notes":"drill",
@@ -140,7 +143,10 @@ publish() {
 JSON
 }
 
-installed() { echo "$OUT/cases/$1/Apps/Updater Drill.app"; }
+# The slow start gets a path that is awkward for tools that compare text.
+app_name() { case "$1" in slowstart) echo "更新 演练.app" ;; *) echo "Updater Drill.app" ;; esac; }
+installed() { echo "$OUT/cases/$1/Apps/$(app_name "$1")"; }
+state_dir() { echo "$SUPPORT/$PREFIX.$1/Updates"; }
 events() { cat "$OUT/cases/$1/events.log" 2>/dev/null || true; }
 version_of() { plutil -extract CFBundleShortVersionString raw "$1/Contents/Info.plist"; }
 wait_for() { # case, pattern, seconds
@@ -161,8 +167,15 @@ has() { events "$1" | grep -E "$2" >/dev/null; }
 hasnt() { ! has "$1" "$2"; }
 is_version() { [ "$(version_of "$(installed "$1")")" = "$2" ]; }
 intact() { codesign --verify --deep --strict -R="certificate leaf[subject.OU] = \"T98LK79X2K\"" "$(installed "$1")"; }
-one_running() { [ "$(pgrep -f "^$OUT/cases/$1/Apps/Updater Drill.app/Contents/MacOS/drill" | wc -l | tr -d ' ')" = 1 ]; }
-no_leftovers() { [ "$(ls -A "$OUT/cases/$1/Apps")" = "Updater Drill.app" ]; }
+one_running() { [ "$(lsof -w -t -a -d txt -- "$(installed "$1")/Contents/MacOS/drill" | wc -l | tr -d ' ')" = 1 ]; }
+no_leftovers() { local files; files=("$OUT/cases/$1/Apps"/* "$OUT/cases/$1/Apps"/.[!.]*); [ -d "${files[0]}" ] && [ "${#files[@]}" = 2 ] && [ ! -e "${files[1]}" ]; }
+# line <case> <pattern>: number of the first matching event
+line() { events "$1" | grep -nE "$2" | head -1 | cut -d: -f1; }
+before() { local a b; a=$(line "$1" "$2"); b=$(line "$1" "$3"); [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]; }
+wait_until_ready() {
+    local deadline=$((SECONDS + 60))
+    until [ -e "$(state_dir "$1")/ready" ]; do [ "$SECONDS" -lt "$deadline" ] || return 1; sleep 0.1; done
+}
 launches() { [ "$(events "$1" | grep -c " launched, ")" = "$2" ]; }
 
 # start <case> [Info.plist key=value...]: installs version 1.0 and opens it
@@ -191,6 +204,47 @@ case_update() {
     check "$1" "previous version removed after the launch was confirmed" no_leftovers "$1"
     check "$1" "download carried no quarantine flag" eval "! xattr -r '$(installed "$1")' | grep quarantine"
 }
+# The new version needs longer to report in than the installer once allowed.
+case_slowstart() {
+    make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY" DrillSlowStart=30; publish "$1" 2.0 "$OUT/new/$1.app"; start "$1"
+    wait_for "$1" "\[2.0 .*launched" 90 || true
+    check "$1" "previous version kept until the new one reports in" eval "! no_leftovers $1"
+    for _ in $(seq 40); do no_leftovers "$1" && break; sleep 0.3; done
+    check "$1" "2.0 stays, in a path with Chinese and a space" eval "is_version $1 2.0 && intact $1 && one_running $1 && no_leftovers $1"
+    check "$1" "1.0 was not opened again" eval "[ \"\$(events $1 | grep -c '\[1.0 .*launched')\" = 1 ]"
+}
+case_busy() {
+    make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY"; publish "$1" 2.0 "$OUT/new/$1.app"; start "$1" DrillBusySeconds=15
+    wait_until_ready "$1" || true
+    check "$1" "ready while the app is busy" hasnt "$1" "no longer busy"
+    wait_for "$1" "\[2.0 .*launched" 60 || true
+    check "$1" "quit only after it was no longer busy" before "$1" "no longer busy" quitting
+    check "$1" "2.0 installed and running" eval "is_version $1 2.0 && one_running $1"
+}
+case_reopened() {
+    make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY"; publish "$1" 2.0 "$OUT/new/$1.app"; start "$1" DrillBusySeconds=12
+    wait_until_ready "$1" || true
+    open -n "$(installed "$1")"
+    for _ in $(seq 30); do launches "$1" 2 && break; sleep 0.3; done
+    check "$1" "a second 1.0 was opened during the update and follows it" eval "launches $1 2 && has $1 'state: installing'"
+    wait_for "$1" "\[2.0 .*launched" 60 || true
+    for _ in $(seq 40); do no_leftovers "$1" && break; sleep 0.3; done
+    check "$1" "both quit before 2.0 was opened" eval "[ \"\$(events $1 | sed '/\[2.0 /,\$d' | grep -c quitting)\" = 2 ]"
+    check "$1" "only 2.0 is running" eval "is_version $1 2.0 && one_running $1 && no_leftovers $1"
+}
+case_tampered() {
+    make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY"; publish "$1" 2.0 "$OUT/new/$1.app"; start "$1" DrillBusySeconds=12
+    wait_until_ready "$1" || true
+    local copy
+    for copy in "$OUT/cases/$1/Apps"/.*-update.*/new.app; do echo changed >> "$copy/Contents/MacOS/drill"; done
+    wait_for "$1" "FAILED" 60 || true
+    sleep 1
+    check "$1" "changed after the check, found before opening" eval "has $1 'FAILED .*signatureInvalid' && hasnt $1 '\[2.0 '"
+    check "$1" "1.0 is back, signature intact, reopened" eval "is_version $1 1.0 && intact $1 && one_running $1 && no_leftovers $1"
+}
+case_dmgsigner() {
+    make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY"; DMG_IDENTITY=- publish "$1" 2.0 "$OUT/new/$1.app"; start "$1"; blocked "$1" wrongSigner
+}
 case_adhoc() { make_app "$OUT/new/$1.app" "$1" 2.0 -; publish "$1" 2.0 "$OUT/new/$1.app"; start "$1"; blocked "$1" wrongSigner; }
 case_otherteam() { publish "$1" 2.0 "$FOREIGN_APP"; start "$1"; blocked "$1" wrongSigner; }
 case_unnotarized() {
@@ -204,13 +258,17 @@ case_olderoffered() {
     wait_for "$1" "nothing to install" 30 || true
     check "$1" "an older version is not offered" eval "has $1 'nothing to install' && is_version $1 1.0"
 }
-case_mountfailure() { echo "not a disk image" > "$OUT/new/$1.bin"; publish "$1" 2.0 "$OUT/new/$1.bin"; start "$1" DrillLanguage=en; blocked "$1" mountFailed; }
+case_mountfailure() { # a signed disk image without a volume
+    dd if=/dev/zero of="$OUT/new/$1.img" bs=1m count=1 2>/dev/null
+    hdiutil convert -quiet "$OUT/new/$1.img" -format UDZO -o "$OUT/new/$1.dmg"
+    publish "$1" 2.0 "$OUT/new/$1.dmg"; start "$1" DrillLanguage=en; blocked "$1" mountFailed
+}
 case_damaged() {
     make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY"; publish "$1" 2.0 "$OUT/new/$1.app"
     printf 'x' | dd of="$OUT/www/$1.dmg" bs=1 seek=2000 conv=notrunc 2>/dev/null
     start "$1"; blocked "$1" checksumMismatch
 }
-case_nochecksum() { make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY"; publish "$1" 2.0 "$OUT/new/$1.app" ""; start "$1"; blocked "$1" checksumMissing; }
+case_nochecksum() { make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY"; publish "$1" 2.0 "$OUT/new/$1.app" ""; start "$1"; blocked "$1" invalidRelease; }
 case_newfails() {
     make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY" DrillFailsToLaunch=1; publish "$1" 2.0 "$OUT/new/$1.app"; start "$1"
     wait_for "$1" "FAILED" 90 || true
@@ -235,7 +293,7 @@ case_remembered() {
         eval "launches $1 2 && is_version $1 1.0 && [ \"\$(events $1 | grep -c 'restored updates: \\[\"2.0\"\\], badge: true')\" = 1 ]"
 }
 
-CASES="update adhoc unnotarized wrongversion downgrade olderoffered mountfailure damaged nochecksum newfails remembered"
+CASES="update slowstart busy reopened tampered dmgsigner adhoc unnotarized wrongversion downgrade olderoffered mountfailure damaged nochecksum newfails remembered"
 [ -z "$FOREIGN_APP" ] || CASES="$CASES otherteam"
 mkdir -p "$OUT/new" "$OUT/results"
 running=0
@@ -251,7 +309,7 @@ stop_apps
 sleep 1
 
 for name in $CASES; do
-    log="$SUPPORT/$PREFIX.$name/Updates/update.log"
+    log="$(state_dir "$name")/update.log"
     [ ! -f "$log" ] || cp "$log" "$OUT/cases/$name/update.log"
     defaults delete "$PREFIX.$name" >/dev/null 2>&1 || true
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \

@@ -2,16 +2,44 @@ import XCTest
 @testable import Type4Me
 
 /// Runs the real script against throwaway ad-hoc signed apps in a temporary
-/// directory. `open` is replaced by a stub, so nothing is launched.
+/// directory. `open` is replaced by a stub; where a test needs a running app, the
+/// stub starts its executable, which only sleeps.
 final class UpdateInstallScriptTests: XCTestCase {
 
     private static let bundleID = "com.type4me.updatertest"
     private static let adHocRequirement = "identifier \"\(bundleID)\""
 
     private var root: URL!
-    private var appURL: URL { root.appendingPathComponent("Apps/Sample.app") }
+    private var appURL: URL!
     private var stateURL: URL { root.appendingPathComponent("state") }
     private var openLog: URL { root.appendingPathComponent("open.log") }
+
+    /// `Sample <seconds> [stubborn]`: sleeps, and may ignore SIGTERM.
+    private static let executable = Result<URL, Error> {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("updater-sample-\(getpid())")
+        let clang = Process()
+        clang.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+        clang.arguments = ["-x", "c", "-o", url.path, "-"]
+        let source = Pipe()
+        clang.standardInput = source
+        try clang.run()
+        source.fileHandleForWriting.write(Data("""
+        #include <signal.h>
+        #include <stdlib.h>
+        #include <unistd.h>
+        int main(int argc, char **argv) {
+            if (argc > 2) signal(SIGTERM, SIG_IGN);
+            return argc > 1 ? sleep(atoi(argv[1])) : 0;
+        }
+        """.utf8))
+        source.fileHandleForWriting.closeFile()
+        clang.waitUntilExit()
+        return url
+    }
+
+    override class func tearDown() {
+        if let url = try? executable.get() { try? FileManager.default.removeItem(at: url) }
+    }
 
     override func setUpWithError() throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("updater-\(UUID().uuidString)")
@@ -19,15 +47,26 @@ final class UpdateInstallScriptTests: XCTestCase {
             try FileManager.default.createDirectory(
                 at: root.appendingPathComponent(name), withIntermediateDirectories: true)
         }
+        appURL = root.appendingPathComponent("Apps/Sample.app")
         try makeApp(at: appURL, version: "1.0")
+        // The new version is opened with `open -W`, which returns when it exits.
         try stub("open", """
-        echo "$1" >> '\(openLog.path)'
-        [ "$1" = "$APP_PATH" ] && [ -n "${CONFIRM:-}" ] && printf '%s' "$CONFIRM" > "$STATE_DIR/launched"
-        exit 0
+        app="${@: -1}"
+        echo "$app" >> '\(openLog.path)'
+        [ "$1" = -W ] || exit 0
+        [ -z "${CONFIRM:-}" ] || printf '%s' "$CONFIRM" > "$STATE_DIR/launched"
+        eval "${ON_LAUNCH:-}"
         """)
     }
 
+    private static let start = #""$app/Contents/MacOS/Sample""#
+
     override func tearDown() {
+        let kill = Process()
+        kill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        kill.arguments = ["-KILL", "-f", root.lastPathComponent]
+        try? kill.run()
+        kill.waitUntilExit()
         try? FileManager.default.removeItem(at: root)
     }
 
@@ -87,27 +126,145 @@ final class UpdateInstallScriptTests: XCTestCase {
         XCTAssertEqual(installedVersion, "1.10")
     }
 
+    func testRejectsADiskImageFromAnotherSignerWithoutMountingIt() throws {
+        try stub("hdiutil", "touch '\(root.path)/mounted'")
+        let run = try install(dmg: makeDMGWithoutVolume(),
+                              overrides: ["DMG_REQUIREMENT": UpdatePolicy.official.teamRequirement])
+        assertRejected(run, .wrongSigner)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("mounted").path))
+    }
+
+    func testRejectsTheOtherEdition() throws {
+        assertRejected(try install(dmg: makeDMG(version: "2.0"), overrides: ["IS_LOCAL": "1"]), .wrongVariant)
+    }
+
+    func testRejectsAVersionForANewerSystem() throws {
+        assertRejected(try install(dmg: makeDMG(version: "2.0", minimumSystem: "99.0")), .systemTooOld)
+    }
+
     func testReportsADiskImageThatCannotBeMounted() throws {
-        assertRejected(try install(dmg: brokenDMG()), .mountFailed)
+        assertRejected(try install(dmg: makeDMGWithoutVolume()), .mountFailed)
     }
 
     // MARK: - Failures after the app has quit
 
     func testReopensTheAppWhenItIsAlreadyGone() throws {
-        let run = try install(dmg: brokenDMG(), appAlreadyQuit: true)
+        let run = try install(dmg: makeDMGWithoutVolume(), appAlreadyQuit: true)
         XCTAssertEqual(run.reason, .mountFailed)
         XCTAssertEqual(installedVersion, "1.0")
         XCTAssertEqual(opened, [appURL.path])
     }
 
-    func testRestoresThePreviousVersionWhenTheNewOneDoesNotLaunch() throws {
-        let run = try install(dmg: makeDMG(version: "2.0"))
+    func testRestoresThePreviousVersionSoonAfterTheNewOneCrashes() throws {
+        let start = Date()
+        let run = try install(dmg: makeDMG(version: "2.0"), overrides: ["LAUNCH_TIMEOUT": "60"])
         XCTAssertEqual(run.reason, .launchFailed)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 40)
         XCTAssertEqual(installedVersion, "1.0")
         XCTAssertEqual(opened, [appURL.path, appURL.path])
         XCTAssertEqual(leftovers, [])
         XCTAssertFalse(FileManager.default.fileExists(atPath: stateURL.appendingPathComponent("awaiting-launch").path))
     }
+
+    func testRestoresThePreviousVersionWhenTheNewOneQuitsAfterAFewSeconds() throws {
+        let run = try install(dmg: makeDMG(version: "2.0"),
+                              overrides: ["LAUNCH_TIMEOUT": "60", "ON_LAUNCH": "\(Self.start) 2"])
+        XCTAssertEqual(run.reason, .launchFailed)
+        XCTAssertEqual(installedVersion, "1.0")
+    }
+
+    // MARK: - A new version that works must stay
+
+    private func assertStays(_ onLaunch: String, timeout: Int, line: UInt = #line) throws {
+        let run = try install(dmg: makeDMG(version: "2.0"),
+                              overrides: ["LAUNCH_TIMEOUT": "\(timeout)", "ON_LAUNCH": onLaunch])
+        XCTAssertEqual(run.status, 0, line: line)
+        XCTAssertNil(run.reason, line: line)
+        XCTAssertEqual(installedVersion, "2.0", line: line)
+        XCTAssertEqual(leftovers, [], line: line)
+        XCTAssertEqual(running(appURL).count, 1, line: line)
+    }
+
+    func testKeepsANewVersionThatRunsButNeverReportsIn() throws {
+        try assertStays("\(Self.start) 60", timeout: 3)
+    }
+
+    func testKeepsANewVersionThatAppearsLate() throws {
+        try assertStays("sleep 12; \(Self.start) 60", timeout: 15)
+    }
+
+    func testKeepsANewVersionAlthoughOpeningReportedAnError() throws {
+        try assertStays("mkdir \"$STATE_DIR/once\" && { (sleep 2; \(Self.start) 60) >/dev/null 2>&1 & }; exit 1", timeout: 9)
+    }
+
+    func testKeepsANewVersionInAFolderWithSpacesAndChinese() throws {
+        try moveApp(to: "应用 程序/示例 App.app")
+        try assertStays("\(Self.start) 60", timeout: 3)
+    }
+
+    func testKeepsANewVersionWhenInterruptedWhileItStarts() throws {
+        // `open` was started by the script, which is its parent.
+        try assertStays("\(Self.start) 60 & sleep 1; kill -TERM $PPID; wait", timeout: 60)
+    }
+
+    // MARK: - Two versions never run side by side
+
+    func testEndsTheNewVersionBeforeRestoringEvenIfItIgnoresTheRequest() throws {
+        // Opened by someone and damaged between the swap and the second check.
+        try stub("mv", """
+        /bin/mv "$@" || exit 1
+        case "$1" in */new.app)
+            "$2/Contents/MacOS/Sample" 60 stubborn >/dev/null 2>&1 &
+            echo changed > "$2/Contents/Resources/data.txt"
+        esac
+        """)
+        try moveApp(to: "应用 程序/示例 App.app")
+        let run = try install(dmg: makeDMG(version: "2.0"))
+        XCTAssertEqual(run.reason, .signatureInvalid)
+        XCTAssertEqual(installedVersion, "1.0")
+        XCTAssertEqual(running(appURL), [])
+        XCTAssertEqual(try processes(), [], "the new version must have ended")
+        XCTAssertEqual(opened, [appURL.path])
+    }
+
+    func testRejectsACopyThatChangedWhileWaitingForTheAppToQuit() throws {
+        let run = try install(dmg: makeDMG(version: "2.0"), whenAsked: {
+            let copy = try XCTUnwrap(self.leftovers.first)
+            try Data("changed".utf8).write(to: self.appURL.deletingLastPathComponent()
+                .appendingPathComponent(copy).appendingPathComponent("new.app/Contents/Resources/data.txt"))
+        })
+        XCTAssertEqual(run.reason, .signatureInvalid)
+        XCTAssertEqual(installedVersion, "1.0")
+        XCTAssertEqual(opened, [appURL.path], "only the previous version is opened")
+        XCTAssertEqual(leftovers, [])
+    }
+
+    func testWaitsForAnInstanceOpenedInTheMeantime() throws {
+        let second = try startInstalledApp()
+        var versionWhileSecondRan: String?
+        let run = try install(dmg: makeDMG(version: "2.0"), overrides: ["CONFIRM": "2.0"], afterQuit: {
+            Thread.sleep(forTimeInterval: 2)
+            versionWhileSecondRan = self.installedVersion
+            second.terminate()
+        })
+        XCTAssertEqual(versionWhileSecondRan, "1.0")
+        XCTAssertEqual(run.status, 0)
+        XCTAssertEqual(installedVersion, "2.0")
+    }
+
+    func testRestoresWhenThePreviousVersionIsOpenedDuringTheSwap() throws {
+        try stub("mv", """
+        case "$2" in */previous.app) "$1/Contents/MacOS/Sample" 60 >/dev/null 2>&1 & sleep 0.5 ;; esac
+        exec /bin/mv "$@"
+        """)
+        let run = try install(dmg: makeDMG(version: "2.0"), overrides: ["CONFIRM": "2.0"])
+        XCTAssertEqual(run.reason, .appDidNotQuit)
+        XCTAssertEqual(installedVersion, "1.0")
+        XCTAssertEqual(opened, [], "it is already running")
+        XCTAssertEqual(running(appURL).count, 1)
+    }
+
+    // MARK: - Files that cannot be moved
 
     func testRestoresThePreviousVersionWhenTheNewOneCannotBeMoved() throws {
         try stub("mv", #"case "$1" in */new.app) exit 1 ;; esac; exec /bin/mv "$@""#)
@@ -164,32 +321,35 @@ final class UpdateInstallScriptTests: XCTestCase {
 
     private func install(
         dmg: URL, version: String = "2.0", appAlreadyQuit: Bool = false, quits: Bool = true,
-        interrupt: Bool = false, overrides: [String: String] = [:]
+        interrupt: Bool = false, overrides: [String: String] = [:],
+        whenAsked: () throws -> Void = {}, afterQuit: () throws -> Void = {}
     ) throws -> Run {
-        let app = Process()
-        app.executableURL = URL(fileURLWithPath: "/bin/sleep")
-        app.arguments = ["60"]
-        try app.run()
+        let app = try startInstalledApp()
         defer { app.terminate() }
         if appAlreadyQuit { app.terminate(); app.waitUntilExit() }
 
         let plan = UpdateInstallScript.Plan(
             appPID: app.processIdentifier, appPath: appURL.path, runningPath: appURL.path,
-            dmgPath: dmg.path, version: version, stateDirectory: stateURL.path,
+            dmgPath: dmg.path, version: version, stateDirectory: stateURL.path, isLocal: false,
             policy: UpdatePolicy(bundleID: Self.bundleID, teamID: "NONE", requiresNotarization: false,
                                  fallbackInstallPath: appURL.path))
         let process = UpdateInstallScript.makeProcess(plan, overrides: [
             "PATH": root.appendingPathComponent("bin").path + ":/usr/bin:/bin:/usr/sbin:/sbin",
             "REQUIREMENT": Self.adHocRequirement,
+            "DMG_REQUIREMENT": Self.adHocRequirement,
             "LAUNCH_TIMEOUT": "1",
         ].merging(overrides) { $1 })
-        let output = Pipe()
-        process.standardOutput = output
         try process.run()
 
-        let asked = try output.fileHandleForReading.read(upToCount: 5) == Data("READY".utf8)
+        let ready = stateURL.appendingPathComponent("ready")
+        func isAsked() -> Bool {
+            (try? String(contentsOf: ready, encoding: .utf8)) == "\(process.processIdentifier)\n"
+        }
+        while process.isRunning, !isAsked(), !appAlreadyQuit { usleep(20_000) }
+        let asked = isAsked()
         let versionWhenAsked = asked ? installedVersion : nil
-        if asked, quits { app.terminate() }
+        if asked { try whenAsked() }
+        if asked, quits { app.terminate(); try afterQuit() }
         if asked, interrupt { process.terminate() }
         process.waitUntilExit()
 
@@ -206,6 +366,42 @@ final class UpdateInstallScriptTests: XCTestCase {
         XCTAssertEqual(leftovers, [], line: line)
     }
 
+    private func startInstalledApp() throws -> Process {
+        let app = Process()
+        app.executableURL = appURL.appendingPathComponent("Contents/MacOS/Sample")
+        app.arguments = ["60"]
+        try app.run()
+        return app
+    }
+
+    private func moveApp(to path: String) throws {
+        let old = appURL!
+        appURL = root.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: appURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.moveItem(at: old, to: appURL)
+    }
+
+    /// Processes that run this bundle's executable.
+    private func running(_ app: URL) -> [String] {
+        lines(of: "/usr/sbin/lsof", "-w", "-t", "-a", "-d", "txt", "--",
+              app.appendingPathComponent("Contents/MacOS/Sample").path)
+    }
+
+    /// Everything still running from this test's directory.
+    private func processes() throws -> [String] { lines(of: "/usr/bin/pgrep", "-f", root.lastPathComponent) }
+
+    private func lines(of tool: String, _ arguments: String...) -> [String] {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tool)
+        process.arguments = arguments
+        let output = Pipe()
+        process.standardOutput = output
+        try? process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return String(decoding: data, as: UTF8.self).split(separator: "\n").map(String.init)
+    }
+
     private var installedVersion: String? { version(of: appURL) }
 
     private func version(of app: URL) -> String? {
@@ -219,7 +415,7 @@ final class UpdateInstallScriptTests: XCTestCase {
     /// Working copies next to the app that should have been removed.
     private var leftovers: [String] {
         ((try? FileManager.default.contentsOfDirectory(atPath: appURL.deletingLastPathComponent().path)) ?? [])
-            .filter { $0 != "Sample.app" }
+            .filter { $0 != appURL.lastPathComponent }
     }
 
     private func stub(_ name: String, _ body: String) throws {
@@ -228,34 +424,54 @@ final class UpdateInstallScriptTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
     }
 
-    private func makeApp(at url: URL, version: String) throws {
+    private func makeApp(at url: URL, version: String, minimumSystem: String = "14.0") throws {
         let fm = FileManager.default
         try fm.createDirectory(at: url.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
         try fm.createDirectory(at: url.appendingPathComponent("Contents/Resources"), withIntermediateDirectories: true)
-        try fm.copyItem(atPath: "/usr/bin/true", toPath: url.appendingPathComponent("Contents/MacOS/Sample").path)
+        try fm.copyItem(at: Self.executable.get(), to: url.appendingPathComponent("Contents/MacOS/Sample"))
         try Data("original".utf8).write(to: url.appendingPathComponent("Contents/Resources/data.txt"))
         let info: NSDictionary = [
             "CFBundleIdentifier": Self.bundleID, "CFBundleExecutable": "Sample",
             "CFBundlePackageType": "APPL", "CFBundleShortVersionString": version,
+            "LSMinimumSystemVersion": minimumSystem,
         ]
         try info.write(to: url.appendingPathComponent("Contents/Info.plist"))
         try run("/usr/bin/codesign", "--force", "--sign", "-", url.path)
     }
 
-    private func makeDMG(version: String, tamper: (URL) throws -> Void = { _ in }) throws -> URL {
+    private func makeDMG(version: String, minimumSystem: String = "14.0", tamper: (URL) throws -> Void = { _ in }) throws -> URL {
         let folder = root.appendingPathComponent("dmg-\(UUID().uuidString)")
         let app = folder.appendingPathComponent("Sample.app")
-        try makeApp(at: app, version: version)
+        try makeApp(at: app, version: version, minimumSystem: minimumSystem)
         try tamper(app)
         let dmg = folder.appendingPathExtension("dmg")
         try run("/usr/bin/hdiutil", "create", "-quiet", "-volname", "Sample", "-srcfolder", folder.path, dmg.path)
+        try detachImage(dmg)
+        try signDMG(dmg)
         return dmg
     }
 
-    private func brokenDMG() throws -> URL {
-        let url = root.appendingPathComponent("broken.dmg")
-        try Data("not a disk image".utf8).write(to: url)
-        return url
+    /// `hdiutil create` sometimes leaves its image attached when several run at once.
+    private func detachImage(_ dmg: URL) throws {
+        var isOurs = false
+        for line in lines(of: "/usr/bin/hdiutil", "info") {
+            if line.hasPrefix("image-path") { isOurs = line.contains(dmg.lastPathComponent) }
+            if isOurs, line.hasPrefix("/dev/disk"), let disk = line.split(whereSeparator: \.isWhitespace).first {
+                return try run("/usr/bin/hdiutil", "detach", "-quiet", String(disk))
+            }
+        }
+    }
+
+    private func signDMG(_ dmg: URL) throws {
+        try run("/usr/bin/codesign", "--sign", "-", "--identifier", Self.bundleID, dmg.path)
+    }
+
+    private func makeDMGWithoutVolume() throws -> URL {
+        let raw = root.appendingPathComponent("raw.img"), dmg = root.appendingPathComponent("empty.dmg")
+        try Data(count: 1 << 20).write(to: raw)
+        try run("/usr/bin/hdiutil", "convert", "-quiet", raw.path, "-format", "UDZO", "-o", dmg.path)
+        try signDMG(dmg)
+        return dmg
     }
 
     private func run(_ tool: String, _ arguments: String...) throws {

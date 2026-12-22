@@ -41,6 +41,7 @@ func log(_ text: String) {
         bundleID: Bundle.main.bundleIdentifier!,
         teamID: "T98LK79X2K",
         requiresNotarization: info("DrillRequiresNotarization") == "1",
+        downloadPrefix: "http://127.0.0.1:",
         fallbackInstallPath: Bundle.main.bundlePath
     ))
     lazy var checker = UpdateChecker(url: URL(string: info("DrillFeed")!)!)
@@ -49,6 +50,14 @@ func log(_ text: String) {
         log("launched, can install updates: \(updater.canInstallUpdates)")
         if info("DrillFailsToLaunch") == "1" { log("exiting right away"); exit(1) }
         updater.onInstallFailure = { log("asked to show the failure") }
+        if let seconds = info("DrillBusySeconds").flatMap(Double.init) {
+            let end = Date().addingTimeInterval(seconds)
+            updater.isBusy = { Date() < end }
+            Task {
+                try? await Task.sleep(for: .seconds(seconds))
+                log("no longer busy")
+            }
+        }
         observe()
         updater.checkPostUpdateStatus()
         checker.startPeriodicChecking(appState: state)
@@ -80,6 +89,10 @@ func log(_ text: String) {
     }
 }
 
+if let seconds = info("DrillSlowStart").flatMap(Double.init) {
+    log("starting slowly")
+    Thread.sleep(forTimeInterval: seconds)
+}
 let delegate = MainActor.assumeIsolated { Delegate() }
 NSApplication.shared.delegate = delegate
 NSApplication.shared.setActivationPolicy(.accessory)

@@ -433,6 +433,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.navigationModel.selectedTab = .about
             self?.presentSettings()
         }
+        appUpdater.isBusy = { [weak self] in
+            guard let self else { return false }
+            return self.isTakingInput || !self.askAnythingCoordinator.canStartNewConversation
+        }
         appUpdater.checkPostUpdateStatus()
 
         // Reconcile current mode against the active provider before hotkeys are registered.
@@ -1918,10 +1922,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             appState: appState,
             askAnythingStore: askAnythingStore,
             isBusy: { [weak self] in
-                guard let self else { return true }
-                return ![.hidden, .done, .error].contains(self.appState.barPhase) || self.isEditingManualInput
+                self?.isTakingInput ?? true
             }
         ))
+    }
+
+    /// A dictation is being recorded, processed or edited.
+    private var isTakingInput: Bool {
+        ![.hidden, .done, .error].contains(appState.barPhase) || isEditingManualInput
     }
 
     func applicationWillTerminate(_ notification: Notification) {

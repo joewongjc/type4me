@@ -12,6 +12,9 @@ struct UpdatePolicy: Sendable {
     /// Every published build is notarized (`build-dmg.sh` refuses otherwise), so
     /// one that is not was never meant to reach users.
     var requiresNotarization = true
+    /// Downloads must start with this. The signature decides; this only keeps a
+    /// wrong or edited `updates.json` from sending the app elsewhere.
+    var downloadPrefix = "https://github.com/joewongjc/type4me/releases/download/"
     /// Where to install when the app runs from a disk image or a translocated path.
     let fallbackInstallPath: String
 
@@ -21,13 +24,19 @@ struct UpdatePolicy: Sendable {
         fallbackInstallPath: "/Applications/Type4Me.app"
     )
 
-    /// Signed by this team's Developer ID Application certificate, with our identifier.
-    var requirement: String {
+    /// Signed by this team's Developer ID Application certificate.
+    var teamRequirement: String {
         "anchor apple generic"
             + " and certificate 1[field.1.2.840.113635.100.6.2.6] exists"
             + " and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
             + " and certificate leaf[subject.OU] = \"\(teamID)\""
-            + " and identifier \"\(bundleID)\""
+    }
+
+    /// The same, with our identifier.
+    var requirement: String { teamRequirement + " and identifier \"\(bundleID)\"" }
+
+    func allowsDownload(from url: URL) -> Bool {
+        url.absoluteString.hasPrefix(downloadPrefix) && !url.pathComponents.contains("..")
     }
 
     /// Only an app that meets the requirement itself may update itself. Dev and
@@ -46,8 +55,10 @@ struct UpdatePolicy: Sendable {
 /// Why an update did not happen. The message is built when it is shown, so it
 /// follows the selected language.
 enum UpdateFailure: Equatable {
-    case checksumMissing
+    /// `updates.json` lacks the checksum or points somewhere unexpected.
+    case invalidRelease
     case checksumMismatch
+    case diskFull(needed: Int64)
     case downloadInterrupted
     case download(NSError)
     case fileMissing
@@ -66,6 +77,8 @@ enum UpdateFailure: Equatable {
         case wrongBundleID = "wrong_bundle_id"
         case wrongVersion = "wrong_version"
         case notNewer = "not_newer"
+        case wrongVariant = "wrong_variant"
+        case systemTooOld = "system_too_old"
         case appDidNotQuit = "app_did_not_quit"
         case replaceFailed = "replace_failed"
         case launchFailed = "launch_failed"
@@ -75,9 +88,13 @@ enum UpdateFailure: Equatable {
 
     func message(currentVersion: String) -> String {
         switch self {
-        case .checksumMissing:
-            return L("更新信息不完整，没有下载。请稍后重试，或从 GitHub 手动下载。",
-                     "The update information is incomplete, so nothing was downloaded. Try again later, or download it from GitHub.")
+        case .invalidRelease:
+            return L("更新信息有误，没有下载。请稍后重试，或从 GitHub 手动下载。",
+                     "The update information is not valid, so nothing was downloaded. Try again later, or download it from GitHub.")
+        case .diskFull(let needed):
+            let size = ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)
+            return L("磁盘空间不足，更新需要约 \(size)。请清理后重试。",
+                     "Not enough disk space. The update needs about \(size). Free some space and try again.")
         case .checksumMismatch:
             return L("下载的文件不完整，请重试。", "The downloaded file is damaged. Please try again.")
         case .downloadInterrupted:
@@ -105,6 +122,12 @@ enum UpdateFailure: Equatable {
         case .signatureInvalid, .wrongSigner, .notNotarized, .wrongBundleID:
             return L("下载的安装包没有通过安全检查，不能确认来自 Type4Me，已停止安装。请稍后重试；如果反复出现，请反馈给我们。",
                      "The download did not pass the security check and may not come from Type4Me, so it was not installed. Try again later, and tell us if it keeps happening.")
+        case .systemTooOld:
+            return L("新版本需要更高版本的 macOS。请先升级系统。",
+                     "The new version needs a newer version of macOS. Please update macOS first.")
+        case .wrongVariant:
+            return L("下载的安装包不是你在用的版本类型（云端版或本地版），已停止安装。请稍后重试，或从 GitHub 手动下载。",
+                     "The download is the other edition (cloud or local), so it was not installed. Try again later, or download it from GitHub.")
         case .wrongVersion, .notNewer:
             return L("下载的安装包版本不对，已停止安装。请稍后重试，或从 GitHub 手动下载。",
                      "The download contains the wrong version, so it was not installed. Try again later, or download it from GitHub.")

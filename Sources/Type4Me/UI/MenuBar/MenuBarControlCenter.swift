@@ -816,7 +816,9 @@ struct MenuBarControlCenterView: View {
         case .installing:
             return L("正在安装更新…", "Installing Update…")
         case .failed:
-            return L("重试更新下载", "Retry Update Download")
+            return appUpdater.canRetry(latest: appState.availableUpdates.first)
+                ? L("重试更新下载", "Retry Update Download")
+                : L("手动下载更新…", "Download Update Manually…")
         }
     }
 

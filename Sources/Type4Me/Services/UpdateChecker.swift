@@ -164,7 +164,11 @@ final class UpdateChecker {
             defaults.set(Date().timeIntervalSince1970, forKey: checkIntervalKey)
 
             show(manifest.releases, appState: appState)
-            defaults.set(try JSONEncoder().encode(appState.availableUpdates), forKey: availableUpdatesKey)
+            // Keep the latest one even when it is this version: if the update is
+            // undone, the previous version still knows about it.
+            let latest = manifest.releases.max { compareVersions($1.version, isGreaterThan: $0.version) }
+            let found = appState.availableUpdates.isEmpty ? [latest].compactMap { $0 } : appState.availableUpdates
+            defaults.set(try JSONEncoder().encode(found), forKey: availableUpdatesKey)
             appState.lastUpdateCheck = Date()
         } catch {
             NSLog("[UpdateChecker] fetch failed: \(error)")
@@ -182,6 +186,8 @@ final class UpdateChecker {
 
     private func show(_ releases: [UpdateInfo], appState: AppState) {
         let newer = releases
+            // The version becomes part of file names and URLs.
+            .filter { $0.version.range(of: #"^[0-9]+(\.[0-9]+)+$"#, options: .regularExpression) != nil }
             .filter { compareVersions($0.version, isGreaterThan: currentVersion) }
             .sorted { compareVersions($0.version, isGreaterThan: $1.version) }
         appState.availableUpdates = newer

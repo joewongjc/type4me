@@ -39,10 +39,64 @@ final class AppUpdaterTests: XCTestCase {
         XCTAssertEqual(updater.state, .idle)
     }
 
-    func testReleaseWithoutChecksumIsNotDownloaded() throws {
-        let updater = AppUpdater(canInstallUpdates: true)
-        updater.downloadUpdate(release: try release("9.0", sha: nil))
-        XCTAssertEqual(updater.state, .failed(.checksumMissing))
+    func testReleaseWithoutChecksumOrFromElsewhereIsNotDownloaded() throws {
+        let ours = UpdatePolicy.official.downloadPrefix
+        for (sha, url) in [(nil, nil), ("abc", "https://example.com/a.dmg"), ("abc", "http" + ours.dropFirst(5) + "a.dmg"),
+                           ("abc", ours + "../../../../other/repo/a.dmg"), ("abc", ours + "%2e%2e/a.dmg")] as [(String?, String?)] {
+            let updater = AppUpdater(canInstallUpdates: true)
+            updater.downloadUpdate(release: try release("9.0", sha: sha, url: url))
+            XCTAssertEqual(updater.state, .failed(.invalidRelease), url ?? "no checksum")
+        }
+        XCTAssertTrue(UpdatePolicy.official.allowsDownload(from: try release("9.0", sha: "a").downloadURL(isLocalInstallation: true)))
+    }
+
+    func testAppOwnedByAnotherAdministratorIsNotReplaceable() throws {
+        let app = stateURL.appendingPathComponent("Some.app")
+        XCTAssertTrue(AppUpdater.canReplaceApp(at: app), "not installed yet")
+        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+        XCTAssertTrue(AppUpdater.canReplaceApp(at: app))
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: app.path)
+        XCTAssertFalse(AppUpdater.canReplaceApp(at: app))
+        XCTAssertFalse(AppUpdater.canReplaceApp(at: URL(fileURLWithPath: "/System/Applications/Calculator.app")))
+    }
+
+    func testChecksFreeSpace() {
+        XCTAssertTrue(AppUpdater.hasRoom(for: 1, at: stateURL))
+        XCTAssertFalse(AppUpdater.hasRoom(for: .max, at: stateURL))
+    }
+
+    // MARK: - Quitting for the update
+
+    func testQuitsOnlyWhenNothingIsInProgress() async throws {
+        let installer = try startInstaller()
+        defer { installer.terminate() }
+        let updater = AppUpdater()
+        var busy = true, quits = 0
+        updater.isBusy = { busy }
+        updater.quit = { quits += 1 }
+
+        updater.checkPostUpdateStatus()
+        XCTAssertEqual(updater.state, .installing, "reopened during an update: follow it")
+        XCTAssertTrue(files.contains("installer"), "the running installer still needs its files")
+        try await Task.sleep(for: .seconds(1.5))
+        XCTAssertFalse(updater.isWaitingForIdle, "still checking")
+
+        try write("1\n", to: "ready")
+        try await Task.sleep(for: .seconds(1.5))
+        XCTAssertEqual(quits, 0, "left behind by another installer")
+
+        try write("\(installer.processIdentifier)\n", to: "ready")
+        try await Task.sleep(for: .seconds(2))
+        XCTAssertEqual(quits, 0)
+        XCTAssertTrue(updater.isWaitingForIdle)
+
+        busy = false
+        try await wait { quits > 0 }
+
+        try write("app_did_not_quit\n", to: "result")
+        installer.terminate()
+        try await wait { updater.state == .failed(.install(.appDidNotQuit)) }
+        XCTAssertFalse(updater.isWaitingForIdle)
     }
 
     // MARK: - After the relaunch
@@ -65,21 +119,30 @@ final class AppUpdaterTests: XCTestCase {
         XCTAssertEqual(next.state, .idle, "reported once")
     }
 
-    func testLaunchIsConfirmedOnlyWhileTheInstallerWaits() throws {
+    func testLaunchIsConfirmedOnlyWhileTheInstallerWaitsForThisVersion() async throws {
         let updater = AppUpdater()
+        try write(AppUpdater.currentVersion + "\n", to: "awaiting-launch")
         updater.confirmLaunch()
-        XCTAssertEqual(files, [])
+        XCTAssertEqual(files, ["awaiting-launch"], "no installer")
 
-        try write("\(ProcessInfo.processInfo.processIdentifier)\n", to: "awaiting-launch")
-        updater.checkPostUpdateStatus()
-        XCTAssertEqual(files, ["awaiting-launch"], "not before it has run for a moment")
+        let installer = try startInstaller()
+        defer { installer.terminate() }
+        try write("99.0\n", to: "awaiting-launch")
         updater.confirmLaunch()
+        XCTAssertEqual(files, ["awaiting-launch", "installer"], "the previous version must not confirm the new one")
+
+        try write(AppUpdater.currentVersion + "\n", to: "awaiting-launch")
+        updater.checkPostUpdateStatus()
+        XCTAssertEqual(files, ["awaiting-launch", "installer"], "not before it has run for a moment")
+        try await wait { self.files.contains("launched") }
         XCTAssertEqual(try String(contentsOf: stateURL.appendingPathComponent("launched"), encoding: .utf8),
                        AppUpdater.currentVersion)
     }
 
     func testLeftoversOfAnInterruptedInstallAreRemoved() throws {
-        try write("999999\n", to: "awaiting-launch")
+        // The PID is in use, but not by an installer.
+        try write("\(ProcessInfo.processInfo.processIdentifier)\n", to: "installer")
+        try write("9.0\n", to: "awaiting-launch")
         try write("x", to: "Type4Me-v9.0-cloud.dmg")
         let updater = AppUpdater()
         updater.checkPostUpdateStatus()
@@ -137,7 +200,54 @@ final class AppUpdaterTests: XCTestCase {
         XCTAssertTrue(updated.availableUpdates.isEmpty)
     }
 
+    func testAPreviousVersionThatWasPutBackStillKnowsTheUpdate() async throws {
+        let suite = "AppUpdaterTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let feed = stateURL.appendingPathComponent("updates.json")
+        try write(#"{"latest":"2.1","releases":[{"version":"1.0","date":"d","notes":"n"},{"version":"2.1","date":"d","notes":"n"}]}"#,
+                  to: "updates.json")
+        let new = AppState()
+        await UpdateChecker(url: feed, defaults: defaults, currentVersion: "2.1").checkNow(appState: new)
+        XCTAssertTrue(new.availableUpdates.isEmpty)
+
+        let previous = AppState()
+        UpdateChecker(url: feed, defaults: defaults, currentVersion: "2.0").restoreAvailableUpdates(appState: previous)
+        XCTAssertEqual(previous.availableUpdates.map(\.version), ["2.1"])
+        XCTAssertTrue(AppUpdater().canRetry(latest: previous.availableUpdates.first))
+        XCTAssertFalse(AppUpdater().canRetry(latest: nil))
+    }
+
+    func testMalformedVersionsAreIgnored() async throws {
+        let suite = "AppUpdaterTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let releases = ["9.0/../../x", "9", "9.0-beta", "", "2.1"]
+            .map { #"{"version":"\#($0)","date":"d","notes":"n"}"# }.joined(separator: ",")
+        try write(#"{"latest":"9","releases":[\#(releases)]}"#, to: "updates.json")
+        let state = AppState()
+        await UpdateChecker(url: stateURL.appendingPathComponent("updates.json"), defaults: defaults, currentVersion: "2.0")
+            .checkNow(appState: state)
+        XCTAssertEqual(state.availableUpdates.map(\.version), ["2.1"])
+    }
+
     // MARK: - Helpers
+
+    /// Stands in for the install script, which runs in /bin/bash.
+    private func startInstaller() throws -> Process {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        process.arguments = ["-c", "read"]
+        process.standardInput = Pipe()
+        try process.run()
+        try write("\(process.processIdentifier)\n", to: "installer")
+        return process
+    }
+
+    private func wait(line: UInt = #line, until condition: () -> Bool) async throws {
+        for _ in 0..<100 where !condition() { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertTrue(condition(), line: line)
+    }
 
     private var files: [String] {
         ((try? FileManager.default.contentsOfDirectory(atPath: stateURL.path)) ?? []).sorted()
@@ -147,8 +257,8 @@ final class AppUpdaterTests: XCTestCase {
         try Data(text.utf8).write(to: stateURL.appendingPathComponent(name))
     }
 
-    private func release(_ version: String, sha: String?) throws -> UpdateInfo {
-        let hash = sha.map { ",\"cloud_dmg_sha256\":\"\($0)\"" } ?? ""
+    private func release(_ version: String, sha: String?, url: String? = nil) throws -> UpdateInfo {
+        let hash = (sha.map { ",\"cloud_dmg_sha256\":\"\($0)\"" } ?? "") + (url.map { ",\"cloud_dmg_url\":\"\($0)\"" } ?? "")
         return try JSONDecoder().decode(
             UpdateInfo.self, from: Data("{\"version\":\"\(version)\",\"date\":\"d\",\"notes\":\"n\"\(hash)}".utf8))
     }

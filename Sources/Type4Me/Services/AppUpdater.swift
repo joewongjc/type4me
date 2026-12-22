@@ -26,6 +26,11 @@ final class AppUpdater {
 
     /// The user asked for this install, so its failure should not wait to be found.
     @ObservationIgnored var onInstallFailure: (() -> Void)?
+    /// True while quitting would cut off something the user is doing.
+    @ObservationIgnored var isBusy: () -> Bool = { false }
+    @ObservationIgnored var quit: () -> Void = { NSApplication.shared.terminate(nil) }
+    /// The update is ready and the app restarts as soon as it is no longer busy.
+    private(set) var isWaitingForIdle = false
 
     static let releasesPage = URL(string: "https://github.com/joewongjc/type4me/releases")!
 
@@ -79,11 +84,23 @@ final class AppUpdater {
         retryAttempt = 0
         lastDownloadProgress = 0
         resumeData = nil
-        guard release.dmgSHA256(isLocalInstallation: isLocalInstallation)?.isEmpty == false else {
-            state = .failed(.checksumMissing)
+        let url = release.downloadURL(isLocalInstallation: isLocalInstallation)
+        guard release.dmgSHA256(isLocalInstallation: isLocalInstallation)?.isEmpty == false,
+              policy.allowsDownload(from: url)
+        else {
+            state = .failed(.invalidRelease)
             return
         }
-        let url = release.downloadURL(isLocalInstallation: isLocalInstallation)
+        guard Self.canReplaceApp(at: installTargetURL()) else {
+            state = .failed(.noPermission)
+            return
+        }
+        // The image and the copy made from it exist side by side.
+        let needed = 2 * (release.dmgSize(isLocalInstallation: isLocalInstallation) ?? 0) + Self.spareDiskSpace
+        guard Self.hasRoom(for: needed, at: FileManager.default.homeDirectoryForCurrentUser) else {
+            state = .failed(.diskFull(needed: needed))
+            return
+        }
 
         // Ensure staging directory
         try? FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
@@ -120,8 +137,13 @@ final class AppUpdater {
     }
 
     /// `latest` is used when the failure was reported by a previous run of the app.
+    func canRetry(latest: UpdateInfo?) -> Bool { (currentRelease ?? latest) != nil }
+
     func retryDownload(latest: UpdateInfo?) {
-        guard let release = currentRelease ?? latest else { return }
+        guard let release = currentRelease ?? latest else {
+            NSWorkspace.shared.open(Self.releasesPage)
+            return
+        }
         state = .idle
         retryAttempt = 0
         if resumeData != nil {
@@ -144,8 +166,14 @@ final class AppUpdater {
         }
 
         let targetAppURL = installTargetURL()
-        guard canReplaceApp(at: targetAppURL) else {
+        guard Self.canReplaceApp(at: targetAppURL) else {
             state = .failed(.noPermission)
+            return
+        }
+        let dmgSize = (try? dmgPath.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let needed = Int64(dmgSize) + Self.spareDiskSpace
+        guard Self.hasRoom(for: needed, at: targetAppURL.deletingLastPathComponent()) else {
+            state = .failed(.diskFull(needed: needed))
             return
         }
 
@@ -156,15 +184,10 @@ final class AppUpdater {
             dmgPath: dmgPath.path,
             version: version,
             stateDirectory: stagingDir.path,
+            isLocal: isLocalInstallation,
             policy: policy
         ))
         process.qualityOfService = .userInitiated
-        // Only reached while this app is alive, which means nothing was installed.
-        process.terminationHandler = { [weak self] _ in
-            Task { @MainActor [weak self] in self?.installerDidExit() }
-        }
-        let output = Pipe()
-        process.standardOutput = output
 
         do {
             try process.run()
@@ -175,17 +198,37 @@ final class AppUpdater {
             return
         }
 
-        // The app keeps running until the new version has been copied and checked.
-        Task.detached {
-            guard let line = try? output.fileHandleForReading.read(upToCount: 5),
-                  line == Data("READY".utf8) else { return }
-            await MainActor.run { NSApplication.shared.terminate(nil) }
-        }
+        followInstaller(pid: process.processIdentifier) { process.isRunning }
     }
 
-    private func installerDidExit() {
-        guard case .installing = state else { return }
-        reportInstallFailure(readInstallResult() ?? .unexpected)
+    /// The app keeps running until the new version has been copied and checked,
+    /// then quits once the user is not in the middle of something. If the installer
+    /// ends while this app is still alive, nothing was installed.
+    private func followInstaller(pid: Int32, isRunning: @escaping @MainActor () -> Bool) {
+        state = .installing
+        Task { @MainActor [weak self] in
+            var idleSince: ContinuousClock.Instant?
+            while isRunning() {
+                guard let self else { return }
+                if self.readState("ready") == "\(pid)" {
+                    if self.isBusy() {
+                        idleSince = nil
+                        self.isWaitingForIdle = true
+                    } else if let since = idleSince {
+                        if since.duration(to: .now) >= .seconds(1) {
+                            idleSince = nil
+                            self.quit()
+                        }
+                    } else {
+                        idleSince = .now
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+            guard let self else { return }
+            self.isWaitingForIdle = false
+            self.reportInstallFailure(self.readInstallResult() ?? .unexpected)
+        }
     }
 
     private func reportInstallFailure(_ reason: UpdateFailure.InstallReason) {
@@ -196,19 +239,27 @@ final class AppUpdater {
     }
 
     private func readInstallResult() -> UpdateFailure.InstallReason? {
-        guard let text = try? String(contentsOf: stagingDir.appendingPathComponent("result"), encoding: .utf8)
-        else { return nil }
-        return .init(rawValue: text.trimmingCharacters(in: .whitespacesAndNewlines)) ?? .unexpected
+        readState("result").map { .init(rawValue: $0) ?? .unexpected }
+    }
+
+    private func readState(_ name: String) -> String? {
+        (try? String(contentsOf: stagingDir.appendingPathComponent(name), encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Call at launch: finishes or reports the update that relaunched the app.
     func checkPostUpdateStatus() {
-        if isAwaitingLaunchConfirmation {
-            // The installer still holds the previous version. Give a crash right
-            // after launch the chance to happen before telling it to let go.
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(2))
-                self?.confirmLaunch()
+        if let pid = runningInstaller {
+            if readState("awaiting-launch") == Self.currentVersion {
+                // The installer still holds the previous version. Give a crash right
+                // after launch the chance to happen before telling it to let go.
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(2))
+                    self?.confirmLaunch()
+                }
+            } else {
+                // Reopened by the user while the update is being installed.
+                followInstaller(pid: pid) { [weak self] in self?.runningInstaller == pid }
             }
         } else if let reason = readInstallResult() {
             reportInstallFailure(reason)
@@ -220,18 +271,18 @@ final class AppUpdater {
     /// Tells the installer that this version works. Also called on quit, so
     /// closing the app within the first seconds does not undo the update.
     func confirmLaunch() {
-        guard isAwaitingLaunchConfirmation else { return }
+        guard runningInstaller != nil, readState("awaiting-launch") == Self.currentVersion else { return }
         try? Data(Self.currentVersion.utf8)
             .write(to: stagingDir.appendingPathComponent("launched"), options: .atomic)
     }
 
-    /// The file holds the installer's PID; without that process it is a leftover.
-    private var isAwaitingLaunchConfirmation: Bool {
-        let file = stagingDir.appendingPathComponent("awaiting-launch")
-        guard let text = try? String(contentsOf: file, encoding: .utf8),
-              let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0
-        else { return false }
-        return kill(pid, 0) == 0
+    /// The installer's PID, unless the file is a leftover. The PID may belong to
+    /// something else by now, so the program is checked too.
+    private var runningInstaller: Int32? {
+        guard let pid = readState("installer").flatMap({ Int32($0) }), pid > 0 else { return nil }
+        var path = [CChar](repeating: 0, count: 4096)
+        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return nil }
+        return String(cString: path) == "/bin/bash" ? pid : nil
     }
 
     nonisolated static var currentVersion: String {
@@ -490,16 +541,23 @@ final class AppUpdater {
         return currentURL
     }
 
-    private func canReplaceApp(at url: URL) -> Bool {
+    /// Moving a bundle aside also needs write access to the bundle itself, which
+    /// is missing when another administrator installed it.
+    static func canReplaceApp(at url: URL) -> Bool {
         let fm = FileManager.default
-        let parentPath = url.deletingLastPathComponent().path
-        guard fm.isWritableFile(atPath: parentPath) else { return false }
+        guard fm.isWritableFile(atPath: url.deletingLastPathComponent().path) else { return false }
+        return !fm.fileExists(atPath: url.path) || fm.isWritableFile(atPath: url.path)
+    }
 
-        var isDirectory: ObjCBool = false
-        if fm.fileExists(atPath: url.path, isDirectory: &isDirectory) {
-            return isDirectory.boolValue && fm.isDeletableFile(atPath: url.path)
-        }
-        return true
+    private static let spareDiskSpace: Int64 = 200_000_000
+
+    static func hasRoom(for bytes: Int64, at url: URL) -> Bool {
+        let keys: Set<URLResourceKey> = [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]
+        guard let values = try? url.resourceValues(forKeys: keys) else { return true }
+        // The first one counts space macOS can free, but is 0 on some volumes.
+        let available = max(values.volumeAvailableCapacityForImportantUsage ?? 0,
+                            Int64(values.volumeAvailableCapacity ?? 0))
+        return available >= bytes
     }
 
     // MARK: - SHA256

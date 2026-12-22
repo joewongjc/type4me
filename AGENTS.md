@@ -252,9 +252,12 @@ Serverless sync through Type4Me's own iCloud Drive folder (container `iCloud.com
 `UpdateChecker` reads `updates.json`, `AppUpdater` downloads the DMG, and `UpdateInstallScript` checks and installs it.
 
 - An update must be signed by Developer ID Team `T98LK79X2K` as `com.type4me.app`, be notarized, and have exactly the announced version, newer than the installed one. The values are compiled into the app (`UpdatePolicy.official`): releasing under another team or bundle ID would strand every installed copy.
-- `cloud_dmg_sha256` / `local_dmg_sha256` are required; a release without them cannot be installed from the app.
+- `cloud_dmg_sha256` / `local_dmg_sha256` are required; a release without them cannot be installed from the app. Versions must look like `3.4.2`, downloads must start with `UpdatePolicy.downloadPrefix`, and the DMG itself must be signed by the team (`build-dmg.sh` does this).
 - Dev and self-built apps do not meet the requirement themselves, so they only get a link to the releases page.
-- All checks run on a copy next to the installed app before the app is asked to quit. The previous version is deleted only after the new one creates `launched` in the state directory; the previous release waits for that file, so keep writing it.
+- All checks run on a copy next to the installed app before the app is asked to quit, and again on the installed copy before it is opened. The app quits only when no dictation or answer is in progress (`AppUpdater.isBusy`).
+- The app and the script talk through files in the state directory, listed at the top of `UpdateInstallScript`. The previous version is deleted once the new one creates `launched`, or if it is still running after 3 minutes. The previous release waits for that file, so keep writing it.
+- Identify running versions by file (`lsof`), never by path text: paths can contain Chinese and spaces, and a process keeps its old path after its bundle was renamed. Never put the previous version back while the new one runs.
+- If the new version does not start, the previous one runs on the same data again. A release that changes a data format must keep it readable for the previous version, or back it up first.
 - After changing any of this, run `bash scripts/updater-drill/run.sh <new directory>`. It uses throwaway apps with their own bundle IDs.
 
 ## Permissions Required
