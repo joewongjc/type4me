@@ -41,7 +41,7 @@ final class AccessibilityGrantProgressTests: XCTestCase {
         progress.update(with: snapshot(.warnings), now: start + 2)
         progress.update(with: snapshot(), now: start + 3)
         XCTAssertEqual(progress.step, .addApp)
-        XCTAssertFalse(progress.removesOldEntry)
+        XCTAssertNil(progress.oldEntry)
     }
 
     /// Dismissing the password prompt and then the sheet is a cancel, however
@@ -53,7 +53,8 @@ final class AccessibilityGrantProgressTests: XCTestCase {
         progress.update(with: snapshot(.warnings), now: start + 2)
         progress.update(with: snapshot(), now: start + 10)
         progress.update(with: snapshot(), now: start + 20)
-        XCTAssertEqual(progress, AccessibilityGrantProgress().updated(with: snapshot(), now: start))
+        XCTAssertEqual(progress.step, .addApp)
+        XCTAssertNil(progress.oldEntry)
     }
 
     func testFinishingWithoutAccessSuggestsAnOldEntry() {
@@ -64,7 +65,7 @@ final class AccessibilityGrantProgressTests: XCTestCase {
         XCTAssertEqual(progress.step, .authenticate, "macOS gets a moment to report the grant")
         progress.update(with: snapshot(), now: start + 5)
         XCTAssertEqual(progress.step, .removeOldEntry)
-        XCTAssertTrue(progress.isGuess)
+        XCTAssertEqual(progress.oldEntry, .maybeRefused)
     }
 
     func testClosingTheSheetSoonAfterCancellingThePasswordStartsOver() {
@@ -76,12 +77,12 @@ final class AccessibilityGrantProgressTests: XCTestCase {
             progress.update(with: snapshot(), now: start + 1 + delay)
             progress.update(with: snapshot(), now: start + 10)
             XCTAssertEqual(progress.step, .addApp, "\(delay)")
-            XCTAssertFalse(progress.removesOldEntry, "\(delay)")
+            XCTAssertNil(progress.oldEntry, "\(delay)")
         }
     }
 
     func testOnlyTheUserCanSayThatTheOldEntryIsGone() {
-        var progress = AccessibilityGrantProgress(removesOldEntry: true)
+        var progress = AccessibilityGrantProgress(oldEntry: .refused)
         progress.update(with: snapshot(), now: start)
         progress.update(with: snapshot(prompts: [7]), now: start + 1)
         progress.update(with: snapshot(), now: start + 2)
@@ -92,11 +93,11 @@ final class AccessibilityGrantProgressTests: XCTestCase {
 
         progress.finishRemoval()
         XCTAssertEqual(progress.step, .addApp)
-        XCTAssertTrue(progress.removesOldEntry, "the finished step stays on the checklist")
+        XCTAssertEqual(progress.oldEntry, .refused, "the finished step stays on the checklist")
     }
 
     func testOpeningTheAddSheetLeavesTheRemovalStep() {
-        var progress = AccessibilityGrantProgress(removesOldEntry: true)
+        var progress = AccessibilityGrantProgress(oldEntry: .refused)
         progress.update(with: snapshot(.scopeChoice), now: start)
         XCTAssertEqual(progress.step, .chooseOverride)
     }
@@ -108,13 +109,93 @@ final class AccessibilityGrantProgressTests: XCTestCase {
         adding.update(with: snapshot(.warnings, prompts: [3]), now: start + 1)
         XCTAssertEqual(adding.step, .confirmWarnings)
     }
+
+    /// "Choose Apps" without choosing one looks like a cancel, so it is a question.
+    func testAClosedSheetAsksAboutChooseApps() {
+        var progress = AccessibilityGrantProgress()
+        progress.update(with: snapshot(), now: start)
+        XCTAssertFalse(progress.mayHaveChosenApps)
+        progress.update(with: snapshot(.scopeChoice), now: start + 1)
+        progress.update(with: snapshot(), now: start + 2)
+        XCTAssertEqual(progress.step, .addApp)
+        XCTAssertNil(progress.oldEntry)
+        XCTAssertTrue(progress.mayHaveChosenApps)
+
+        // The list of apps may be tall enough to pass for the warnings.
+        progress.update(with: snapshot(.warnings), now: start + 3)
+        progress.update(with: snapshot(), now: start + 4)
+        XCTAssertEqual(progress.step, .addApp)
+        XCTAssertTrue(progress.mayHaveChosenApps)
+    }
+
+    func testAccessToSomeAppsHasToBeRemovedFirst() {
+        var progress = AccessibilityGrantProgress()
+        progress.update(with: snapshot(.scopeChoice), access: .someApps, now: start)
+        XCTAssertEqual(progress.step, .chooseOverride, "the sheet is still open")
+        progress.update(with: snapshot(), access: .someApps, now: start + 1)
+        XCTAssertEqual(progress.step, .removeOldEntry)
+        XCTAssertEqual(progress.oldEntry, .choseApps)
+
+        progress.finishRemoval()
+        progress.update(with: snapshot(), access: .someApps, now: start + 2)
+        XCTAssertEqual(progress.step, .addApp, "macOS may report the removed entry a little longer")
+        XCTAssertFalse(progress.mayHaveChosenApps)
+        progress.update(with: snapshot(), now: start + 3)
+        progress.update(with: snapshot(), access: .someApps, now: start + 4)
+        XCTAssertEqual(progress.step, .removeOldEntry, "picked again")
+    }
+
+    func testAnotherTryWithoutRemovingItComesBackToTheRemoval() {
+        var progress = AccessibilityGrantProgress(oldEntry: .choseApps)
+        progress.finishRemoval()
+        progress.update(with: snapshot(), access: .someApps, now: start)
+        XCTAssertEqual(progress.step, .addApp)
+        progress.update(with: snapshot(.scopeChoice), access: .someApps, now: start + 1)
+        progress.update(with: snapshot(), access: .someApps, now: start + 2)
+        XCTAssertEqual(progress.step, .removeOldEntry)
+    }
+
+    func testFinishingWithAccessToSomeAppsWaitsForTheGrant() {
+        var progress = AccessibilityGrantProgress()
+        progress.update(with: snapshot(), now: start)
+        progress.update(with: snapshot(.warnings, prompts: [7]), access: .someApps, now: start + 1)
+        progress.update(with: snapshot(), access: .someApps, now: start + 1.2)
+        XCTAssertEqual(progress.step, .authenticate)
+        progress.update(with: snapshot(), access: .someApps, now: start + 5)
+        XCTAssertEqual(progress.oldEntry, .choseApps)
+    }
 }
 
-private extension AccessibilityGrantProgress {
-    func updated(with snapshot: SystemSettingsSnapshot, now: Date) -> Self {
-        var copy = self
-        copy.update(with: snapshot, now: now)
-        return copy
+final class AccessibilityAccessTests: XCTestCase {
+    private let allApps = ["target": "*"]
+
+    func testOnlyAllAppsCountAsPermission() {
+        func access(plain: Bool, all: Bool) -> AccessibilityAccess {
+            PermissionManager.accessibilityAccess(allAppsOption: allApps) { options in
+                XCTAssertEqual(options["AXTrustedCheckOptionPrompt"] as? Bool, false, "never prompts")
+                return options["target"] as? String == "*" ? all : plain
+            }
+        }
+        XCTAssertEqual(access(plain: false, all: false), .none)
+        XCTAssertEqual(access(plain: true, all: false), .someApps)
+        XCTAssertEqual(access(plain: true, all: true), .allApps)
+    }
+
+    func testBeforeMacOS27_3ThePlainCheckDecides() {
+        var checks = 0
+        let access = PermissionManager.accessibilityAccess(allAppsOption: nil) { _ in checks += 1; return true }
+        XCTAssertEqual(access, .allApps)
+        XCTAssertEqual(checks, 1)
+        XCTAssertEqual(PermissionManager.accessibilityAccess(allAppsOption: nil) { _ in false }, .none)
+    }
+
+    func testFindsTheConstantsOfThisMacOS() {
+        XCTAssertNil(PermissionManager.constant("kAXTrustedCheckNoSuchConstant"))
+        if #available(macOS 27.3, *) {
+            XCTAssertNotNil(PermissionManager.allAppsOption)
+        } else {
+            XCTAssertNil(PermissionManager.allAppsOption)
+        }
     }
 }
 
@@ -283,7 +364,7 @@ final class InstalledAppIdentityTests: XCTestCase {
 
 @MainActor
 final class AccessibilityGrantGuideControllerTests: XCTestCase {
-    private var granted = false
+    private var access = AccessibilityAccess.none
     private var requests = 0
     private var presented = 0
     private var events: [String] = []
@@ -293,7 +374,7 @@ final class AccessibilityGrantGuideControllerTests: XCTestCase {
     private func makeController() -> AccessibilityGrantGuideController {
         _ = NSApplication.shared
         let controller = AccessibilityGrantGuideController()
-        controller.hasAccess = { self.granted }
+        controller.readAccess = { self.access }
         controller.requestAccess = { self.requests += 1 }
         controller.readSettings = { self.settings }
         controller.present = { _ in self.presented += 1 }
@@ -313,7 +394,7 @@ final class AccessibilityGrantGuideControllerTests: XCTestCase {
     }
 
     func testDoesNotAppearWhenAccessIsAlreadyThere() {
-        granted = true
+        access = .allApps
         let controller = makeController()
         show(controller)
         XCTAssertEqual(presented, 0)
@@ -327,11 +408,35 @@ final class AccessibilityGrantGuideControllerTests: XCTestCase {
         show(controller)
         XCTAssertEqual(presented, 1)
         XCTAssertTrue(controller.isRunning)
-        granted = true
+        access = .allApps
         controller.tick()
         controller.tick()
         XCTAssertFalse(controller.isRunning)
         XCTAssertEqual(events, ["dismissed", "granted"])
+    }
+
+    func testAccessToSomeAppsIsNotAGrant() throws {
+        let controller = makeController()
+        show(controller)
+        access = .someApps
+        controller.tick()
+        XCTAssertTrue(controller.isRunning)
+        XCTAssertEqual(events, [])
+        XCTAssertEqual(try XCTUnwrap(controller.state).progress.oldEntry, .choseApps)
+        access = .allApps
+        controller.tick()
+        XCTAssertEqual(events, ["dismissed", "granted"])
+    }
+
+    func testStartsWithTheRemovalWhenOnlySomeAppsAreAllowed() throws {
+        access = .someApps
+        let controller = makeController()
+        show(controller, hasStaleEntry: true)
+        XCTAssertEqual(presented, 1)
+        let state = try XCTUnwrap(controller.state)
+        XCTAssertEqual(state.progress.step, .removeOldEntry)
+        XCTAssertEqual(state.progress.oldEntry, .choseApps)
+        controller.dismiss()
     }
 
     func testEndsWhenSystemSettingsStaysClosed() {
@@ -381,7 +486,7 @@ final class AccessibilityGrantGuideControllerTests: XCTestCase {
         XCTAssertEqual(lookups, 0)
 
         let state = try XCTUnwrap(controller.state)
-        state.progress = AccessibilityGrantProgress(removesOldEntry: true)
+        state.progress = AccessibilityGrantProgress(oldEntry: .refused)
         controller.tick()
         controller.tick()
         for _ in 0..<100 where state.app.conflictingCopies.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
@@ -436,7 +541,7 @@ final class AccessibilityGrantGuideLanguageTests: XCTestCase {
                         osVersion: OperatingSystemVersion(majorVersion: 27, minorVersion: 4, patchVersion: 0)),
             app: InstalledAppIdentity(name: "Type4Me", otherEditions: ["Type4Me Dev"]))
         let view = NSHostingView(rootView: AccessibilityGrantGuideView(
-            state: state, onReopenSettings: {}, onStartRemoval: {}, onRemoved: {}, onClose: {}))
+            state: state, onReopenSettings: {}, onStartRemoval: { _ in }, onRemoved: {}, onClose: {}))
         view.frame = NSRect(x: 0, y: 0, width: 328, height: 460)
         let window = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -453,7 +558,17 @@ final class AccessibilityGrantGuideLanguageTests: XCTestCase {
     }
 
     func testAnOpenGuideFollowsTheLanguage() throws {
-        for progress in [AccessibilityGrantProgress(), AccessibilityGrantProgress(removesOldEntry: true)] {
+        var closed = AccessibilityGrantProgress()
+        let main = CGRect(x: 0, y: 0, width: 754, height: 722)
+        closed.update(with: SystemSettingsSnapshot(mainFrame: main, sheet: .scopeChoice))
+        let choosing = closed
+        closed.update(with: SystemSettingsSnapshot(mainFrame: main))
+        XCTAssertTrue(closed.mayHaveChosenApps)
+        let cases = [
+            AccessibilityGrantProgress(), choosing, closed,
+            AccessibilityGrantProgress(oldEntry: .refused), AccessibilityGrantProgress(oldEntry: .choseApps),
+        ]
+        for progress in cases {
             UserDefaults.standard.set("zh", forKey: "tf_language")
             let (openWindow, open) = host(progress)
             let chinese = try image(of: open)

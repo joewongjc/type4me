@@ -17,7 +17,7 @@ final class PermissionGuideModel {
     /// time grant; a denied state sends the user to Settings.
     var micGranted: Bool = false
 
-    /// Whether the app has Accessibility (`AXIsProcessTrusted`).
+    /// Whether the app has Accessibility for all apps.
     var accessibilityGranted: Bool = false
 
     /// System Settings still lists the app as allowed, but for an older

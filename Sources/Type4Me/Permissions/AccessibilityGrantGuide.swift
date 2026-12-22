@@ -104,7 +104,7 @@ struct InstalledAppIdentity: Equatable {
 struct AccessibilityGrantGuideView: View {
     let state: AccessibilityGrantGuideState
     let onReopenSettings: () -> Void
-    let onStartRemoval: () -> Void
+    let onStartRemoval: (AccessibilityGrantProgress.OldEntry) -> Void
     let onRemoved: () -> Void
     /// Clears the old entry for the user; false when that did not work.
     var onRemoveForMe: () async -> Bool = { false }
@@ -164,9 +164,14 @@ struct AccessibilityGrantGuideView: View {
         if let copy = state.app.conflictingCopies.first {
             return L("另一份 App 可能在用这条授权：\(copy)", "Another copy may be using this entry: \(copy)")
         }
-        return state.progress.isGuess
-            ? L("还没生效，可能有条旧授权", "Still no access. There may be an old entry")
-            : L("旧授权没生效，删掉重加", "The old entry isn't working")
+        switch state.progress.oldEntry {
+        case .choseApps:
+            return L("选了「\(pane.chooseAppsButton)」，删掉重加", "“\(pane.chooseAppsButton)” isn't enough")
+        case .maybeRefused:
+            return L("还没生效，可能有条旧授权", "Still no access. There may be an old entry")
+        case .refused, nil:
+            return L("旧授权没生效，删掉重加", "The old entry isn't working")
+        }
     }
 
     private var header: some View {
@@ -187,7 +192,7 @@ struct AccessibilityGrantGuideView: View {
         let adding: [AccessibilityGrantProgress.Step] = [
             .addApp, .chooseOverride, .confirmWarnings, .authenticate,
         ]
-        return state.progress.removesOldEntry ? [.removeOldEntry] + adding : adding
+        return state.progress.oldEntry == nil ? adding : [.removeOldEntry] + adding
     }
 
     private func stepRow(number: Int, step item: AccessibilityGrantProgress.Step) -> some View {
@@ -219,6 +224,13 @@ struct AccessibilityGrantGuideView: View {
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(TF.settingsAccentAmber.opacity(0.12), in: RoundedRectangle(cornerRadius: 5))
+                    }
+                    if item == .addApp, state.progress.mayHaveChosenApps {
+                        Button(L("点了「\(pane.chooseAppsButton)」？先删掉", "Used “\(pane.chooseAppsButton)”?")) {
+                            onStartRemoval(.choseApps)
+                        }
+                        .buttonStyle(.tf(.secondary, size: .small))
+                        .padding(.top, 2)
                     }
                     if item == .removeOldEntry {
                         removalActions
@@ -273,7 +285,7 @@ struct AccessibilityGrantGuideView: View {
         case .addApp:
             L("点「+」，选「\(appName)」", "Click +, choose “\(appName)”")
         case .chooseOverride:
-            L("点「\(pane.overrideButton)」", "Click “\(pane.overrideButton)”")
+            L("点左下角「\(pane.overrideButton)」", "Click “\(pane.overrideButton)”, lower left")
         case .confirmWarnings:
             L("逐个点「\(pane.confirmButton)」，再点左下角按钮", "Click every “\(pane.confirmButton)”, then the lower-left button")
         case .authenticate:
@@ -306,7 +318,7 @@ struct AccessibilityGrantGuideView: View {
                 .buttonStyle(.tf(.ghost, size: .small))
             Spacer(minLength: 0)
             if step != .removeOldEntry {
-                Button(L("已在列表里？", "Already listed?"), action: onStartRemoval)
+                Button(L("已在列表里？", "Already listed?")) { onStartRemoval(.refused) }
                     .buttonStyle(.tf(.ghost, size: .small))
             }
         }
@@ -325,7 +337,7 @@ final class AccessibilityGrantGuideController {
     static let maximumDuration: TimeInterval = 600
 
     // Replaced in tests, which must not prompt or put windows on screen.
-    var hasAccess: () -> Bool = { PermissionManager.hasAccessibilityPermission }
+    var readAccess: () -> AccessibilityAccess = { PermissionManager.accessibilityAccess() }
     var requestAccess: () -> Void = { PermissionManager.promptAccessibilityPermission() }
     var readSettings: () -> SystemSettingsSnapshot = { SystemSettingsWindowLocator.snapshot() }
     var present: (NSPanel) -> Void = { $0.orderFrontRegardless() }
@@ -354,8 +366,10 @@ final class AccessibilityGrantGuideController {
         self.onGranted = onGranted
         self.onDismissed = onDismissed
 
+        let oldEntry: AccessibilityGrantProgress.OldEntry? =
+            readAccess() == .someApps ? .choseApps : hasStaleEntry ? .refused : nil
         let state = AccessibilityGrantGuideState(
-            progress: AccessibilityGrantProgress(removesOldEntry: hasStaleEntry),
+            progress: AccessibilityGrantProgress(oldEntry: oldEntry),
             pane: .current,
             app: .current()
         )
@@ -371,7 +385,7 @@ final class AccessibilityGrantGuideController {
         let hosting = NSHostingView(rootView: AccessibilityGrantGuideView(
             state: state,
             onReopenSettings: { PermissionManager.openAccessibilitySettings() },
-            onStartRemoval: { state.progress = AccessibilityGrantProgress(removesOldEntry: true) },
+            onStartRemoval: { state.progress = AccessibilityGrantProgress(oldEntry: $0) },
             onRemoved: { state.progress.finishRemoval() },
             onRemoveForMe: {
                 guard await removeOldEntry() else { return false }
@@ -416,7 +430,8 @@ final class AccessibilityGrantGuideController {
 
     func tick(now: Date = Date()) {
         guard let state else { return }
-        if hasAccess() {
+        let access = readAccess()
+        if access == .allApps {
             let onGranted = onGranted
             dismiss()
             onGranted?()
@@ -430,7 +445,7 @@ final class AccessibilityGrantGuideController {
 
         let snapshot = readSettings()
         var progress = state.progress
-        progress.update(with: snapshot, now: now)
+        progress.update(with: snapshot, access: access, now: now)
         // Someone who removed the entry by hand may go straight to "+", so the
         // app has to be listed there before they say that it is gone.
         let mayHaveRemovedEntry = progress.closedRemovalPrompts != state.progress.closedRemovalPrompts

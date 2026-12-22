@@ -198,7 +198,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                 SettingsDivider()
 
                 permissionRow(
-                    name: L("辅助功能", "Accessibility"), granted: permissionGuide?.accessibilityGranted ?? AXIsProcessTrusted()
+                    name: L("辅助功能", "Accessibility"), granted: permissionGuide?.accessibilityGranted ?? PermissionManager.hasAccessibilityPermission
                 ) {
                     // Asking macOS directly shows nothing on 27.3 and later.
                     permissionGuide?.beginAccessibilityFlow { AppDelegate.presentSettings() }

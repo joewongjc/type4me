@@ -28,6 +28,16 @@ struct AccessibilityGrantProgress: Equatable, Sendable {
         static func < (lhs: Step, rhs: Step) -> Bool { lhs.rawValue < rhs.rawValue }
     }
 
+    /// Why the list holds an entry for this app that has to go first.
+    enum OldEntry: Equatable, Sendable {
+        case refused
+        /// Only a guess: the steps look finished, but a quickly cancelled
+        /// password prompt looks the same from the outside.
+        case maybeRefused
+        /// "Choose Apps" was picked instead of access to all apps.
+        case choseApps
+    }
+
     /// After a grant the sheet closes together with the password prompt. Closing
     /// it by hand after cancelling the prompt takes longer than this.
     static let sheetCloseTime: TimeInterval = 0.5
@@ -35,11 +45,11 @@ struct AccessibilityGrantProgress: Equatable, Sendable {
     static let settleTime: TimeInterval = 3
 
     private(set) var step: Step
-    /// The list holds an entry for this app that does not work and has to go first.
-    let removesOldEntry: Bool
-    /// The old entry is only a guess: the steps look finished, but a quickly
-    /// cancelled password prompt looks the same from the outside.
-    let isGuess: Bool
+    let oldEntry: OldEntry?
+
+    /// A sheet closed without a grant. Picking "Choose Apps" and cancelling look
+    /// the same from the outside while no app is chosen, so the guide only asks.
+    private(set) var mayHaveChosenApps = false
 
     /// How often a password prompt came and went on the removal step. The entry
     /// may be gone then, or the prompt was cancelled.
@@ -49,20 +59,25 @@ struct AccessibilityGrantProgress: Equatable, Sendable {
     private var unrelatedPrompts: Set<CGWindowID>?
     private var lastPromptAt: Date?
     private var finishedAt: Date?
+    /// macOS may report a removed entry for a moment longer.
+    private var ignoresSomeApps = false
 
-    init(removesOldEntry: Bool = false, isGuess: Bool = false) {
-        self.removesOldEntry = removesOldEntry
-        self.isGuess = isGuess
-        step = removesOldEntry ? .removeOldEntry : .addApp
+    init(oldEntry: OldEntry? = nil) {
+        self.oldEntry = oldEntry
+        step = oldEntry == nil ? .addApp : .removeOldEntry
     }
 
     mutating func finishRemoval() {
         guard step == .removeOldEntry else { return }
         restartAdding()
+        ignoresSomeApps = true
     }
 
-    /// Call only while access is still missing.
-    mutating func update(with snapshot: SystemSettingsSnapshot, now: Date = Date()) {
+    /// Call only while access to all apps is still missing.
+    mutating func update(
+        with snapshot: SystemSettingsSnapshot, access: AccessibilityAccess = .none, now: Date = Date()
+    ) {
+        if access != .someApps { ignoresSomeApps = false }
         // Minimizing System Settings hides its sheets too; keep the place.
         guard snapshot.mainFrame != nil else { return }
 
@@ -77,16 +92,20 @@ struct AccessibilityGrantProgress: Equatable, Sendable {
             unrelatedPrompts = prompts
             lastPromptAt = nil
             finishedAt = nil
+            ignoresSomeApps = false
         case .warnings:
             step = isAuthenticating ? .authenticate : .confirmWarnings
             finishedAt = nil
         case nil:
-            updateWithoutSheet(isAuthenticating: isAuthenticating, prompts: prompts, now: now)
+            updateWithoutSheet(isAuthenticating: isAuthenticating, prompts: prompts, access: access, now: now)
+            if step == .addApp, access == .someApps, !ignoresSomeApps {
+                self = AccessibilityGrantProgress(oldEntry: .choseApps)
+            }
         }
     }
 
     private mutating func updateWithoutSheet(
-        isAuthenticating: Bool, prompts: Set<CGWindowID>, now: Date
+        isAuthenticating: Bool, prompts: Set<CGWindowID>, access: AccessibilityAccess, now: Date
     ) {
         switch step {
         case .removeOldEntry:
@@ -101,24 +120,28 @@ struct AccessibilityGrantProgress: Equatable, Sendable {
             unrelatedPrompts = prompts
         case .chooseOverride:
             restartAdding()
+            mayHaveChosenApps = true
         case .confirmWarnings, .authenticate:
             if isAuthenticating { return }
             if let finishedAt {
                 if now.timeIntervalSince(finishedAt) >= Self.settleTime {
-                    self = AccessibilityGrantProgress(removesOldEntry: true, isGuess: true)
+                    self = AccessibilityGrantProgress(oldEntry: access == .someApps ? .choseApps : .maybeRefused)
                 }
             } else if let lastPromptAt, now.timeIntervalSince(lastPromptAt) <= Self.sheetCloseTime {
                 step = .authenticate
                 finishedAt = now
             } else {
-                // Closed without a password: the user cancelled.
+                // Closed without a password: the user cancelled, or this was the
+                // app list of "Choose Apps", whose size is not known.
                 restartAdding()
+                mayHaveChosenApps = true
             }
         }
     }
 
     private mutating func restartAdding() {
         step = .addApp
+        mayHaveChosenApps = false
         unrelatedPrompts = nil
         lastPromptAt = nil
         finishedAt = nil
