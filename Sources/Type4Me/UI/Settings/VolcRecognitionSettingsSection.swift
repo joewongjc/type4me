@@ -303,8 +303,8 @@ struct VolcRecognitionSettingsSection: View, SettingsCardHelpers {
             settingsOptionRow(
                 L("超时处理", "On Timeout"),
                 subtitle: L(
-                    "超过等待上限后的做法。直接使用当前文本时，服务端尚未返回的末尾文字不会出现在结果里。",
-                    "What happens after the wait limit. With the current text, any ending the server has not returned yet is missing."
+                    "超过等待上限后的做法。使用当前文本时，服务端尚未返回的末尾文字不会出现在结果里；等到完整结果时，服务端连续 5000 ms 没有新文字就重新识别整段录音。",
+                    "What happens after the wait limit. With the current text, any ending the server has not returned yet is missing. When waiting for the full result, the whole recording is recognized again after 5000 ms without new text."
                 ),
                 controlWidth: SettingsControlWidth.standard
             ) {
@@ -319,7 +319,7 @@ struct VolcRecognitionSettingsSection: View, SettingsCardHelpers {
                     ),
                     options: [
                         ("commit", L("使用当前文本", "Use Current Text")),
-                        ("wait", L("继续等待，最多 5000 ms", "Keep Waiting, Up to 5000 ms")),
+                        ("wait", L("等到完整结果", "Wait for the Full Result")),
                     ]
                 )
             }

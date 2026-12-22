@@ -64,9 +64,9 @@ struct VolcTuningSettings: Codable, Sendable, Equatable {
     }()
 
     /// Lets the server close sentences after its default 0.8 s of silence, for a
-    /// faster release at the cost of extra full stops at pauses. Stop returns as
-    /// soon as the final result arrives; the 7 s limit (same total as accurate)
-    /// only matters on slow networks, where 3 s used to drop the tail (#428).
+    /// faster release at the cost of extra full stops at pauses. Stop behaves as
+    /// in the accurate preset: it returns with the final result and never
+    /// delivers text the server has not finished (#428).
     static let fast: VolcTuningSettings = {
         var settings = VolcTuningSettings()
         settings.sendEndWindowSize = false
@@ -76,8 +76,6 @@ struct VolcTuningSettings: Codable, Sendable, Equatable {
         settings.sendVadSegmentDuration = true
         settings.vadSegmentDurationMs = 6000
         settings.contextHistoryLength = 50
-        settings.finalWaitMs = 7000
-        settings.commitOnFinalTimeout = true
         settings.shortRecordingFirstTextWaitMs = 3000
         return settings
     }()

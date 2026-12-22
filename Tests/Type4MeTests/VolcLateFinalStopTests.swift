@@ -3,7 +3,8 @@ import os
 @testable import Type4Me
 
 /// Issue #428: the fast preset gave up on the server's final result after 3 s
-/// and delivered only the sentences confirmed so far. No microphone, network
+/// and delivered only the sentences confirmed so far. Now only a server that has
+/// gone quiet ends the wait, and the recording is recognized again. No microphone, network
 /// or credentials.
 final class VolcLateFinalStopTests: XCTestCase {
 
@@ -27,11 +28,44 @@ final class VolcLateFinalStopTests: XCTestCase {
         XCTAssertLessThan(result.elapsed, .milliseconds(1200))
     }
 
-    func testMissingFinalStillCommitsCurrentTextAfterSevenSeconds() async throws {
-        let result = try await stop(finalAfter: nil)
-        XCTAssertEqual(result.text, "前半段")
+    /// A 160 kbps link needed about 13 s. A retry would have taken 28 s more.
+    func testSlowUploadIsAwaitedWhileTextKeepsArriving() async throws {
+        let result = try await stop(finalAfter: .seconds(10), textEvery: .seconds(1))
+        XCTAssertEqual(result.text, "前半段后半段")
+        XCTAssertEqual(result.retries, 0)
+        XCTAssertLessThan(result.elapsed, .seconds(11))
+    }
+
+    func testQuietServerRetriesDespiteConfirmedText() async throws {
+        let result = try await stop(finalAfter: nil, retryResult: "前半段后半段")
+        XCTAssertEqual(result.text, "前半段后半段")
+        XCTAssertEqual(result.retries, 1)
         XCTAssertGreaterThan(result.elapsed, .milliseconds(6500))
         XCTAssertLessThan(result.elapsed, .milliseconds(8500))
+    }
+
+    func testStreamedTextIsKeptWhenTheRetryFails() async throws {
+        let result = try await stop(finalAfter: nil)
+        XCTAssertEqual(result.text, "前半段")
+        XCTAssertEqual(result.retries, 1)
+    }
+
+    /// Its first text arrives after release, and the final up to seconds later.
+    func testShortRecordingIsAwaitedToo() async throws {
+        let result = try await stop(finalAfter: .milliseconds(2500), textEvery: .milliseconds(300), short: true)
+        XCTAssertEqual(result.text, "前半段后半段")
+        XCTAssertEqual(result.retries, 0)
+    }
+
+    func testCustomSettingCanStillCommitOnTimeout() async throws {
+        var custom = VolcTuningSettings.fast
+        custom.finalWaitMs = 1000
+        custom.commitOnFinalTimeout = true
+        VolcRecognitionProfileStore.save(VolcRecognitionProfile(preset: .custom, custom: custom))
+        let result = try await stop(finalAfter: nil, retryResult: "重试")
+        XCTAssertEqual(result.text, "前半段")
+        XCTAssertEqual(result.retries, 0)
+        XCTAssertLessThan(result.elapsed, .seconds(2))
     }
 
     /// The final cannot be complete when audio was left unsent, so the longer
@@ -56,9 +90,12 @@ final class VolcLateFinalStopTests: XCTestCase {
     }
 
     private func stop(
-        finalAfter: Duration?, sender: Task<Void, Never>? = nil
+        finalAfter: Duration?, textEvery: Duration? = nil, retryResult: String? = nil,
+        short: Bool = false, sender: Task<Void, Never>? = nil
     ) async throws -> (text: String?, retries: Int, elapsed: Duration) {
-        let (session, retries) = try await makeSession(finalAfter: finalAfter, sender: sender)
+        let (session, retries) = try await makeSession(
+            finalAfter: finalAfter, textEvery: textEvery, retryResult: retryResult, short: short, sender: sender
+        )
         let start = ContinuousClock.now
         await session.stopRecording()
         let elapsed = ContinuousClock.now - start
@@ -66,16 +103,22 @@ final class VolcLateFinalStopTests: XCTestCase {
     }
 
     private func makeSession(
-        finalAfter: Duration?, sender: Task<Void, Never>? = nil
+        finalAfter: Duration?, textEvery: Duration? = nil, retryResult: String? = nil,
+        short: Bool = false, sender: Task<Void, Never>? = nil
     ) async throws -> (RecognitionSession, OSAllocatedUnfairLock<Int>) {
         let retries = OSAllocatedUnfairLock(initialState: 0)
         let config = try XCTUnwrap(VolcanoASRConfig(credentials: ["apiKey": "test-not-used"]))
         let session = RecognitionSession()
         await session.prepareRecordingStopForTesting(
-            client: LateFinalStub(finalAfter: finalAfter), config: config, provider: .volcano, audioSender: sender
+            client: LateFinalStub(finalAfter: finalAfter, textEvery: textEvery), config: config, provider: .volcano, audioSender: sender
         ) {
             retries.withLock { $0 += 1 }
-            return nil
+            return retryResult
+        }
+        // `.ready` restarts the recording clock, which makes it a short recording.
+        if short {
+            await session.ingestASREventForTesting(.ready)
+            return (session, retries)
         }
         await session.ingestASREventForTesting(.transcript(RecognitionTranscript(
             confirmedSegments: ["前半段"], partialText: "", authoritativeText: "前半段", isFinal: false
@@ -84,14 +127,18 @@ final class VolcLateFinalStopTests: XCTestCase {
     }
 }
 
-/// Sends the complete text `finalAfter` the end packet, or never when nil.
+/// Sends the complete text `finalAfter` the end packet, or never when nil, and
+/// unfinished text every `textEvery` until then.
 private actor LateFinalStub: SpeechRecognizer {
     private let stream: AsyncStream<RecognitionEvent>
     private let continuation: AsyncStream<RecognitionEvent>.Continuation
     private let finalAfter: Duration?
+    private let textEvery: Duration?
     private var finalTask: Task<Void, Never>?
+    private var textTask: Task<Void, Never>?
 
-    init(finalAfter: Duration?) {
+    init(finalAfter: Duration?, textEvery: Duration?) {
+        self.textEvery = textEvery
         (stream, continuation) = AsyncStream.makeStream()
         self.finalAfter = finalAfter
     }
@@ -101,9 +148,19 @@ private actor LateFinalStub: SpeechRecognizer {
     func sendAudio(_ data: Data) async throws {}
     func endAudio() async throws {
         guard let finalAfter else { return }
+        if let textEvery {
+            textTask = Task { [continuation] in
+                while (try? await Task.sleep(for: textEvery)) != nil {
+                    continuation.yield(.transcript(RecognitionTranscript(
+                        confirmedSegments: ["前半段"], partialText: "后", authoritativeText: "前半段后", isFinal: false
+                    )))
+                }
+            }
+        }
         finalTask = Task { [continuation] in
             try? await Task.sleep(for: finalAfter)
             guard !Task.isCancelled else { return }
+            await self.stopText()
             continuation.yield(.transcript(RecognitionTranscript(
                 confirmedSegments: ["前半段后半段"], partialText: "", authoritativeText: "前半段后半段", isFinal: true
             )))
@@ -111,8 +168,10 @@ private actor LateFinalStub: SpeechRecognizer {
             continuation.finish()
         }
     }
+    private func stopText() { textTask?.cancel() }
     func disconnect() async {
         finalTask?.cancel()
+        textTask?.cancel()
         continuation.finish()
     }
 }

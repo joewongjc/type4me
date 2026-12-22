@@ -966,6 +966,7 @@ actor RecognitionSession {
     private var firstStreamingTextCont: CheckedContinuation<Bool, Never>?
     /// The ASR stream of this recording ended; nothing more will arrive.
     private var asrStreamCompleted = false
+    private var lastTranscriptAt = ContinuousClock.now
 
     // MARK: - Toggle
 
@@ -1985,9 +1986,13 @@ actor RecognitionSession {
         // for any text or for the server to close the stream without text.
         // Phase 2: if text arrives, wait up to 1s for the final result.
         var shortRecordingConnectionFailed = false
+        // Volcano ends every session with a response flagged as its last one.
+        // Without it the text is missing its tail, however complete it looks.
+        var lastResponseMissing = false
         let provider = activeProvider
         let providerIsStreaming = ASRProviderRegistry.capabilities(for: provider, config: currentConfig).isStreaming
         let tuning = VolcTuningStorage.effective(for: provider)
+        let needsLastResponse = provider == .volcano && !tuning.commitOnFinalTimeout
         // With audio left unsent, missing text says nothing about silence: skip
         // the shortcut and let the batch fallback below decide.
         if providerIsStreaming && audioUploadDrained {
@@ -2047,11 +2052,16 @@ actor RecognitionSession {
                 if let client = asrClient {
                     if gotText {
                         await endAudioTask?.value
-                        _ = await awaitFinalTranscript(timeout: .milliseconds(tuning.shortRecordingFinalWaitMs))
+                        let final = await awaitFinalTranscript(timeout: .milliseconds(tuning.shortRecordingFinalWaitMs))
+                        if final == nil, needsLastResponse {
+                            lastResponseMissing = !(await awaitLateLastResponse())
+                        }
                     }
                     DebugFileLogger.log("stop: phase 2 done, streamCompleted=\(asrStreamCompleted) +\(ContinuousClock.now - stopT0)")
 
                     // Drain events + disconnect in background so post-teardown can start
+                    // unless the retry below replaces the text.
+                    if lastResponseMissing { eventConsumptionTask?.cancel() }
                     let evtTask = eventConsumptionTask
                     eventConsumptionTask = nil
                     asrCleanupTask?.cancel()
@@ -2108,9 +2118,14 @@ actor RecognitionSession {
             let finalWaitMs = audioUploadDrained
                 ? tuning.finalWaitMs
                 : min(tuning.finalWaitMs, VolcTuningSettings.hopelessFinalWaitMs)
-            let finalArrived = providerIsStreaming
+            var finalArrived = providerIsStreaming
                 ? await awaitFinalTranscript(timeout: .milliseconds(finalWaitMs)) != nil
                 : false
+            if !finalArrived, needsLastResponse {
+                // On a slow link the server is still receiving audio.
+                if endAudioOK, audioUploadDrained { finalArrived = await awaitLateLastResponse() }
+                lastResponseMissing = !finalArrived
+            }
             let commitWithoutFinal = providerIsStreaming && !finalArrived && tuning.commitOnFinalTimeout
             if finalArrived || commitWithoutFinal {
                 // Fast path: isFinal arrived (or the tuning panel chose to commit
@@ -2140,6 +2155,10 @@ actor RecognitionSession {
                     DebugFileLogger.log("stop: ASR background cleanup done")
                     await self?.clearASRCleanupTask(generation: myGeneration)
                 }
+            } else if lastResponseMissing {
+                await client.disconnect()
+                eventConsumptionTask?.cancel()
+                DebugFileLogger.log("stop: server went quiet without a last response +\(ContinuousClock.now - stopT0)")
             } else {
                 // Non-streaming or isFinal timeout: fall back to full drain.
                 if providerIsStreaming {
@@ -2180,7 +2199,7 @@ actor RecognitionSession {
         let hasUsableStreamingResult = !currentTranscript.confirmedSegments.isEmpty
         let streamingFailed = Self.shouldAttemptBatchFallback(
             uploadFailed: uploadFailed,
-            asrTeardownClean: asrTeardownClean,
+            asrTeardownClean: asrTeardownClean && !lastResponseMissing,
             streamingError: lastStreamingError
         )
         let skipCancelledEmptyRetry = Self.shouldSkipCancelledEmptyRetry(
@@ -2193,7 +2212,7 @@ actor RecognitionSession {
             streamingError: lastStreamingError
         )
         let needsBatchFallback = streamingFailed
-            && (uploadFailed || lastStreamingError != nil || !hasUsableStreamingResult)
+            && (uploadFailed || lastStreamingError != nil || lastResponseMissing || !hasUsableStreamingResult)
             && !skipCancelledEmptyRetry
         if streamingFailed && skipCancelledEmptyRetry {
             DebugFileLogger.log("stop: cancelled stream stayed empty through finalization; skipping batch fallback")
@@ -3258,6 +3277,7 @@ actor RecognitionSession {
             break  // handled above
         case .transcript(let transcript):
             currentTranscript = transcript
+            lastTranscriptAt = .now
             let trimmedDisplay = transcript.displayText.trimmingCharacters(in: .whitespacesAndNewlines)
             let trimmedComposed = transcript.composedText.trimmingCharacters(in: .whitespacesAndNewlines)
             let isPlaceholder = ASRRecognitionMode.isBatchRecordingPlaceholder(trimmedDisplay)
@@ -4033,6 +4053,24 @@ actor RecognitionSession {
                 await self.resumeFinalTranscriptOnTimeout()
             }
         }
+    }
+
+    /// How long Volcano may go without new text while the rest of the audio is
+    /// still uploading. At 150 kbps the longest gap was 1.9 s.
+    private static let lateResponseQuietLimit: Duration = .seconds(5)
+
+    /// Keeps waiting for the last response for as long as new text arrives.
+    /// Starting over with a retry would upload the whole recording again.
+    /// Returns whether the server finished.
+    private func awaitLateLastResponse() async -> Bool {
+        let start = ContinuousClock.now
+        while !asrStreamCompleted {
+            let quietUntil = max(start, lastTranscriptAt) + Self.lateResponseQuietLimit
+            let remaining = quietUntil - .now
+            guard remaining > .zero else { return false }
+            if await awaitFinalTranscript(timeout: remaining) != nil { return true }
+        }
+        return true
     }
 
     private func resumeFinalTranscriptOnTimeout() {
