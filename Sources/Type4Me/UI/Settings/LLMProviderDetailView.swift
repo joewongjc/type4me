@@ -15,6 +15,7 @@ struct LLMProviderDetailView: View, SettingsCardHelpers {
     @State private var llmTestStatus: SettingsTestStatus = .idle
     @State private var testTask: Task<Void, Never>?
     @State private var disableThinking = false
+    @State private var draftRegistration: SettingsDraftCoordinator.Registration?
     @State private var fetchedModelOptions: [FieldOption] = []
     @State private var isFetchingModels = false
     @StateObject private var magpieStatusModel = MagpieProviderStatusModel()
@@ -108,7 +109,7 @@ struct LLMProviderDetailView: View, SettingsCardHelpers {
             }
         }
         .onDisappear {
-            draftCoordinator?.unregister(.llmCredentials)
+            draftCoordinator?.unregister(draftRegistration)
             if provider == .magpie {
                 magpieStatusModel.stop()
             }
@@ -145,7 +146,7 @@ struct LLMProviderDetailView: View, SettingsCardHelpers {
         }
     }
     private func registerDraftParticipant() {
-        draftCoordinator?.register(
+        draftRegistration = draftCoordinator?.register(
             .llmCredentials,
             isDirty: { isDirty },
             save: { saveCredentials() },

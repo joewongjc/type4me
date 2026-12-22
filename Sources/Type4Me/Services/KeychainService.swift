@@ -7,25 +7,17 @@ enum KeychainService {
     private static var cachedCredentials: [String: Any]?
 
     #if DEBUG
-    private static let runningUnderXCTest: Bool = {
-        let process = ProcessInfo.processInfo
-        let processName = process.processName.lowercased()
-        return process.environment["XCTestConfigurationFilePath"] != nil
-            || processName == "xctest"
-            || processName.hasSuffix("packagetests")
-            || (CommandLine.arguments.first?.contains(".xctest") == true)
-    }()
-    private static let keychainScalarService = runningUnderXCTest
+    private static let keychainScalarService = AppDataLocation.isRunningTests
         ? "com.type4me.tests.scalar"
         : "com.type4me.scalar"
-    private static let keychainGroupedService = runningUnderXCTest
+    private static let keychainGroupedService = AppDataLocation.isRunningTests
         ? "com.type4me.tests.grouped"
         : "com.type4me.grouped"
     private static let credentialsDirectoryName = AppDataLocation.profileDirectoryName
 
     /// Exposed internally so tests can fail fast instead of ever touching the
     /// production credential namespace or Application Support file.
-    static var isUsingTestStorage: Bool { runningUnderXCTest }
+    static var isUsingTestStorage: Bool { AppDataLocation.isRunningTests }
     #else
     private static let keychainScalarService = "com.type4me.scalar"
     private static let keychainGroupedService = "com.type4me.grouped"
@@ -694,7 +686,7 @@ enum KeychainService {
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
-        switch SecItemCopyMatching(query as CFDictionary, &result) {
+        switch SecItemStore.current.copyMatching(query as CFDictionary, &result) {
         case errSecSuccess:
             guard let data = result as? Data,
                   let values = try JSONSerialization.jsonObject(with: data) as? [String: String]
@@ -714,17 +706,17 @@ enum KeychainService {
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlocked,
         ]
 
-        let status = SecItemCopyMatching(query as CFDictionary, nil)
+        let status = SecItemStore.current.copyMatching(query as CFDictionary, nil)
         switch status {
         case errSecSuccess:
-            let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+            let updateStatus = SecItemStore.current.update(query as CFDictionary, attributes as CFDictionary)
             guard updateStatus == errSecSuccess else {
                 throw KeychainError.saveFailed(updateStatus)
             }
         case errSecItemNotFound:
             var addQuery = query
             addQuery.merge(attributes) { _, new in new }
-            let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+            let addStatus = SecItemStore.current.add(addQuery as CFDictionary)
             guard addStatus == errSecSuccess else {
                 throw KeychainError.saveFailed(addStatus)
             }
@@ -739,14 +731,14 @@ enum KeychainService {
         query[kSecMatchLimit as String] = kSecMatchLimitOne
 
         var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        let status = SecItemStore.current.copyMatching(query as CFDictionary, &result)
         guard status == errSecSuccess else { return nil }
         return result as? Data
     }
 
     @discardableResult
     private static func deleteSecureValue(service: String, account: String) -> Bool {
-        let status = SecItemDelete(keychainQuery(service: service, account: account) as CFDictionary)
+        let status = SecItemStore.current.delete(keychainQuery(service: service, account: account) as CFDictionary)
         return status == errSecSuccess || status == errSecItemNotFound
     }
 

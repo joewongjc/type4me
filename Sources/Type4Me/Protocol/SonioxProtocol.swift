@@ -4,6 +4,7 @@ enum SonioxProtocolError: Error, LocalizedError, Equatable {
     case invalidEndpoint
     case invalidMessage
     case invalidStartMessage
+    case validationTimedOut
 
     var errorDescription: String? {
         switch self {
@@ -13,6 +14,8 @@ enum SonioxProtocolError: Error, LocalizedError, Equatable {
             return L("Soniox 流式消息无效", "Invalid Soniox streaming message")
         case .invalidStartMessage:
             return L("Soniox 启动消息无效", "Invalid Soniox start message")
+        case .validationTimedOut:
+            return L("Soniox 未响应", "Soniox did not respond")
         }
     }
 }
@@ -49,11 +52,24 @@ enum SonioxProtocol {
         return url
     }
 
+    /// The key goes in the upgrade request's Authorization header: Soniox
+    /// rejects `snx_` keys sent only in the start message, and refuses that
+    /// for every key from 2027-01-15. The cloud proxy authenticates itself.
+    static func buildWebSocketRequest(
+        config: SonioxASRConfig,
+        options: ASRRequestOptions
+    ) throws -> URLRequest {
+        var request = URLRequest(url: try buildWebSocketURL(override: options.cloudProxyURL))
+        if options.cloudProxyURL == nil {
+            request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
     static func buildStartMessage(
         config: SonioxASRConfig,
         options: ASRRequestOptions
     ) throws -> String {
-        let isCloudProxy = options.cloudProxyURL != nil
         var payload: [String: Any] = [
             "model": config.model,
             "audio_format": "pcm_s16le",
@@ -65,11 +81,6 @@ enum SonioxProtocol {
             "language_hints": ["zh", "en"],
             "language_hints_strict": true,
         ]
-        // Only include api_key for direct connections, not cloud proxy
-        if !isCloudProxy {
-            payload["api_key"] = config.apiKey
-        }
-
         let terms = sanitizedTerms(from: options.hotwords)
         if !terms.isEmpty {
             payload["context"] = ["terms": terms]
