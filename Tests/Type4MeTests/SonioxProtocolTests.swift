@@ -29,7 +29,7 @@ final class SonioxProtocolTests: XCTestCase {
             try JSONSerialization.jsonObject(with: Data(message.utf8)) as? [String: Any]
         )
 
-        XCTAssertEqual(payload["api_key"] as? String, "soniox_test_key")
+        XCTAssertNil(payload["api_key"], "the key travels in the Authorization header")
         XCTAssertEqual(payload["model"] as? String, "stt-rt-v6")
         XCTAssertEqual(payload["audio_format"] as? String, "pcm_s16le")
         XCTAssertEqual(payload["sample_rate"] as? Int, 16000)
@@ -46,6 +46,32 @@ final class SonioxProtocolTests: XCTestCase {
         let context = try XCTUnwrap(payload["context"] as? [String: Any])
         let terms = try XCTUnwrap(context["terms"] as? [String])
         XCTAssertEqual(terms, ["Type4Me", "soniox"])
+    }
+
+    func testBuildWebSocketRequest_sendsKeyInAuthorizationHeader() throws {
+        let config = try XCTUnwrap(SonioxASRConfig(credentials: ["apiKey": "snx_test_key"]))
+
+        let request = try SonioxProtocol.buildWebSocketRequest(config: config, options: ASRRequestOptions())
+
+        XCTAssertEqual(request.url?.absoluteString, "wss://stt-rt.soniox.com/transcribe-websocket")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer snx_test_key")
+    }
+
+    func testBuildWebSocketRequest_cloudProxyGetsNoUserKey() throws {
+        let config = try XCTUnwrap(SonioxASRConfig(credentials: ["apiKey": "snx_test_key"]))
+        var options = ASRRequestOptions()
+        options.cloudProxyURL = "wss://proxy.example.com/soniox"
+
+        let request = try SonioxProtocol.buildWebSocketRequest(config: config, options: options)
+        let message = try SonioxProtocol.buildStartMessage(config: config, options: options)
+
+        XCTAssertEqual(request.url?.host, "proxy.example.com")
+        XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertFalse(message.contains("snx_test_key"))
+    }
+
+    func testRegistry_validatesSonioxCredentialsWithServerRoundTrip() {
+        XCTAssertNotNil(ASRProviderRegistry.entry(for: .soniox)?.validator(mode: .streaming))
     }
 
     func testParseServerMessage_buildsTranscriptUpdateAndIgnoresMarkers() throws {
