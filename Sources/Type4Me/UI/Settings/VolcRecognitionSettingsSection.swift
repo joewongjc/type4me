@@ -82,13 +82,13 @@ struct VolcRecognitionSettingsSection: View, SettingsCardHelpers {
         switch preset {
         case .accurate:
             return L(
-                "end_window_size 3000 ms，force_to_speech_time 0。松手后最多等 2000 ms，超时继续等待。2026-10 评测中松手到出字的中位数约 690 ms。",
-                "end_window_size 3000 ms, force_to_speech_time 0. Waits up to 2000 ms after release, then keeps waiting. Median release-to-text in the 2026-10 benchmark: about 690 ms."
+                "end_window_size 3000 ms，force_to_speech_time 0。松手后等到完整结果再出字，服务端没有回应就重新识别整段录音。评测中位数约 690 ms。",
+                "end_window_size 3000 ms, force_to_speech_time 0. Waits for the complete result after release; if the server stops responding, the whole recording is recognized again. Benchmark median about 690 ms."
             )
         case .fast:
             return L(
-                "不发送 end_window_size，由服务端按约 800 ms 静音判停。收到最终结果就立即出字，最多等 7000 ms，超时直接使用当前文本。评测中位数约 520 ms，停顿处出现句号的情况多于「准确」。",
-                "end_window_size not sent, so the server ends sentences after about 800 ms of silence. Finishes as soon as the final result arrives, waiting up to 7000 ms before using the current text. Benchmark median about 520 ms, with more full stops at pauses than Accurate."
+                "不发送 end_window_size，静音约 800 ms 就断句，停顿处的句号比「准确」多。松手后等到完整结果再出字，服务端没有回应就重新识别整段录音。评测中位数约 520 ms。",
+                "end_window_size not sent: sentences end after about 800 ms of silence, with more full stops at pauses than Accurate. Waits for the complete result after release; if the server stops responding, the whole recording is recognized again. Benchmark median about 520 ms."
             )
         case .custom:
             return L("使用下方参数。", "Uses the parameters below.")
