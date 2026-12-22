@@ -400,7 +400,9 @@ final class MenuBarActionCoordinator {
         let updater = appDelegate.appUpdater
         switch updater.state {
         case .idle:
-            if let release = appDelegate.appState.availableUpdates.first {
+            if !updater.canInstallUpdates {
+                NSWorkspace.shared.open(AppUpdater.releasesPage)
+            } else if let release = appDelegate.appState.availableUpdates.first {
                 updater.downloadUpdate(release: release)
             }
         case .downloading:
@@ -408,7 +410,7 @@ final class MenuBarActionCoordinator {
         case .readyToInstall:
             updater.installAndRestart()
         case .failed:
-            updater.retryDownload()
+            updater.retryDownload(latest: appDelegate.appState.availableUpdates.first)
         case .verifying, .installing:
             break
         }

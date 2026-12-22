@@ -13,7 +13,7 @@ final class AppUpdater {
         case verifying
         case readyToInstall
         case installing
-        case failed(String)
+        case failed(UpdateFailure)
     }
 
     private(set) var state: State = .idle
@@ -21,7 +21,15 @@ final class AppUpdater {
 
     /// Detected once at init
     let isLocalInstallation: Bool
+    /// False for Dev and self-built apps, which are not ours to replace.
+    let canInstallUpdates: Bool
 
+    /// The user asked for this install, so its failure should not wait to be found.
+    @ObservationIgnored var onInstallFailure: (() -> Void)?
+
+    static let releasesPage = URL(string: "https://github.com/joewongjc/type4me/releases")!
+
+    private let policy: UpdatePolicy
     private let logger = Logger(subsystem: "com.type4me", category: "AppUpdater")
     private var downloadSession: URLSession?
     private var downloadTask: URLSessionDownloadTask?
@@ -44,11 +52,12 @@ final class AppUpdater {
             .appendingPathComponent("Updates", isDirectory: true)
     }
 
-    private var updateLogURL: URL { stagingDir.appendingPathComponent("update.log") }
-
     // MARK: - Init
 
-    init() {
+    /// `canInstallUpdates` is for tests, which do not run from a signed app.
+    init(policy: UpdatePolicy = .official, canInstallUpdates: Bool? = nil) {
+        self.policy = policy
+        self.canInstallUpdates = canInstallUpdates ?? policy.runningAppQualifies()
         let resourcesURL = Bundle.main.resourceURL
         isLocalInstallation = FileManager.default.fileExists(
             atPath: resourcesURL?.appendingPathComponent("qwen3-asr-server-dist").path ?? ""
@@ -63,11 +72,17 @@ final class AppUpdater {
         default: return
         }
 
+        guard canInstallUpdates else { return }
+
         currentRelease = release
         downloadedVersion = release.version
         retryAttempt = 0
         lastDownloadProgress = 0
         resumeData = nil
+        guard release.dmgSHA256(isLocalInstallation: isLocalInstallation)?.isEmpty == false else {
+            state = .failed(.checksumMissing)
+            return
+        }
         let url = release.downloadURL(isLocalInstallation: isLocalInstallation)
 
         // Ensure staging directory
@@ -104,8 +119,9 @@ final class AppUpdater {
         session?.finishTasksAndInvalidate()
     }
 
-    func retryDownload() {
-        guard let release = currentRelease else { return }
+    /// `latest` is used when the failure was reported by a previous run of the app.
+    func retryDownload(latest: UpdateInfo?) {
+        guard let release = currentRelease ?? latest else { return }
         state = .idle
         retryAttempt = 0
         if resumeData != nil {
@@ -123,84 +139,103 @@ final class AppUpdater {
         let dmgPath = dmgPath(for: version, isLocal: isLocalInstallation)
 
         guard FileManager.default.fileExists(atPath: dmgPath.path) else {
-            state = .failed(L("下载文件不存在", "Downloaded file not found"))
+            state = .failed(.fileMissing)
             return
         }
 
         let targetAppURL = installTargetURL()
         guard canReplaceApp(at: targetAppURL) else {
-            state = .failed(L("没有权限替换应用，请手动安装下载的 DMG",
-                              "No permission to replace the app. Please install the downloaded DMG manually"))
+            state = .failed(.noPermission)
             return
         }
 
-        let signingIdentity = currentSigningIdentity() ?? "-"
-        let scriptURL = stagingDir.appendingPathComponent("updater.sh")
-
-        do {
-            let script = generateUpdaterScript(
-                dmgPath: dmgPath.path,
-                appPath: targetAppURL.path,
-                expectedVersion: version,
-                signingIdentity: signingIdentity,
-                isLocal: isLocalInstallation,
-                stagingDir: stagingDir.path
-            )
-            try script.write(to: scriptURL, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes(
-                [.posixPermissions: 0o755], ofItemAtPath: scriptURL.path
-            )
-        } catch {
-            state = .failed(L("无法生成更新脚本: \(error.localizedDescription)",
-                              "Failed to generate update script: \(error.localizedDescription)"))
-            return
+        let process = UpdateInstallScript.makeProcess(.init(
+            appPID: ProcessInfo.processInfo.processIdentifier,
+            appPath: targetAppURL.path,
+            runningPath: Bundle.main.bundlePath,
+            dmgPath: dmgPath.path,
+            version: version,
+            stateDirectory: stagingDir.path,
+            policy: policy
+        ))
+        process.qualityOfService = .userInitiated
+        // Only reached while this app is alive, which means nothing was installed.
+        process.terminationHandler = { [weak self] _ in
+            Task { @MainActor [weak self] in self?.installerDidExit() }
         }
-
-        // Kill ASR servers before quitting
-        SenseVoiceServerManager.killAllServerProcesses()
-
-        // Launch updater script
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = [scriptURL.path]
-        process.environment = [
-            "APP_PID": "\(ProcessInfo.processInfo.processIdentifier)",
-            "APP_PATH": targetAppURL.path,
-            "DMG_PATH": dmgPath.path,
-            "EXPECTED_VERSION": version,
-            "SIGNING_IDENTITY": signingIdentity,
-            "IS_LOCAL": isLocalInstallation ? "1" : "0",
-            "STAGING_DIR": stagingDir.path,
-            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"
-        ]
-        process.qualityOfService = .utility
+        let output = Pipe()
+        process.standardOutput = output
 
         do {
             try process.run()
             logger.info("Updater script launched, PID=\(process.processIdentifier)")
         } catch {
-            state = .failed(L("无法启动更新脚本: \(error.localizedDescription)",
-                              "Failed to launch update script: \(error.localizedDescription)"))
+            logger.error("Updater script did not start: \(error)")
+            state = .failed(.install(.unexpected))
             return
         }
 
-        // Quit the app
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-            NSApplication.shared.terminate(nil)
+        // The app keeps running until the new version has been copied and checked.
+        Task.detached {
+            guard let line = try? output.fileHandleForReading.read(upToCount: 5),
+                  line == Data("READY".utf8) else { return }
+            await MainActor.run { NSApplication.shared.terminate(nil) }
         }
     }
 
-    /// Check post-update status on launch (called from AppDelegate).
-    func checkPostUpdateStatus() {
-        guard FileManager.default.fileExists(atPath: updateLogURL.path) else { return }
-        defer { cleanupStaging() }
+    private func installerDidExit() {
+        guard case .installing = state else { return }
+        reportInstallFailure(readInstallResult() ?? .unexpected)
+    }
 
-        guard let log = try? String(contentsOf: updateLogURL, encoding: .utf8) else { return }
-        if log.contains("SUCCESS") {
-            logger.info("Post-update check: update succeeded")
-        } else if log.contains("FAILED") {
-            logger.error("Post-update check: update failed, see log")
+    private func reportInstallFailure(_ reason: UpdateFailure.InstallReason) {
+        logger.error("Update was not installed: \(reason.rawValue, privacy: .public)")
+        cleanupStaging()
+        state = .failed(.install(reason))
+        onInstallFailure?()
+    }
+
+    private func readInstallResult() -> UpdateFailure.InstallReason? {
+        guard let text = try? String(contentsOf: stagingDir.appendingPathComponent("result"), encoding: .utf8)
+        else { return nil }
+        return .init(rawValue: text.trimmingCharacters(in: .whitespacesAndNewlines)) ?? .unexpected
+    }
+
+    /// Call at launch: finishes or reports the update that relaunched the app.
+    func checkPostUpdateStatus() {
+        if isAwaitingLaunchConfirmation {
+            // The installer still holds the previous version. Give a crash right
+            // after launch the chance to happen before telling it to let go.
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(2))
+                self?.confirmLaunch()
+            }
+        } else if let reason = readInstallResult() {
+            reportInstallFailure(reason)
+        } else if FileManager.default.fileExists(atPath: stagingDir.path) {
+            cleanupStaging()
         }
+    }
+
+    /// Tells the installer that this version works. Also called on quit, so
+    /// closing the app within the first seconds does not undo the update.
+    func confirmLaunch() {
+        guard isAwaitingLaunchConfirmation else { return }
+        try? Data(Self.currentVersion.utf8)
+            .write(to: stagingDir.appendingPathComponent("launched"), options: .atomic)
+    }
+
+    /// The file holds the installer's PID; without that process it is a leftover.
+    private var isAwaitingLaunchConfirmation: Bool {
+        let file = stagingDir.appendingPathComponent("awaiting-launch")
+        guard let text = try? String(contentsOf: file, encoding: .utf8),
+              let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0
+        else { return false }
+        return kill(pid, 0) == 0
+    }
+
+    nonisolated static var currentVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
     }
 
     func reset() {
@@ -248,7 +283,7 @@ final class AppUpdater {
                         return
                     }
                     guard let fileURL else {
-                        self.state = .failed(L("下载失败", "Download failed"))
+                        self.state = .failed(.download(URLError(.unknown) as NSError))
                         return
                     }
                     self.finalizeDownload(tempURL: fileURL, release: release)
@@ -319,11 +354,7 @@ final class AppUpdater {
             return
         }
 
-        let hasResume = resumeData != nil
-        let msg = hasResume
-            ? L("下载中断，可以继续", "Download interrupted, can resume")
-            : Self.downloadFailureMessage(for: nsError, fallback: error.localizedDescription)
-        state = .failed(msg)
+        state = .failed(resumeData != nil ? .downloadInterrupted : .download(nsError))
     }
 
     private func finalizeDownload(tempURL: URL, release: UpdateInfo) {
@@ -334,21 +365,17 @@ final class AppUpdater {
         do {
             try FileManager.default.moveItem(at: tempURL, to: destination)
         } catch {
-            state = .failed(L("无法保存下载文件: \(error.localizedDescription)",
-                              "Failed to save download: \(error.localizedDescription)"))
+            state = .failed(.cannotSave(error.localizedDescription))
             return
         }
 
-        // SHA256 verification
-        if let expectedHash = release.dmgSHA256(isLocalInstallation: isLocalInstallation),
-           !expectedHash.isEmpty {
-            state = .verifying
-            let actualHash = sha256(fileAt: destination)
-            if actualHash?.lowercased() != expectedHash.lowercased() {
-                try? FileManager.default.removeItem(at: destination)
-                state = .failed(L("文件校验失败，请重新下载", "File verification failed, please retry"))
-                return
-            }
+        // Catches a damaged download. Who made it is checked by the installer.
+        state = .verifying
+        let expectedHash = release.dmgSHA256(isLocalInstallation: isLocalInstallation)
+        guard let expectedHash, sha256(fileAt: destination) == expectedHash.lowercased() else {
+            try? FileManager.default.removeItem(at: destination)
+            state = .failed(.checksumMismatch)
+            return
         }
 
         resumeData = nil
@@ -357,8 +384,7 @@ final class AppUpdater {
     }
 
     private var updaterUserAgent: String {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
-        return "Type4Me-Updater/\(version)"
+        "Type4Me-Updater/\(Self.currentVersion)"
     }
 
     private func downloadResourceTimeout(for release: UpdateInfo) -> TimeInterval {
@@ -456,9 +482,10 @@ final class AppUpdater {
         let path = currentURL.path
         if currentURL.lastPathComponent == "Type4Me-backup.app"
             || path.contains("/Type4Me/Updates/")
+            || path.contains("/.Type4Me-update.")
             || path.contains("/AppTranslocation/")
             || path.hasPrefix("/Volumes/") {
-            return URL(fileURLWithPath: "/Applications/Type4Me.app")
+            return URL(fileURLWithPath: policy.fallbackInstallPath)
         }
         return currentURL
     }
@@ -473,29 +500,6 @@ final class AppUpdater {
             return isDirectory.boolValue && fm.isDeletableFile(atPath: url.path)
         }
         return true
-    }
-
-    // MARK: - Signing Identity
-
-    private func currentSigningIdentity() -> String? {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        proc.arguments = ["-dvvv", Bundle.main.bundlePath]
-        let pipe = Pipe()
-        proc.standardError = pipe
-        proc.standardOutput = FileHandle.nullDevice
-        do {
-            try proc.run()
-            proc.waitUntilExit()
-        } catch { return nil }
-
-        let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        for line in output.split(separator: "\n") {
-            if line.hasPrefix("Authority=") {
-                return String(line.dropFirst("Authority=".count))
-            }
-        }
-        return nil
     }
 
     // MARK: - SHA256
@@ -524,116 +528,15 @@ final class AppUpdater {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    // MARK: - Updater Script
-
-    private func generateUpdaterScript(
-        dmgPath: String,
-        appPath: String,
-        expectedVersion: String,
-        signingIdentity: String,
-        isLocal: Bool,
-        stagingDir: String
-    ) -> String {
-        """
-        #!/bin/bash
-        set -euo pipefail
-        LOG="\(stagingDir)/update.log"
-        exec > "$LOG" 2>&1
-        echo "Type4Me updater started at $(date)"
-        echo "Target app path: \(appPath)"
-        echo "Expected version: \(expectedVersion)"
-        echo "Variant: \(isLocal ? "local" : "cloud")"
-        echo "Current signing identity: \(signingIdentity)"
-
-        # Wait for app to exit
-        while kill -0 "$APP_PID" 2>/dev/null; do sleep 0.2; done
-        sleep 0.5
-        echo "App exited."
-
-        # Mount DMG
-        echo "Mounting DMG..."
-        MOUNT_OUTPUT=$(hdiutil attach -nobrowse -noverify -mountrandom /tmp "$DMG_PATH" 2>&1)
-        MOUNT_POINT=$(echo "$MOUNT_OUTPUT" | grep '/tmp/' | awk '{print $NF}')
-        echo "Mounted at $MOUNT_POINT"
-
-        cleanup_mount() {
-            hdiutil detach "$MOUNT_POINT" 2>/dev/null || true
-        }
-        trap cleanup_mount EXIT
-
-        # Find .app in DMG
-        NEW_APP=$(find "$MOUNT_POINT" -maxdepth 1 -name "*.app" -type d | head -1)
-        if [ -z "$NEW_APP" ] || [ ! -d "$NEW_APP" ]; then
-            echo "ERROR: Type4Me.app not found in DMG"
-            exit 1
-        fi
-        echo "Found: $NEW_APP"
-
-        # Backup current app
-        BACKUP_DIR="$STAGING_DIR/rollback"
-        BACKUP_PATH="$BACKUP_DIR/Type4Me.app"
-        rm -rf "$BACKUP_DIR"
-        mkdir -p "$BACKUP_DIR"
-
-        # Rollback on error
-        rollback() {
-            trap - ERR
-            echo "ERROR: Update failed, rolling back..."
-            if [ -d "$BACKUP_PATH" ]; then
-                rm -rf "$APP_PATH" 2>/dev/null || true
-                ditto "$BACKUP_PATH" "$APP_PATH"
-                echo "Rolled back to backup."
-            fi
-            if [ -d "$APP_PATH" ]; then
-                open "$APP_PATH" &
-            fi
-            echo "FAILED"
-        }
-        trap 'rollback; cleanup_mount' ERR
-
-        if [ -d "$APP_PATH" ]; then
-            echo "Backing up $APP_PATH..."
-            ditto "$APP_PATH" "$BACKUP_PATH"
-        else
-            echo "No existing app at target path; installing fresh."
-        fi
-
-        # Replace app
-        echo "Replacing app bundle..."
-        rm -rf "$APP_PATH"
-        ditto "$NEW_APP" "$APP_PATH"
-
-        INSTALLED_VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Contents/Info.plist")
-        echo "Installed version: $INSTALLED_VERSION"
-        if [ "$INSTALLED_VERSION" != "$EXPECTED_VERSION" ]; then
-            echo "ERROR: Installed version mismatch"
-            exit 1
-        fi
-
-        # Keep the notarized app bundle exactly as shipped in the DMG.
-        codesign --verify --strict --deep "$APP_PATH"
-
-        # Remove quarantine
-        xattr -dr com.apple.quarantine "$APP_PATH" 2>/dev/null || true
-
-        # Cleanup
-        echo "Cleaning up..."
-        rm -f "$DMG_PATH"
-        rm -rf "$BACKUP_DIR"
-
-        # Relaunch
-        echo "Relaunching..."
-        open "$APP_PATH" &
-
-        echo "Update completed successfully at $(date)"
-        echo "SUCCESS"
-        """
-    }
-
     // MARK: - Cleanup
 
+    /// Keeps the log, which is small and the only trace of what went wrong.
     private func cleanupStaging() {
-        try? FileManager.default.removeItem(at: stagingDir)
+        let fm = FileManager.default
+        for file in (try? fm.contentsOfDirectory(at: stagingDir, includingPropertiesForKeys: nil)) ?? []
+        where file.lastPathComponent != "update.log" {
+            try? fm.removeItem(at: file)
+        }
     }
 }
 

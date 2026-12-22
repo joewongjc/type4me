@@ -429,6 +429,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Start periodic update checking
         UpdateChecker.shared.startPeriodicChecking(appState: appState)
         LLMPricingSyncService.shared.start()
+        appUpdater.onInstallFailure = { [weak self] in
+            self?.navigationModel.selectedTab = .about
+            self?.presentSettings()
+        }
         appUpdater.checkPostUpdateStatus()
 
         // Reconcile current mode against the active provider before hotkeys are registered.
@@ -1921,6 +1925,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        appUpdater.confirmLaunch()
         SyncController.shared.stop()
         hotkeyManager.stop()
         inputDeviceChangeObservers.forEach(NotificationCenter.default.removeObserver)

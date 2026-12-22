@@ -247,6 +247,16 @@ Serverless sync through Type4Me's own iCloud Drive folder (container `iCloud.com
 - A settings page that keeps its own copy of a store must reload when sync replaces it (see `.modesDidSync`), or its next save undoes the other Mac's change.
 - The Dev app does not sync: it shares the release app's data but not its preferences.
 
+## In-App Updates
+
+`UpdateChecker` reads `updates.json`, `AppUpdater` downloads the DMG, and `UpdateInstallScript` checks and installs it.
+
+- An update must be signed by Developer ID Team `T98LK79X2K` as `com.type4me.app`, be notarized, and have exactly the announced version, newer than the installed one. The values are compiled into the app (`UpdatePolicy.official`): releasing under another team or bundle ID would strand every installed copy.
+- `cloud_dmg_sha256` / `local_dmg_sha256` are required; a release without them cannot be installed from the app.
+- Dev and self-built apps do not meet the requirement themselves, so they only get a link to the releases page.
+- All checks run on a copy next to the installed app before the app is asked to quit. The previous version is deleted only after the new one creates `launched` in the state directory; the previous release waits for that file, so keep writing it.
+- After changing any of this, run `bash scripts/updater-drill/run.sh <new directory>`. It uses throwaway apps with their own bundle IDs.
+
 ## Permissions Required
 
 | Permission | Purpose |
