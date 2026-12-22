@@ -27,6 +27,10 @@ Options:
 
 Requires: websockets
 
+Environment (required to generate TTS audio; not needed when all audio is cached):
+    VOLC_TTS_APPID     Volcengine speech synthesis app ID
+    VOLC_TTS_TOKEN     Volcengine speech synthesis access token
+
 Volcengine TTS resources:
     seed-tts-1.0    豆包语音合成模型1.0
     seed-tts-2.0    豆包语音合成模型2.0 (更自然)
@@ -71,8 +75,8 @@ VOLC_ASR_RESOURCE = "volc.seedasr.sauc.duration"
 
 # TTS (V3 大模型语音合成)
 VOLC_TTS_URL = "https://openspeech.bytedance.com/api/v3/tts/unidirectional"
-VOLC_TTS_APPID = "6589448556"
-VOLC_TTS_TOKEN = "DMODvsQHb3elsN7M-kLbVfb_xTapQcZH"
+VOLC_TTS_APPID = os.environ.get("VOLC_TTS_APPID", "").strip()
+VOLC_TTS_TOKEN = os.environ.get("VOLC_TTS_TOKEN", "").strip()
 VOLC_TTS_RESOURCE = "seed-tts-1.0"  # or seed-tts-2.0
 
 # ━━ Test Cases ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -747,6 +751,14 @@ async def main():
         cases = [c for c in cases if any(f in t.lower() for t in c.targets)]
     if not cases:
         sys.exit("No test cases match your filter.")
+
+    # -- TTS credentials (only needed when some audio must be generated) --
+    if args.no_cache or any(not (AUDIO_DIR / f"{c.id}.wav").exists() for c in cases):
+        missing = [name for name, value in (("VOLC_TTS_APPID", VOLC_TTS_APPID),
+                                            ("VOLC_TTS_TOKEN", VOLC_TTS_TOKEN)) if not value]
+        if missing:
+            sys.exit(f"Missing environment variable(s): {', '.join(missing)}. "
+                     "Set VOLC_TTS_APPID and VOLC_TTS_TOKEN to generate TTS audio.")
 
     # -- Detect engines --
     engines = []
