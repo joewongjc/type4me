@@ -73,6 +73,16 @@ final class WholeRecordingRetryTests: XCTestCase {
         XCTAssertLessThan(ContinuousClock.now - start, .seconds(2))
     }
 
+    func testAudioIsSentInRecordingSizedPacketsWithoutLosingAByte() async throws {
+        let audio = Data((0..<15_001).map { UInt8(truncatingIfNeeded: $0 / 7) })
+        let client = ScriptedASRStub(replies: [.completed], staysOpen: false, finishesWithoutFinalTranscript: true)
+        let config = try XCTUnwrap(VolcanoASRConfig(credentials: ["apiKey": "test-not-used"]))
+        _ = await RecognitionSession.recognizeWholeRecording(audio, client: client, config: config)
+        let packets = await client.packets
+        XCTAssertEqual(packets.map(\.count), [6400, 6400, 2201])
+        XCTAssertEqual(packets.reduce(Data(), +), audio)
+    }
+
     func testOnlyVolcanoCanFinishWithoutFinalMarker() {
         XCTAssertTrue(VolcASRClient().finishesWithoutFinalTranscript)
         XCTAssertFalse(BailianASRClient().finishesWithoutFinalTranscript)
@@ -116,6 +126,7 @@ private actor ScriptedASRStub: SpeechRecognizer {
     private let staysOpen: Bool
     nonisolated let finishesWithoutFinalTranscript: Bool
     private(set) var disconnects = 0
+    private(set) var packets: [Data] = []
 
     init(replies: [RecognitionEvent], staysOpen: Bool, finishesWithoutFinalTranscript: Bool) {
         (stream, continuation) = AsyncStream.makeStream()
@@ -126,7 +137,7 @@ private actor ScriptedASRStub: SpeechRecognizer {
 
     var events: AsyncStream<RecognitionEvent> { stream }
     func connect(config: any ASRProviderConfig, options: ASRRequestOptions) async throws {}
-    func sendAudio(_ data: Data) async throws {}
+    func sendAudio(_ data: Data) async throws { packets.append(data) }
     func endAudio() async throws {
         for reply in replies { continuation.yield(reply) }
         if !staysOpen { continuation.finish() }

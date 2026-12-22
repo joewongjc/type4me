@@ -45,6 +45,19 @@ final class VolcClosingTests: XCTestCase {
         XCTAssertNil(text)
     }
 
+    /// Sent as one packet, 20 s of audio takes 32 s on this link, and the service
+    /// hangs up after 8 s without a complete packet.
+    func testRetryOnASlowLinkSendsSmallPackets() async throws {
+        let text = try await retry(.regular, audioSeconds: 20, uploadKbps: 160)
+        XCTAssertEqual(text, "把链接发给我。")
+    }
+
+    /// Guards the server above: it must reject what the real service rejects.
+    func testServerGivesUpOnAPacketThatTakesTooLong() async throws {
+        let events = try await eventsAfterEndPacket(.regular, packetSeconds: 20, uploadKbps: 160)
+        XCTAssertEqual(events, ["server error 45000081", "completed"])
+    }
+
     func testOnlyRegularCloseCodesCountAsNormal() {
         XCTAssertTrue(VolcASRClient.isNormalClosure(.normalClosure))
         XCTAssertTrue(VolcASRClient.isNormalClosure(.noStatusReceived))
@@ -72,13 +85,15 @@ final class VolcClosingTests: XCTestCase {
         XCTAssertFalse(VolcMessageFlags.positiveSequence.marksLastMessage)
     }
 
-    private func eventsAfterEndPacket(_ ending: LocalVolcServer.Ending) async throws -> [String] {
-        let server = try await LocalVolcServer.start(ending: ending)
+    private func eventsAfterEndPacket(
+        _ ending: LocalVolcServer.Ending, packetSeconds: Double = 0.2, uploadKbps: Double? = nil
+    ) async throws -> [String] {
+        let server = try await LocalVolcServer.start(ending: ending, uploadKbps: uploadKbps)
         defer { server.stop() }
         let client = VolcASRClient()
         try await client.connect(config: try config(), options: server.options)
         let events = await client.events
-        try await client.sendAudio(Data(count: 6400))
+        try await client.sendAudio(Data(count: Int(packetSeconds * 32000)))
         try await client.endAudio()
         var seen: [String] = []
         for await event in events {
@@ -86,6 +101,7 @@ final class VolcClosingTests: XCTestCase {
             case .transcript(let transcript):
                 seen.append(transcript.displayText + (transcript.isFinal ? " (final)" : ""))
             case .error(VolcASRError.connectionLost): seen.append("connectionLost")
+            case .error(VolcProtocolError.serverError(let code, _)): seen.append("server error \(code ?? 0)")
             case .error(let error): seen.append("\(error)")
             case .completed: seen.append("completed")
             default: break
@@ -95,11 +111,13 @@ final class VolcClosingTests: XCTestCase {
         return seen
     }
 
-    private func retry(_ ending: LocalVolcServer.Ending) async throws -> String? {
-        let server = try await LocalVolcServer.start(ending: ending)
+    private func retry(
+        _ ending: LocalVolcServer.Ending, audioSeconds: Double = 0.2, uploadKbps: Double? = nil
+    ) async throws -> String? {
+        let server = try await LocalVolcServer.start(ending: ending, uploadKbps: uploadKbps)
         defer { server.stop() }
         return await RecognitionSession.recognizeWholeRecording(
-            Data(count: 6400), client: RedirectedVolcClient(options: server.options), config: try config()
+            Data(count: Int(audioSeconds * 32000)), client: RedirectedVolcClient(options: server.options), config: try config()
         )
     }
 
@@ -141,6 +159,9 @@ private final class LocalVolcServer: @unchecked Sendable {
         case cut
     }
 
+    /// How long the real service waits for the next complete packet.
+    private static let packetTimeout: TimeInterval = 8
+
     private let listener: NWListener
 
     var options: ASRRequestOptions {
@@ -151,7 +172,9 @@ private final class LocalVolcServer: @unchecked Sendable {
 
     private init(listener: NWListener) { self.listener = listener }
 
-    static func start(ending: Ending) async throws -> LocalVolcServer {
+    /// With `uploadKbps`, the packet timeout applies to the time a packet of its
+    /// size would need on such a link. Nothing is slowed down.
+    static func start(ending: Ending, uploadKbps: Double? = nil) async throws -> LocalVolcServer {
         let parameters = NWParameters.tcp
         parameters.requiredInterfaceType = .loopback
         parameters.defaultProtocolStack.applicationProtocols.insert(NWProtocolWebSocket.Options(), at: 0)
@@ -159,7 +182,7 @@ private final class LocalVolcServer: @unchecked Sendable {
         let queue = DispatchQueue(label: "volc.test.server")
         listener.newConnectionHandler = { connection in
             connection.start(queue: queue)
-            receive(on: connection, ending: ending)
+            receive(on: connection, ending: ending, uploadKbps: uploadKbps)
         }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             listener.stateUpdateHandler = { state in
@@ -181,12 +204,16 @@ private final class LocalVolcServer: @unchecked Sendable {
 
     func stop() { listener.cancel() }
 
-    private static func receive(on connection: NWConnection, ending: Ending) {
+    private static func receive(on connection: NWConnection, ending: Ending, uploadKbps: Double?) {
         connection.receiveMessage { data, _, _, error in
             guard error == nil, let data else { return }
+            if let uploadKbps, Double(data.count) * 8 / (uploadKbps * 1000) > packetTimeout {
+                send([packetTimeoutError()], on: connection) { connection.forceCancel() }
+                return
+            }
             let header = try? VolcHeader.decode(from: data)
             guard header?.messageType == .audioOnlyRequest, header?.flags == .lastPacketNoSequence else {
-                receive(on: connection, ending: ending)
+                receive(on: connection, ending: ending, uploadKbps: uploadKbps)
                 return
             }
             var responses = [response("把链接", definite: false, flags: .positiveSequence)]
@@ -225,6 +252,15 @@ private final class LocalVolcServer: @unchecked Sendable {
         }
         // Let the client read the responses before the connection goes away.
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.1, execute: next)
+    }
+
+    private static func packetTimeoutError() -> Data {
+        let message = Data("Timed out waiting for the next audio packet".utf8)
+        var data = Data([0x11, 0xF0, 0x10, 0x00])
+        data.append(contentsOf: withUnsafeBytes(of: UInt32(45_000_081).bigEndian, Array.init))
+        data.append(contentsOf: withUnsafeBytes(of: UInt32(message.count).bigEndian, Array.init))
+        data.append(message)
+        return data
     }
 
     private static func response(_ text: String, definite: Bool, flags: VolcMessageFlags) -> Data {

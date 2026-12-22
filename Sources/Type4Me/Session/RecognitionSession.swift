@@ -4171,7 +4171,7 @@ actor RecognitionSession {
             }
         }
 
-        // Other providers: fresh streaming connection with all audio at once
+        // Other providers: fresh streaming connection, audio sent without pacing
         let resultTask = Task.detached { () -> String? in
             guard let client = ASRProviderRegistry.createClient(for: provider, config: config) else { return nil }
             return await Self.recognizeWholeRecording(audio, client: client, config: config)
@@ -4210,7 +4210,14 @@ actor RecognitionSession {
         defer { quietTimer?.cancel() }
         do {
             try await client.connect(config: config, options: ASRRequestOptions(enablePunc: true))
-            try await client.sendAudio(audio)
+            // Packets of the size used while recording. On a slow link one packet
+            // with everything takes longer than Volcano waits for the next one
+            // (about 8 s, error 45000081).
+            let packetSize = AudioCaptureEngine.chunkByteSize
+            for offset in stride(from: 0, to: audio.count, by: packetSize) {
+                try Task.checkCancellation()
+                try await client.sendAudio(Data(audio.dropFirst(offset).prefix(packetSize)))
+            }
             try await client.endAudio()
 
             var latestText = ""
