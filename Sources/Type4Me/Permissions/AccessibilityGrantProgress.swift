@@ -41,6 +41,10 @@ struct AccessibilityGrantProgress: Equatable, Sendable {
     /// cancelled password prompt looks the same from the outside.
     let isGuess: Bool
 
+    /// How often a password prompt came and went on the removal step. The entry
+    /// may be gone then, or the prompt was cancelled.
+    private(set) var closedRemovalPrompts = 0
+
     /// Prompts that were open before the current step could have caused them.
     private var unrelatedPrompts: Set<CGWindowID>?
     private var lastPromptAt: Date?
@@ -88,7 +92,11 @@ struct AccessibilityGrantProgress: Equatable, Sendable {
         case .removeOldEntry:
             // A password prompt that came and went may have been cancelled, so
             // only the user can say that the entry is gone.
-            break
+            guard !isAuthenticating, let lastPromptAt,
+                  now.timeIntervalSince(lastPromptAt) >= Self.sheetCloseTime
+            else { return }
+            self.lastPromptAt = nil
+            closedRemovalPrompts += 1
         case .addApp:
             unrelatedPrompts = prompts
         case .chooseOverride:

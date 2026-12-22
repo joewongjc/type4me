@@ -15,7 +15,7 @@ final class AccessibilityGrantGuideState {
     }
     @ObservationIgnored var onOldEntryRemoved: (() -> Void)?
     let pane: AccessibilitySettingsPane
-    let app: InstalledAppIdentity
+    var app: InstalledAppIdentity
 
     init(progress: AccessibilityGrantProgress, pane: AccessibilitySettingsPane, app: InstalledAppIdentity) {
         self.progress = progress
@@ -31,7 +31,8 @@ struct InstalledAppIdentity: Equatable {
     let otherEditions: [String]
     /// Paths of differently signed copies with this bundle ID, such as a
     /// self-built app next to the release. macOS keeps one entry per bundle ID,
-    /// so removing or replacing it takes access away from them.
+    /// so removing or replacing it takes access away from them. Looked up only
+    /// when an entry is about to be removed.
     var conflictingCopies: [String] = []
 
     @MainActor
@@ -41,30 +42,55 @@ struct InstalledAppIdentity: Equatable {
             .compactMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }
             .map(displayName(of:))
         let name = displayName(of: Bundle.main.bundleURL)
-        return InstalledAppIdentity(
-            name: name,
-            otherEditions: others.filter { $0 != name },
-            conflictingCopies: conflictingCopies(
-                among: Bundle.main.bundleIdentifier.map(NSWorkspace.shared.urlsForApplications(withBundleIdentifier:)) ?? [],
-                own: Bundle.main.bundleURL,
+        return InstalledAppIdentity(name: name, otherEditions: others.filter { $0 != name })
+    }
+
+    @MainActor
+    static func findConflictingCopies() async -> [String] {
+        guard let bundleID = Bundle.main.bundleIdentifier else { return [] }
+        let copies = NSWorkspace.shared.urlsForApplications(withBundleIdentifier: bundleID)
+        let own = Bundle.main.bundleURL
+        return await Task.detached(priority: .userInitiated) {
+            conflictingCopies(
+                among: copies, own: own,
+                ownRequirement: AccessibilityGrantRecord().currentRequirement,
                 requirement: AccessibilityGrantRecord.designatedRequirement(ofAppAt:)
             )
-        )
+        }.value
     }
 
     static func conflictingCopies(
-        among copies: [URL], own: URL, requirement: (URL) -> String?
+        among copies: [URL], own: URL, ownRequirement: String?, requirement: (URL) -> String?
     ) -> [String] {
-        guard let ownRequirement = requirement(own) else { return [] }
+        guard let ownRequirement else { return [] }
         return copies
             .filter { $0.standardizedFileURL.path != own.standardizedFileURL.path }
+            .filter { canReadSilently($0) }
             // Copies with the same signature are refused along with this one.
             .filter { requirement($0).map { $0 != ownRequirement } ?? false }
             .map { ($0.path as NSString).abbreviatingWithTildeInPath }
     }
 
+    /// Whether macOS lets the app read there without asking the user. It guards
+    /// Desktop, Documents, Downloads, iCloud Drive, other apps' data and external
+    /// or network volumes. A guide for one permission must not raise another.
+    static func canReadSilently(
+        _ url: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Bool {
+        let guarded = ["/Volumes", "/Network", "/System/Volumes"]
+            + ["Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures", ".Trash"]
+            .map { home.appendingPathComponent($0).path }
+        func isGuarded(_ path: String) -> Bool {
+            guarded.contains { (path + "/").lowercased().hasPrefix(($0 + "/").lowercased()) }
+        }
+        // Following links reads the disk, so the path itself is checked first.
+        return !isGuarded(url.standardizedFileURL.path) && !isGuarded(url.resolvingSymlinksInPath().path)
+    }
+
     private static func displayName(of url: URL) -> String {
-        let name = FileManager.default.displayName(atPath: url.path)
+        // The localized name is read from the app itself.
+        let name = url == Bundle.main.bundleURL || canReadSilently(url)
+            ? FileManager.default.displayName(atPath: url.path) : url.lastPathComponent
         return name.hasSuffix(".app") ? String(name.dropLast(4)) : name
     }
 }
@@ -278,7 +304,7 @@ struct AccessibilityGrantGuideView: View {
             guard !others.isEmpty else { return nil }
             return L("不是 \(others.joined(separator: "、"))", "Not \(others.joined(separator: " or "))")
         case .chooseOverride:
-            return L("不是 \(pane.chooseAppsButton)", "Not \(pane.chooseAppsButton)")
+            return L("不是「\(pane.chooseAppsButton)」", "Not “\(pane.chooseAppsButton)”")
         case .confirmWarnings, .authenticate:
             return nil
         }
@@ -319,6 +345,7 @@ final class AccessibilityGrantGuideController {
     var requestAccess: () -> Void = { PermissionManager.promptAccessibilityPermission() }
     var readSettings: () -> SystemSettingsSnapshot = { SystemSettingsWindowLocator.snapshot() }
     var present: (NSPanel) -> Void = { $0.orderFrontRegardless() }
+    var findConflictingCopies: () async -> [String] = { await InstalledAppIdentity.findConflictingCopies() }
 
     private var panel: PermissionDragPanel?
     private var hosting: NSHostingView<AccessibilityGrantGuideView>?
@@ -328,6 +355,7 @@ final class AccessibilityGrantGuideController {
     private var lastRequestAt = Date.distantPast
     private var settingsLastSeenAt = Date()
     private var openedAt = Date()
+    private var didLookForCopies = false
     private var onGranted: (() -> Void)?
     private var onDismissed: (() -> Void)?
 
@@ -396,6 +424,7 @@ final class AccessibilityGrantGuideController {
         state = nil
         onGranted = nil
         lastRequestAt = .distantPast
+        didLookForCopies = false
         let onDismissed = onDismissed
         self.onDismissed = nil
         onDismissed?()
@@ -418,8 +447,13 @@ final class AccessibilityGrantGuideController {
         let snapshot = readSettings()
         var progress = state.progress
         progress.update(with: snapshot, now: now)
+        // Someone who removed the entry by hand may go straight to "+", so the
+        // app has to be listed there before they say that it is gone.
+        let mayHaveRemovedEntry = progress.closedRemovalPrompts != state.progress.closedRemovalPrompts
         if progress != state.progress { state.progress = progress }
-        if progress.step == .addApp { requestListingIfNeeded() }
+        if mayHaveRemovedEntry { lastRequestAt = .distantPast }
+        if mayHaveRemovedEntry || progress.step == .addApp { requestListingIfNeeded() }
+        if progress.step == .removeOldEntry { lookForCopies(state) }
 
         if snapshot.mainFrame != nil {
             settingsLastSeenAt = now
@@ -436,6 +470,12 @@ final class AccessibilityGrantGuideController {
         guard Date().timeIntervalSince(lastRequestAt) > Self.requestInterval else { return }
         lastRequestAt = Date()
         requestAccess()
+    }
+
+    private func lookForCopies(_ state: AccessibilityGrantGuideState) {
+        guard !didLookForCopies else { return }
+        didLookForCopies = true
+        Task { state.app.conflictingCopies = await findConflictingCopies() }
     }
 
     private func layOut(beside settings: CGRect?) {

@@ -86,6 +86,9 @@ final class AccessibilityGrantProgressTests: XCTestCase {
         progress.update(with: snapshot(prompts: [7]), now: start + 1)
         progress.update(with: snapshot(), now: start + 2)
         XCTAssertEqual(progress.step, .removeOldEntry, "the prompt may have been cancelled")
+        XCTAssertEqual(progress.closedRemovalPrompts, 1)
+        progress.update(with: snapshot(), now: start + 3)
+        XCTAssertEqual(progress.closedRemovalPrompts, 1, "counted once")
 
         progress.finishRemoval()
         XCTAssertEqual(progress.step, .addApp)
@@ -239,11 +242,42 @@ final class InstalledAppIdentityTests: XCTestCase {
 
         let copies = [own, backup, selfBuilt, unsigned]
         XCTAssertEqual(
-            InstalledAppIdentity.conflictingCopies(among: copies, own: own) { requirements[$0] },
+            InstalledAppIdentity.conflictingCopies(among: copies, own: own, ownRequirement: "team") { requirements[$0] },
             ["/Builds/Type4Me.app"])
         XCTAssertEqual(
-            InstalledAppIdentity.conflictingCopies(among: copies, own: selfBuilt) { requirements[$0] },
+            InstalledAppIdentity.conflictingCopies(among: copies, own: selfBuilt, ownRequirement: "ad hoc") { requirements[$0] },
             ["/Applications/Type4Me.app", "/Backup/Type4Me.app"])
+    }
+
+    /// Reading in these places makes macOS ask for access to them.
+    func testNeverOpensCopiesInGuardedPlaces() {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let guarded = ["Desktop", "Documents/Builds", "downloads", "Library/Mobile Documents/com~apple~CloudDocs"]
+            .map { home.appendingPathComponent("\($0)/Type4Me.app") }
+            + [URL(fileURLWithPath: "/Volumes/Disk/Type4Me.app")]
+        var opened: [URL] = []
+        let found = InstalledAppIdentity.conflictingCopies(
+            among: guarded, own: URL(fileURLWithPath: "/Applications/Type4Me.app"), ownRequirement: "team"
+        ) { opened.append($0); return "ad hoc" }
+        XCTAssertEqual(found, [])
+        XCTAssertEqual(opened, [])
+
+        for path in ["/Applications/Type4Me.app", home.path + "/Applications/Type4Me.app", home.path + "/Downloads2/Type4Me.app"] {
+            XCTAssertTrue(InstalledAppIdentity.canReadSilently(URL(fileURLWithPath: path)), path)
+        }
+    }
+
+    func testALinkIntoAGuardedPlaceIsGuardedToo() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let downloads = root.appendingPathComponent("Downloads")
+        try FileManager.default.createDirectory(
+            at: downloads.appendingPathComponent("Type4Me.app"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let link = root.appendingPathComponent("Builds")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: downloads)
+        let home = root.resolvingSymlinksInPath()
+        XCTAssertFalse(InstalledAppIdentity.canReadSilently(link.appendingPathComponent("Type4Me.app"), home: home))
+        XCTAssertTrue(InstalledAppIdentity.canReadSilently(root.appendingPathComponent("Type4Me.app"), home: home))
     }
 }
 
@@ -253,6 +287,7 @@ final class AccessibilityGrantGuideControllerTests: XCTestCase {
     private var requests = 0
     private var presented = 0
     private var events: [String] = []
+    private var lookups = 0
     private var settings = SystemSettingsSnapshot(mainFrame: CGRect(x: 0, y: 0, width: 754, height: 722))
 
     private func makeController() -> AccessibilityGrantGuideController {
@@ -262,6 +297,10 @@ final class AccessibilityGrantGuideControllerTests: XCTestCase {
         controller.requestAccess = { self.requests += 1 }
         controller.readSettings = { self.settings }
         controller.present = { _ in self.presented += 1 }
+        controller.findConflictingCopies = {
+            self.lookups += 1
+            return ["/Builds/Type4Me.app"]
+        }
         return controller
     }
 
@@ -309,10 +348,46 @@ final class AccessibilityGrantGuideControllerTests: XCTestCase {
     func testDoesNotWatchAnOpenSystemSettingsForever() {
         let controller = makeController()
         show(controller)
-        controller.tick(now: Date() + AccessibilityGrantGuideController.maximumDuration - 5)
+        controller.tick(now: Date() + 9 * 60)
         XCTAssertTrue(controller.isRunning)
-        controller.tick(now: Date() + AccessibilityGrantGuideController.maximumDuration + 5)
+        controller.tick(now: Date() + 11 * 60)
         XCTAssertFalse(controller.isRunning)
+    }
+
+    func testAsksAgainOnceTheEntryMayHaveBeenRemovedByHand() throws {
+        let controller = makeController()
+        show(controller, hasStaleEntry: true)
+        let state = try XCTUnwrap(controller.state)
+        XCTAssertEqual(requests, 1)
+
+        let main = settings.mainFrame
+        settings = SystemSettingsSnapshot(mainFrame: main, authenticationPrompts: [7])
+        controller.tick(now: Date() + 1)
+        XCTAssertEqual(requests, 1)
+        settings = SystemSettingsSnapshot(mainFrame: main)
+        controller.tick(now: Date() + 2)
+        controller.tick(now: Date() + 3)
+        XCTAssertEqual(requests, 2, "the app has to be under + already")
+        XCTAssertEqual(state.progress.step, .removeOldEntry, "the prompt may have been cancelled")
+        XCTAssertEqual(events, [])
+        controller.dismiss()
+    }
+
+    func testLooksForOtherCopiesOnlyBeforeRemovingAnEntry() async throws {
+        let controller = makeController()
+        show(controller)
+        controller.tick()
+        await Task.yield()
+        XCTAssertEqual(lookups, 0)
+
+        let state = try XCTUnwrap(controller.state)
+        state.progress = AccessibilityGrantProgress(removesOldEntry: true)
+        controller.tick()
+        controller.tick()
+        for _ in 0..<100 where state.app.conflictingCopies.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(lookups, 1)
+        XCTAssertEqual(state.app.conflictingCopies, ["/Builds/Type4Me.app"])
+        controller.dismiss()
     }
 
     func testRemovingTheOldEntryIsReportedAndAsksAgain() throws {
