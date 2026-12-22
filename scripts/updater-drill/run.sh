@@ -14,6 +14,7 @@
 # FOREIGN_APP is any installed app signed by another team.
 # SLOW_START is how many seconds the slow new version needs to start (default 30).
 # With 200 it is slower than the installer waits, and has to stay all the same.
+# ONLY is a list of cases to run instead of all, such as "update inuse".
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")/../.." && /bin/pwd -P)"
@@ -315,6 +316,46 @@ case_olderoffered() {
     wait_for "$1" "nothing to install" 30 || true
     check "$1" "an older version is not offered" eval "has $1 'nothing to install' && is_version $1 1.0"
 }
+# hold_device <case>: reads the device of the mounted disk image until 2 seconds
+# after its volume was unmounted. The installer is stopped in short steps, or it
+# would be done with the image before this can open it.
+hold_device() {
+    local state image installer device="" step deadline=$((SECONDS + 60))
+    state="$(state_dir "$1")"; image="$state/Type4Me-v2.0-cloud.dmg"
+    until installer=$(cat "$state/installer" 2>/dev/null) && [ -n "$installer" ]; do
+        [ "$SECONDS" -lt "$deadline" ] || return 0
+        sleep 0.05
+    done
+    while [ -z "$device" ] && [ "$SECONDS" -lt "$deadline" ] && kill -STOP "$installer" 2>/dev/null; do
+        for step in 1 2 3 4 5; do
+            if mount | grep -F "$state/mount" >/dev/null; then
+                device=$(hdiutil info | awk -v image="$image" '/^image-path/ { ours = index($0, image) } ours && /^\/dev\/disk/ { print $1; exit }')
+                break
+            fi
+            sleep 0.2
+        done
+        [ -z "$device" ] || exec 7<"$device"
+        kill -CONT "$installer"
+        sleep 0.05
+    done
+    [ -n "$device" ] || return 0
+    note "$1" "holding $device"
+    while mount | grep -F "$state/mount" >/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.1; done
+    sleep 2
+    note "$1" "attached while held: $(hdiutil info | grep "^image-path" | grep -cF "$image" || true)"
+    exec 7<&-
+}
+case_inuse() { # something reads the disk image's device while it is detached
+    make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY"; publish "$1" 2.0 "$OUT/new/$1.app"
+    hold_device "$1" & start "$1" DrillBusySeconds=45
+    wait_until_ready "$1" || true
+    check "$1" "the image stayed attached while its device was in use" has "$1" "attached while held: 1"
+    check "$1" "then detached by the name of its device" grep "The disk image was detached as /dev/disk" "$(state_dir "$1")/update.log"
+    check "$1" "not attached any more" eval "! hdiutil info | grep '^image-path' | grep -F '$(state_dir "$1")/'"
+    wait_for "$1" "\[2.0 .*launched" 90 || true
+    for _ in $(seq 40); do no_leftovers "$1" && break; sleep 0.3; done
+    check "$1" "2.0 installed and running" eval "is_version $1 2.0 && intact $1 && one_running $1 && no_leftovers $1"
+}
 case_mountfailure() { # a signed disk image without a volume
     dd if=/dev/zero of="$OUT/new/$1.img" bs=1m count=1 2>/dev/null
     hdiutil convert -quiet "$OUT/new/$1.img" -format UDZO -o "$OUT/new/$1.dmg"
@@ -353,8 +394,9 @@ case_remembered() {
         eval "launches $1 2 && is_version $1 1.0 && [ \"\$(events $1 | grep -c 'restored updates: \\[\"2.0\"\\], badge: true')\" = 1 ]"
 }
 
-CASES="update slowstart busy reopened hangs tampered dmgsigner adhoc unnotarized wrongversion downgrade olderoffered mountfailure damaged nochecksum newfails remembered"
+CASES="update slowstart busy reopened hangs tampered dmgsigner adhoc unnotarized wrongversion downgrade olderoffered inuse mountfailure damaged nochecksum newfails remembered"
 [ -z "$FOREIGN_APP" ] || CASES="$CASES otherteam"
+CASES="${ONLY:-$CASES}"
 mkdir -p "$OUT/new" "$OUT/results"
 running=0
 for name in $CASES; do
