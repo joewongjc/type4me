@@ -216,3 +216,23 @@ sequenceDiagram
 | 首页 ASR 提醒描述 | `点击前往模型页配置 API Key 或本地模型` | `Click to set up API keys or local models` |
 | 首页 LLM 提醒标题 | `需配置默认文本润色模型` | `Configure Text Polishing Model` |
 | 首页 LLM 提醒描述 | `用于智能纠错、标点与改写` | `Used for smart punctuation and rewriting` |
+
+---
+
+## 附：macOS 27.3 起的辅助功能授权（2026-12）
+
+macOS 27.3 把「辅助功能」页改名为「系统与App保护覆盖」，同时改了授权方式。以下在 27.4 上实测：
+
+- App 请求授权时系统不再弹窗，也不会把 App 加进列表，只会放进「+」菜单的「最近请求」。
+- 列表不接受拖入，也没有开关。要依次点「+」、选 App、点「覆盖系统保护」、逐项点「好」、点「允许系统与App保护覆盖」、输入密码。
+- 「选取App」（蓝色）只授权控制个别 App，不能用来监听全局快捷键，引导里会提醒别点。
+
+对应实现：
+
+| 部分 | 做法 |
+| --- | --- |
+| `AccessibilitySettingsPane` | 从系统设置自带的文案表读页面名和按钮名，并据此判断走新流程还是旧的拖拽流程；Apple 再改名也能跟上。 |
+| `AccessibilityGrantGuide` | 27.3 起使用。贴在系统设置右侧（放不下就左侧）的步骤清单，不放在下方，因为「+」在窗口底边、菜单向下展开。每步只写一句动作，容易点错的用短标签提示，不加解释。 |
+| `AccessibilityGrantProgress` | 只看系统设置的窗口尺寸和密码弹窗是否出现来推进步骤，不需要任何权限。密码弹窗在 27.4 上是系统设置自己的窗口（260×370），不是单独的系统进程。 |
+| `AccessibilityGrantRecord` | 记下获得授权时的代码签名要求；签名变了又没有授权，就是「列表里显示已允许、实际无效」，引导先删旧条目。 |
+| `PermissionDragOverlay` | 只用于 27.2 及更早版本。 |

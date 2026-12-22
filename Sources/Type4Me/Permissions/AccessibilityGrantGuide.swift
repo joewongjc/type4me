@@ -1,0 +1,345 @@
+import AppKit
+import Observation
+import SwiftUI
+
+// MARK: - State
+
+@MainActor
+@Observable
+final class AccessibilityGrantGuideState {
+    var progress: AccessibilityGrantProgress
+    let pane: AccessibilitySettingsPane
+    let app: InstalledAppIdentity
+
+    init(progress: AccessibilityGrantProgress, pane: AccessibilitySettingsPane, app: InstalledAppIdentity) {
+        self.progress = progress
+        self.pane = pane
+        self.app = app
+    }
+}
+
+/// How this copy of the app appears in System Settings, and which other
+/// Type4Me editions sit next to it there.
+struct InstalledAppIdentity: Equatable {
+    let name: String
+    let otherEditions: [String]
+
+    @MainActor
+    static func current() -> InstalledAppIdentity {
+        let others = [AppDataLocation.productionBundleID, AppDataLocation.devBundleID]
+            .filter { $0 != Bundle.main.bundleIdentifier }
+            .compactMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }
+            .map(displayName(of:))
+        let name = displayName(of: Bundle.main.bundleURL)
+        return InstalledAppIdentity(name: name, otherEditions: others.filter { $0 != name })
+    }
+
+    private static func displayName(of url: URL) -> String {
+        let name = FileManager.default.displayName(atPath: url.path)
+        return name.hasSuffix(".app") ? String(name.dropLast(4)) : name
+    }
+}
+
+// MARK: - View
+
+/// Checklist shown beside System Settings while the user grants access on
+/// macOS 27.3 and later. It quotes the buttons exactly as System Settings
+/// labels them and highlights the current step. One action per step; what is
+/// easy to get wrong is a short tag, not another sentence.
+struct AccessibilityGrantGuideView: View {
+    let state: AccessibilityGrantGuideState
+    let onReopenSettings: () -> Void
+    let onStartRemoval: () -> Void
+    let onRemoved: () -> Void
+    let onClose: () -> Void
+
+    @AppStorage(SettingsTheme.storageKey) private var settingsTheme = SettingsTheme.defaultValue.rawValue
+    @AppStorage("tf_language") private var language = AppLanguage.systemDefault
+
+    /// Transparent margin for the shadow. The controller subtracts it when it
+    /// lines the card up with System Settings.
+    static let shadowInset: CGFloat = 24
+    static let cardWidth: CGFloat = 280
+
+    private var pane: AccessibilitySettingsPane { state.pane }
+    private var step: AccessibilityGrantProgress.Step { state.progress.step }
+    private var appName: String { state.app.name }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            header
+            if step == .removeOldEntry {
+                Text(L("旧授权没生效，删掉重加", "The old entry isn't working"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(TF.settingsAccentAmber)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(steps.enumerated()), id: \.element) { index, item in
+                    stepRow(number: index + 1, step: item)
+                }
+            }
+            SettingsDivider()
+            footer
+        }
+        .padding(16)
+        .frame(width: Self.cardWidth, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: TF.cornerLG, style: .continuous)
+                .fill(TF.settingsWindowBackground)
+                .shadow(color: .black.opacity(0.14), radius: 12, x: 0, y: 4)
+                .overlay(
+                    RoundedRectangle(cornerRadius: TF.cornerLG, style: .continuous)
+                        .strokeBorder(TF.settingsBorder, lineWidth: 0.5)
+                )
+        )
+        .padding(Self.shadowInset)
+        .foregroundStyle(TF.settingsText)
+        .preferredColorScheme(SettingsTheme.resolve(settingsTheme).colorScheme)
+        .id(language)
+    }
+
+    private var header: some View {
+        HStack(spacing: 10) {
+            Image(nsImage: NSApp.applicationIconImage ?? NSImage())
+                .resizable()
+                .frame(width: 28, height: 28)
+                .accessibilityHidden(true)
+            Text(L("给「\(appName)」授权", "Allow “\(appName)”"))
+                .font(.system(size: 14, weight: .semibold))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            TFCloseButton(action: onClose)
+        }
+    }
+
+    private var steps: [AccessibilityGrantProgress.Step] {
+        let adding: [AccessibilityGrantProgress.Step] = [
+            .addApp, .chooseOverride, .confirmWarnings, .authenticate,
+        ]
+        return state.progress.removesOldEntry ? [.removeOldEntry] + adding : adding
+    }
+
+    private func stepRow(number: Int, step item: AccessibilityGrantProgress.Step) -> some View {
+        let isCurrent = item == step
+        let isDone = item < step
+        return HStack(alignment: .top, spacing: 10) {
+            ZStack {
+                Circle().fill(isCurrent ? TF.settingsNavActive : TF.settingsControl)
+                if isDone {
+                    Image(systemName: "checkmark").font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(TF.settingsAccentGreen)
+                } else {
+                    Text("\(number)").font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(isCurrent ? TF.settingsOnStrong : TF.settingsTextSecondary)
+                }
+            }
+            .frame(width: 20, height: 20)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title(of: item))
+                    .font(.system(size: 12.5, weight: isCurrent ? .semibold : .regular))
+                    .foregroundStyle(isCurrent ? TF.settingsText : TF.settingsTextSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if isCurrent {
+                    if let pitfall = pitfall(of: item) {
+                        Text(pitfall)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(TF.settingsAccentAmber)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(TF.settingsAccentAmber.opacity(0.12), in: RoundedRectangle(cornerRadius: 5))
+                    }
+                    if item == .removeOldEntry {
+                        Button(L("已删掉", "Removed"), action: onRemoved)
+                            .buttonStyle(.tf(.secondary, size: .small))
+                            .padding(.top, 2)
+                    }
+                }
+            }
+            .padding(.top, 2)
+            Spacer(minLength: 0)
+        }
+        .padding(8)
+        .background(isCurrent ? TF.settingsBg : .clear, in: RoundedRectangle(cornerRadius: TF.cornerMD))
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(isCurrent ? .isSelected : [])
+    }
+
+    private func title(of item: AccessibilityGrantProgress.Step) -> String {
+        switch item {
+        case .removeOldEntry:
+            L("选中旧的「\(appName)」，点「−」", "Remove the old “\(appName)” with −")
+        case .addApp:
+            L("点「+」，选「\(appName)」", "Click +, choose “\(appName)”")
+        case .chooseOverride:
+            L("点灰色的「\(pane.overrideButton)」", "Click the gray “\(pane.overrideButton)”")
+        case .confirmWarnings:
+            L("逐个点「\(pane.confirmButton)」，再点左下角按钮", "Click every “\(pane.confirmButton)”, then the lower-left button")
+        case .authenticate:
+            L("输入 Mac 密码", "Enter your Mac password")
+        }
+    }
+
+    private func pitfall(of item: AccessibilityGrantProgress.Step) -> String? {
+        switch item {
+        case .removeOldEntry, .addApp:
+            let others = state.app.otherEditions
+            guard !others.isEmpty else { return nil }
+            return L("不是 \(others.joined(separator: "、"))", "Not \(others.joined(separator: " or "))")
+        case .chooseOverride:
+            return L("不是蓝色的", "Not the blue one")
+        case .confirmWarnings, .authenticate:
+            return nil
+        }
+    }
+
+    private var footer: some View {
+        HStack(spacing: 4) {
+            Button(L("重新打开", "Reopen"), action: onReopenSettings)
+                .buttonStyle(.tf(.ghost, size: .small))
+            Spacer(minLength: 0)
+            if !state.progress.removesOldEntry {
+                Button(L("已在列表里？", "Already listed?"), action: onStartRemoval)
+                    .buttonStyle(.tf(.ghost, size: .small))
+            }
+        }
+    }
+}
+
+// MARK: - Controller
+
+@MainActor
+final class AccessibilityGrantGuideController {
+
+    /// "Recently Requested" drops an app some time after it asked.
+    private static let requestInterval: TimeInterval = 60
+    private static let settingsClosedTimeout: TimeInterval = 120
+
+    private var panel: PermissionDragPanel?
+    private var hosting: NSHostingView<AccessibilityGrantGuideView>?
+    private var state: AccessibilityGrantGuideState?
+    private var timer: Timer?
+    private var lastRequestAt = Date.distantPast
+    private var settingsLastSeenAt = Date()
+    private var onGranted: (() -> Void)?
+    private var onDismissed: (() -> Void)?
+
+    func show(
+        hasStaleEntry: Bool,
+        onGranted: @escaping () -> Void,
+        onDismissed: @escaping () -> Void
+    ) {
+        dismiss()
+        self.onGranted = onGranted
+        self.onDismissed = onDismissed
+
+        let state = AccessibilityGrantGuideState(
+            progress: AccessibilityGrantProgress(removesOldEntry: hasStaleEntry),
+            pane: .current,
+            app: .current()
+        )
+        self.state = state
+        settingsLastSeenAt = Date()
+
+        let hosting = NSHostingView(rootView: AccessibilityGrantGuideView(
+            state: state,
+            onReopenSettings: { PermissionManager.openAccessibilitySettings() },
+            onStartRemoval: { state.progress = AccessibilityGrantProgress(removesOldEntry: true) },
+            onRemoved: { state.progress.finishRemoval() },
+            onClose: { [weak self] in self?.dismiss() }
+        ))
+        let panel = PermissionDragPanel(contentRect: NSRect(origin: .zero, size: hosting.fittingSize))
+        panel.contentView = hosting
+        self.hosting = hosting
+        self.panel = panel
+
+        requestListingIfNeeded()
+        tick()
+        panel.orderFrontRegardless()
+
+        // `.common` keeps the panel attached while System Settings is dragged.
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    func dismiss() {
+        timer?.invalidate()
+        timer = nil
+        panel?.orderOut(nil)
+        panel = nil
+        hosting = nil
+        state = nil
+        onGranted = nil
+        lastRequestAt = .distantPast
+        let onDismissed = onDismissed
+        self.onDismissed = nil
+        onDismissed?()
+    }
+
+    private func tick() {
+        guard let state else { return }
+        if PermissionManager.hasAccessibilityPermission {
+            let onGranted = onGranted
+            dismiss()
+            onGranted?()
+            return
+        }
+
+        let snapshot = SystemSettingsWindowLocator.snapshot()
+        var progress = state.progress
+        progress.update(with: snapshot)
+        if progress != state.progress { state.progress = progress }
+        if progress.step == .addApp { requestListingIfNeeded() }
+
+        if snapshot.mainFrame != nil {
+            settingsLastSeenAt = Date()
+        } else if Date().timeIntervalSince(settingsLastSeenAt) > Self.settingsClosedTimeout {
+            dismiss()
+            return
+        }
+        layOut(beside: snapshot.mainFrame)
+    }
+
+    /// Asking puts the app under "Recently Requested". On these macOS versions
+    /// it shows no alert.
+    private func requestListingIfNeeded() {
+        guard Date().timeIntervalSince(lastRequestAt) > Self.requestInterval else { return }
+        lastRequestAt = Date()
+        PermissionManager.promptAccessibilityPermission()
+    }
+
+    private func layOut(beside settings: CGRect?) {
+        guard let panel, let hosting else { return }
+        let size = hosting.fittingSize
+        let screen = settings.flatMap { frame in NSScreen.screens.first { $0.frame.intersects(frame) } }
+            ?? NSScreen.main ?? NSScreen.screens.first
+        guard let visible = screen?.visibleFrame else { return }
+        let frame = Self.panelFrame(size: size, beside: settings, in: visible)
+        if panel.frame != frame { panel.setFrame(frame, display: true) }
+    }
+
+    /// Beside System Settings, never below it: "+" sits at the bottom edge and
+    /// its menu opens downwards.
+    static func panelFrame(size: CGSize, beside settings: CGRect?, in visible: CGRect) -> CGRect {
+        let inset = AccessibilityGrantGuideView.shadowInset
+        let card = CGSize(width: size.width - inset * 2, height: size.height - inset * 2)
+        let gap: CGFloat = 12
+        var origin = CGPoint(x: visible.maxX - card.width - gap, y: visible.maxY - card.height - gap)
+        if let settings {
+            if settings.maxX + gap + card.width <= visible.maxX {
+                origin.x = settings.maxX + gap
+            } else if settings.minX - gap - card.width >= visible.minX {
+                origin.x = settings.minX - gap - card.width
+            }
+            // Otherwise overlap the right edge, which holds no control the steps need.
+            origin.y = min(settings.maxY, visible.maxY) - card.height
+        }
+        origin.y = max(visible.minY, origin.y)
+        return CGRect(
+            x: (origin.x - inset).rounded(), y: (origin.y - inset).rounded(),
+            width: size.width, height: size.height
+        )
+    }
+}

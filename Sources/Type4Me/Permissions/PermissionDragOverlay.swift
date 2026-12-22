@@ -6,7 +6,8 @@ import UniformTypeIdentifiers
 
 /// A non-activating floating panel that rides underneath the System Settings
 /// window, carrying a draggable representation of Type4Me.app so the user
-/// can drop it directly into the Accessibility list.
+/// can drop it directly into the Accessibility list. Only for macOS 27.2 and
+/// earlier; later versions refuse the drop, see `AccessibilityGrantGuide`.
 ///
 /// Shadow is painted entirely inside the SwiftUI content (via a soft shadow
 /// on a rounded material shape). The native `hasShadow` is left off so we
@@ -47,9 +48,10 @@ final class PermissionDragPanel: NSPanel {
 private struct PermissionDragOverlayView: View {
 
     let appName: String
+    /// The page title as System Settings shows it.
+    let permissionName: String
     @AppStorage(SettingsTheme.storageKey) private var settingsTheme = SettingsTheme.defaultValue.rawValue
     @AppStorage("tf_language") private var language = AppLanguage.systemDefault
-    private var permissionName: String { L("辅助功能", "Accessibility") }
     let iconImage: NSImage
 
     /// Outer padding reserved for the drop shadow. Must be matched by the
@@ -130,7 +132,7 @@ private struct PermissionDragOverlayView: View {
         // the live `Type4Me.app` bundle URL so the target (System Settings
         // Accessibility list) gets a real file-URL drop, which TCC treats
         // the same as the "+" button's file-picker result.
-        .accessibilityLabel(L("拖动 Type4Me 到辅助功能列表", "Drag Type4Me into the Accessibility list"))
+        .accessibilityLabel(L("拖动 \(appName) 到\(permissionName)列表", "Drag \(appName) into the \(permissionName) list"))
         .onDrag {
             let provider = NSItemProvider()
             let url = Bundle.main.bundleURL as NSURL
@@ -167,8 +169,9 @@ final class PermissionDragOverlayController {
     ///
     /// - Parameters:
     ///   - appName: Name shown in the instruction and on the drag chip.
+    ///   - permissionName: Title of the System Settings page.
     ///   - onGranted: Called once `AXIsProcessTrusted()` flips to true.
-    func show(appName: String, onGranted: @escaping () -> Void) {
+    func show(appName: String, permissionName: String, onGranted: @escaping () -> Void) {
         dismiss()
         self.onGranted = onGranted
 
@@ -184,6 +187,7 @@ final class PermissionDragOverlayController {
 
         let rootView = PermissionDragOverlayView(
             appName: appName,
+            permissionName: permissionName,
             iconImage: iconImage
         )
         let hosting = NSHostingView(rootView: rootView)
