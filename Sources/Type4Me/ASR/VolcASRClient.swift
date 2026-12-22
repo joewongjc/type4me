@@ -175,6 +175,10 @@ actor VolcASRClient: SpeechRecognizer {
     // MARK: - State
 
     private var webSocketTask: URLSessionWebSocketTask?
+    /// The connection `connect` is still opening, kept so that `disconnect` can
+    /// cancel it. It is not in `webSocketTask` yet, because a stop during the
+    /// handshake must not send the end packet ahead of the buffered audio.
+    private var openingTask: URLSessionWebSocketTask?
     private var session: URLSession?
     private var receiveGeneration = 0
 
@@ -272,11 +276,18 @@ actor VolcASRClient: SpeechRecognizer {
         lastTranscriptTime = nil
         transcriptAccumulator = VolcTranscriptAccumulator(cjkAwareJoin: tuning.cjkAwareJoin)
         NSLog("[ASR] Sending full_client_request (%d bytes), connectId=%@", message.count, connectId)
+        openingTask = task
         do {
             try await task.send(.data(message))
+            // `disconnect` may have run just as the connection opened.
+            guard openingTask === task else { throw CancellationError() }
+            openingTask = nil
         } catch {
             task.cancel(with: .goingAway, reason: nil)
             session.invalidateAndCancel()
+            // Nobody is waiting for the reason any more, so don't probe for it.
+            guard openingTask === task else { throw CancellationError() }
+            openingTask = nil
             NSLog("[ASR] WebSocket send failed: %@, probing for server error...", String(describing: error))
             if let serverError = await Self.probeServerError(request: request) {
                 throw serverError
@@ -442,6 +453,8 @@ actor VolcASRClient: SpeechRecognizer {
         receiveGeneration &+= 1
         let socket = webSocketTask
         webSocketTask = nil
+        openingTask?.cancel()
+        openingTask = nil
         // Use URLSessionTask.cancel() here instead of the graceful WebSocket
         // close overload. At teardown the transcript is already settled; a
         // pending close handshake would keep CFNetwork continuations alive.

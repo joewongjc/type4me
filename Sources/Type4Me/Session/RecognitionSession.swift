@@ -4255,7 +4255,8 @@ actor RecognitionSession {
         func giveUpWithoutAnswer() {
             guard let noAnswerLimit else { return }
             quietTimer = Task {
-                try? await Task.sleep(for: noAnswerLimit)
+                // The default tolerance made 30 s about 32 s.
+                try? await Task.sleep(for: noAnswerLimit, tolerance: .milliseconds(100))
                 guard !Task.isCancelled else { return }
                 DebugFileLogger.log("batch fallback: no answer for \(noAnswerLimit), giving up")
                 gaveUp.withLock { $0 = true }

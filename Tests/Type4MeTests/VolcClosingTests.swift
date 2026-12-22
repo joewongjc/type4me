@@ -1,5 +1,6 @@
 import Network
 import XCTest
+import os
 @testable import Type4Me
 
 /// Issue #428: how the real client reads the end of a Volcano session, run
@@ -58,6 +59,34 @@ final class VolcClosingTests: XCTestCase {
         let text = try await retry(.never, noAnswerLimit: .milliseconds(500))
         XCTAssertNil(text)
         XCTAssertLessThan(ContinuousClock.now - start, .seconds(3))
+    }
+
+    /// Without a route the connection is never established. The retry used to
+    /// sit out the system's 60 s timeout, long after it had given up.
+    func testRetryEndsWhenTheConnectionIsNeverEstablished() async throws {
+        let listener = try NWListener(using: .tcp)
+        let connections = OSAllocatedUnfairLock(initialState: [NWConnection]())
+        listener.newConnectionHandler = { connection in
+            // Accept and keep the connection, but never answer the handshake.
+            connection.start(queue: .global())
+            connections.withLock { $0.append(connection) }
+        }
+        let ready = expectation(description: "listening")
+        listener.stateUpdateHandler = { if case .ready = $0 { ready.fulfill() } }
+        listener.start(queue: .global())
+        defer { listener.cancel() }
+        await fulfillment(of: [ready], timeout: 5)
+        var options = ASRRequestOptions()
+        options.cloudProxyURL = "ws://127.0.0.1:\(listener.port?.rawValue ?? 0)"
+
+        let start = ContinuousClock.now
+        let text = await RecognitionSession.recognizeWholeRecording(
+            Data(count: 6400), client: RedirectedVolcClient(options: options), config: try config(),
+            noAnswerLimit: .seconds(1)
+        )
+        XCTAssertNil(text)
+        XCTAssertEqual(connections.withLock { $0.count }, 1, "The connection attempt must have started")
+        XCTAssertLessThan(ContinuousClock.now - start, .milliseconds(1500))
     }
 
     /// Guards the server above: it must reject what the real service rejects.
