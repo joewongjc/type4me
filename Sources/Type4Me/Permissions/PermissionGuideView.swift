@@ -84,9 +84,8 @@ struct PermissionGuideView: View {
                           isGranted: model.micGranted, action: model.requestMicrophone)
             rowDivider
             permissionRow(icon: "accessibility", title: L("辅助功能", "Accessibility"), isRequired: true,
-                          description: L("监听全局快捷键，并将文字直接输入到目标 App。", "Listens for hotkeys and types text into your active app."),
-                          statusHint: model.accessibilityGranted && model.needsRestart
-                            ? L("权限已开启，请重启 Type4Me 使快捷键生效。", "Access is enabled. Relaunch Type4Me to activate shortcuts.") : nil,
+                          description: accessibilityDescription,
+                          statusHint: accessibilityHint,
                           isGranted: model.accessibilityGranted, action: beginAccessibilityFlow)
             if model.isAppleASRSelected {
                 rowDivider
@@ -97,6 +96,24 @@ struct PermissionGuideView: View {
         }
         .background(TF.settingsBg, in: RoundedRectangle(cornerRadius: TF.cornerLG))
         .overlay(RoundedRectangle(cornerRadius: TF.cornerLG).strokeBorder(TF.settingsBorder, lineWidth: 0.5))
+    }
+
+    private var accessibilityHint: String? {
+        if model.accessibilityGranted {
+            return model.needsRestart
+                ? L("权限已开启，请重启 Type4Me 使快捷键生效。", "Access is enabled. Relaunch Type4Me to activate shortcuts.")
+                : nil
+        }
+        return model.hasStaleAccessibilityGrant
+            ? L("旧授权对这份 App 无效，点「允许」重新添加。", "The old access doesn't cover this copy. Click Allow to add it again.")
+            : nil
+    }
+
+    private var accessibilityDescription: String {
+        let purpose = L("监听全局快捷键，并将文字直接输入到目标 App。", "Listens for hotkeys and types text into your active app.")
+        let title = AccessibilitySettingsPane.current.title
+        guard title != "辅助功能", title != "Accessibility" else { return purpose }
+        return purpose + L("系统设置里现在叫「\(title)」。", " System Settings now calls it “\(title)”.")
     }
 
     private var rowDivider: some View {

@@ -39,6 +39,7 @@ enum SyncedPreferences {
         "tf_microphonePriorityEntries", "tf_microphonePriorityOrder", "tf_microphoneSelectionMode",
         "tf_selectedSpeakerUID", "tf_audioPreparedCaptureSession", "tf_savedSystemVolume",
         "tf_savedSystemVolumeTransaction", "tf_launchAtLogin", "tf_didInitialLoginItemSetup",
+        "tf_accessibilityGrantRequirement",
         // Local models installed on this Mac
         "tf_sensevoiceEnabled", "tf_qwen3FinalEnabled", "tf_qwen3SpeculativeEnabled", "tf_selectedStreamingModel",
         // State, counters and one-time migrations

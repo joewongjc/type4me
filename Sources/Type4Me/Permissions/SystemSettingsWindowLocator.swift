@@ -16,41 +16,84 @@ enum SystemSettingsWindowLocator {
     /// changed across the macOS 12 → 13 rename.
     private static let systemSettingsBundleID = "com.apple.systempreferences"
 
+    /// Processes that draw password and Touch ID prompts outside System Settings.
+    private static let authenticationBundleIDs: Set<String> = [
+        "com.apple.SecurityAgent", "com.apple.LocalAuthenticationRemoteService",
+    ]
+
     /// Find the primary window of System Settings, returning its bounds in
     /// the AppKit coordinate space (origin at the bottom-left of the main
     /// display, matching `NSWindow.frame`).
     static func findMainWindowFrame() -> NSRect? {
-        let running = NSRunningApplication.runningApplications(withBundleIdentifier: systemSettingsBundleID)
-        guard running.contains(where: { !$0.isTerminated }) else {
-            return nil
-        }
+        snapshot().mainFrame
+    }
+
+    static func snapshot() -> SystemSettingsSnapshot {
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let rawList = CGWindowListCopyWindowInfo(options, kCGNullWindowID)
             as? [[String: Any]] else {
-            return nil
+            return SystemSettingsSnapshot()
         }
 
-        // Candidate windows: correct owner (by bundle ID), on-screen layer 0
-        // (normal window), with reasonable size so we don't pick a popover.
-        let candidates: [NSRect] = rawList.compactMap { entry in
-            guard
-                let pid = entry[kCGWindowOwnerPID as String] as? pid_t,
-                let app = NSRunningApplication(processIdentifier: pid),
-                app.bundleIdentifier == systemSettingsBundleID,
-                let layer = entry[kCGWindowLayer as String] as? Int,
-                layer == 0,
-                let boundsDict = entry[kCGWindowBounds as String] as? [String: CGFloat],
-                let cgRect = rectFromBoundsDict(boundsDict),
-                cgRect.width >= 400,
-                cgRect.height >= 300
-            else {
-                return nil
+        var bundleIDs: [pid_t: String] = [:]
+        var windows: [(id: CGWindowID, frame: CGRect)] = []
+        var prompts: Set<CGWindowID> = []
+        for entry in rawList {
+            guard let pid = entry[kCGWindowOwnerPID as String] as? pid_t,
+                  let number = entry[kCGWindowNumber as String] as? CGWindowID
+            else { continue }
+            let bundleID = bundleIDs[pid]
+                ?? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+            bundleIDs[pid] = bundleID
+
+            if bundleID == systemSettingsBundleID {
+                // Layer 0 is a normal window; menus and popovers sit above it.
+                if entry[kCGWindowLayer as String] as? Int == 0,
+                   let bounds = entry[kCGWindowBounds as String] as? [String: CGFloat],
+                   let rect = rectFromBoundsDict(bounds) {
+                    windows.append((number, rect))
+                }
+            } else if authenticationBundleIDs.contains(bundleID) {
+                prompts.insert(number)
             }
-            return convertCGWindowRectToAppKit(cgRect)
         }
 
-        // Pick the largest — the main settings window dwarfs any detail popovers.
-        return candidates.max(by: { $0.width * $0.height < $1.width * $1.height })
+        let (main, sheet) = classify(windows.map(\.frame))
+        if let main {
+            prompts.formUnion(windows.filter { isPasswordPrompt($0.frame, over: main) }.map(\.id))
+        }
+        return SystemSettingsSnapshot(
+            mainFrame: main.map(convertCGWindowRectToAppKit),
+            sheet: sheet,
+            authenticationPrompts: prompts
+        )
+    }
+
+    /// Tells the main window from its sheets by size. On macOS 27.4 both sheets
+    /// are 540 points wide and centred on the main window; the scope choice is
+    /// about 300 tall, the list of warnings fills the height available to it.
+    static func classify(_ windows: [CGRect]) -> (main: CGRect?, sheet: SystemSettingsSnapshot.Sheet?) {
+        // The width decides: the warnings can be taller than the main window.
+        guard let main = windows
+            .filter({ $0.width >= 400 && $0.height >= 300 })
+            .max(by: { $0.width < $1.width })
+        else { return (nil, nil) }
+
+        let sheet = windows.first {
+            $0 != main
+                && abs($0.midX - main.midX) < 4
+                && (480...600).contains($0.width)
+                && $0.height >= 200
+        }
+        return (main, sheet.map { $0.height < 420 ? .scopeChoice : .warnings })
+    }
+
+    /// System Settings draws the password prompt for a grant itself: 260 by 370
+    /// points on macOS 27.4, centred like the sheets but much narrower.
+    static func isPasswordPrompt(_ window: CGRect, over main: CGRect) -> Bool {
+        abs(window.midX - main.midX) < 4
+            && (200..<400).contains(window.width)
+            && (200..<480).contains(window.height)
     }
 
     /// `kCGWindowBounds` returns a `CFDictionary` with `X/Y/Width/Height`.
