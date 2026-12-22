@@ -18,7 +18,8 @@ import Foundation
 ///   `launched`, containing its own version. Keep this working: the *previous*
 ///   release waits for it.
 /// - `result`: an `UpdateFailure.InstallReason` raw value.
-/// - `update.log`
+/// - `update.log`: deleted after a successful update, unless the disk image could
+///   not be detached.
 enum UpdateInstallScript {
 
     struct Plan {
@@ -76,6 +77,7 @@ enum UpdateInstallScript {
     PARENT=$(dirname "$APP_PATH")
     NAME=$(basename "$APP_PATH" .app)
     MOUNT="$STATE_DIR/mount"
+    DEVICE=""
     WORK=""
     REASON=unexpected
     CONFIRMING=0
@@ -142,9 +144,57 @@ enum UpdateInstallScript {
 
     launch_confirmed() { [ "$(cat "$STATE_DIR/launched" 2>/dev/null)" = "$EXPECTED_VERSION" ]; }
 
+    # before <deadline> <command...>: ends the command if it takes longer.
+    before() {
+        local deadline="$1" pid
+        shift
+        "$@" </dev/null &
+        pid=$!
+        while kill -0 "$pid" 2>/dev/null; do
+            [ "$SECONDS" -lt "$deadline" ] || { kill -KILL "$pid" 2>/dev/null; return 1; }
+            sleep 0.1
+        done
+        wait "$pid"
+    }
+
+    # is_ours <hdiutil info>: whether $DEVICE still is our disk image. The system gives
+    # the name of a device that is gone to the next image, which may be the user's.
+    is_ours() {
+        echo "$1" | DMG="$DMG_PATH" DEVICE="$DEVICE" awk '
+            /^image-path/ { ours = index($0, ENVIRON["DMG"]) }
+            ours && $1 == ENVIRON["DEVICE"] { found = 1 }
+            END { exit !found }'
+    }
+
+    # detach <seconds>: something else can be reading the device for a moment. The
+    # volume is unmounted then, but the image stays attached, and only the name of
+    # its device still leads to it. Only without that name, for an image left by an
+    # earlier run, the volume is tried again. Never fails: the image is only in the way.
     detach() {
-        [ -d "$MOUNT" ] || return 0
-        hdiutil detach "$MOUNT" >/dev/null 2>&1 || hdiutil detach -force "$MOUNT" >/dev/null 2>&1
+        [ -d "$MOUNT" ] || [ -n "$DEVICE" ] || return 0
+        local images deadline=$((SECONDS + $1))
+        if before "$deadline" hdiutil detach "$MOUNT" >/dev/null 2>&1; then
+            DEVICE=""
+        elif [ -z "$DEVICE" ]; then
+            before "$deadline" hdiutil detach -force "$MOUNT" >/dev/null 2>&1
+        fi
+        while [ -n "$DEVICE" ]; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+                log "The disk image is still attached as $DEVICE."
+                break
+            fi
+            if ! images=$(before "$deadline" hdiutil info 2>/dev/null); then
+                sleep 0.5
+            elif ! is_ours "$images"; then
+                log "The disk image is no longer listed as $DEVICE."
+                DEVICE=""
+            elif before "$deadline" hdiutil detach -force "$DEVICE" >/dev/null 2>&1; then
+                log "The disk image was detached as $DEVICE."
+                DEVICE=""
+            else
+                sleep 0.5
+            fi
+        done
         rmdir "$MOUNT" 2>/dev/null
         return 0
     }
@@ -176,11 +226,15 @@ enum UpdateInstallScript {
         if [ "$CONFIRMING" = 1 ] && { launch_confirmed || running "$APP_PATH"; }; then
             REASON=""
         fi
-        detach
+        detach 5
         if [ -z "$REASON" ]; then
             rm -rf "$WORK"
             log "SUCCESS: now on $EXPECTED_VERSION"
-            rm -rf "$STATE_DIR"
+            if [ -n "$DEVICE" ]; then
+                find "$STATE_DIR" -mindepth 1 -maxdepth 1 ! -name update.log -exec rm -rf {} +
+            else
+                rm -rf "$STATE_DIR"
+            fi
             exit 0
         fi
 
@@ -296,9 +350,11 @@ enum UpdateInstallScript {
     # 1. Copy and check, with the app still running. The disk image is signed too, so
     #    one that is not ours is never handed to the system to mount.
     codesign --verify -R="$DMG_REQUIREMENT" "$DMG_PATH" || fail wrong_signer
-    detach
+    detach 5
     mkdir -p "$MOUNT"
-    hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$MOUNT" "$DMG_PATH" </dev/null \
+    # The first device it lists. Any device of the image detaches all of it.
+    DEVICE=$(hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$MOUNT" "$DMG_PATH" </dev/null \
+        | awk '!found && match($0, "^/dev/disk[0-9]+") { print substr($0, RSTART, RLENGTH); found = 1 }') \
         || fail mount_failed
     SOURCE=""
     for candidate in "$MOUNT"/*.app; do
@@ -307,7 +363,8 @@ enum UpdateInstallScript {
     [ -n "$SOURCE" ] || fail app_missing
     WORK=$(mktemp -d "$PARENT/.$NAME-update.XXXXXX") || fail copy_failed
     ditto "$SOURCE" "$WORK/new.app" || fail copy_failed
-    detach
+    # The app can still be used meanwhile.
+    detach "${DETACH_TIMEOUT:-20}"
     verify "$WORK/new.app"
     # Only now. Normally there is none: the app's own downloads are not quarantined.
     xattr -dr com.apple.quarantine "$WORK/new.app" 2>/dev/null

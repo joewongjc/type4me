@@ -157,6 +157,128 @@ final class UpdateInstallScriptTests: XCTestCase {
         assertRejected(try install(dmg: makeDMGWithoutVolume()), .mountFailed)
     }
 
+    // MARK: - A disk image that cannot be detached
+
+    private var hdiutilLog: URL { root.appendingPathComponent("hdiutil.log") }
+
+    /// Records every call and runs the real tool. `onAttach` and `onDetach` run
+    /// after it, with the image's device in `$device` and the exit code in `$status`.
+    private func wrapHdiutil(onAttach: String = "", onDetach: String = "", otherwise: String = "") throws {
+        try stub("hdiutil", """
+        root='\(root.path)'
+        case "$1" in
+        attach)
+            /usr/bin/hdiutil "$@" > "$root/attached"; status=$?
+            device=$(grep -o '^/dev/disk[0-9]*' "$root/attached" | head -1)
+            echo "$device" > "$root/device"
+            \(onAttach)
+            cat "$root/attached"
+            exit $status ;;
+        detach)
+            echo "$*" >> '\(hdiutilLog.path)'
+            device=$(cat "$root/device")
+            \(otherwise)
+            /usr/bin/hdiutil "$@"; status=$?
+            \(onDetach)
+            exit $status ;;
+        esac
+        \(otherwise)
+        exec /usr/bin/hdiutil "$@"
+        """)
+    }
+
+    /// Reads the device until `release` exists, like a program that checks new disks.
+    private static let holdDevice = """
+    (exec 7<"$device"; while [ ! -e "$root/release" ]; do sleep 0.1; done) >/dev/null 2>&1 &
+    sleep 0.3
+    """
+
+    private func release() throws { try Data().write(to: root.appendingPathComponent("release")) }
+
+    private var detachCalls: [String] {
+        ((try? String(contentsOf: hdiutilLog, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+    }
+
+    private func isAttached(_ dmg: URL) -> Bool {
+        lines(of: "/usr/bin/hdiutil", "info").contains { $0.hasPrefix("image-path") && $0.contains(dmg.lastPathComponent) }
+    }
+
+    private func attachedDevice() throws -> String {
+        try String(contentsOf: root.appendingPathComponent("device"), encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func testDetachesByDeviceWhenItWasInUse() throws {
+        try wrapHdiutil(onAttach: Self.holdDevice, onDetach: """
+        echo "$status" >> "$root/statuses"
+        case "$*" in *" $device") touch "$root/release"; sleep 0.3 ;; esac
+        """)
+        let dmg = try makeDMG(version: "2.0")
+        defer { try? release(); try? detachImage(dmg) }
+        let run = try install(dmg: dmg, overrides: ["CONFIRM": "2.0"])
+
+        let mount = stateURL.appendingPathComponent("mount").path, device = try attachedDevice()
+        XCTAssertEqual(Array(detachCalls.prefix(3)),
+                       ["detach \(mount)", "detach -force \(device)", "detach -force \(device)"])
+        let statuses = try String(contentsOf: root.appendingPathComponent("statuses"), encoding: .utf8).split(separator: "\n")
+        XCTAssertNotEqual(statuses.first, "0", "the device was not in use, so this shows nothing")
+        XCTAssertEqual(statuses.last, "0")
+        XCTAssertFalse(isAttached(dmg))
+        XCTAssertEqual(run.status, 0)
+        XCTAssertEqual(installedVersion, "2.0")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stateURL.path))
+    }
+
+    func testUpdatesAndKeepsTheLogWhenTheImageCannotBeDetached() throws {
+        try wrapHdiutil(onAttach: Self.holdDevice)
+        let dmg = try makeDMG(version: "2.0")
+        defer { try? release(); Thread.sleep(forTimeInterval: 0.5); try? detachImage(dmg) }
+        let start = Date()
+        let run = try install(dmg: dmg, overrides: ["CONFIRM": "2.0", "DETACH_TIMEOUT": "6"])
+
+        XCTAssertLessThan(Date().timeIntervalSince(start), 45)
+        XCTAssertTrue(isAttached(dmg), "the device was not in use, so this shows nothing")
+        XCTAssertEqual(run.status, 0)
+        XCTAssertNil(run.reason)
+        XCTAssertEqual(installedVersion, "2.0")
+        XCTAssertEqual(opened, [appURL.path])
+        XCTAssertEqual(leftovers, [])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: stateURL.path), ["update.log"])
+        let log = try String(contentsOf: stateURL.appendingPathComponent("update.log"), encoding: .utf8)
+        XCTAssertTrue(log.contains("still attached as \(try attachedDevice())."), log)
+        XCTAssertTrue(log.contains("SUCCESS"), log)
+    }
+
+    func testDoesNotWaitForeverForDetaching() throws {
+        try wrapHdiutil(otherwise: "[ \"$1\" = attach ] || exec sleep 600")
+        let dmg = try makeDMG(version: "2.0")
+        defer { try? detachImage(dmg) }
+        let start = Date()
+        let run = try install(dmg: dmg, overrides: ["CONFIRM": "2.0", "DETACH_TIMEOUT": "6"])
+        XCTAssertLessThan(Date().timeIntervalSince(start), 45)
+        XCTAssertEqual(run.status, 0)
+        XCTAssertEqual(installedVersion, "2.0")
+    }
+
+    /// Ours is gone although detaching reported an error, and the system gave its
+    /// device name to an image the user opened.
+    func testLeavesAnotherImageAloneThatGotTheSameDevice() throws {
+        try wrapHdiutil(onDetach: "status=16", otherwise: """
+        if [ "$1" = info ]; then
+            printf 'image-path      : /Users/someone/Downloads/Other.dmg\\n%s\\tGUID_partition_scheme\\t\\n' "$(cat "$root/device")"
+            exit 0
+        fi
+        """)
+        let dmg = try makeDMG(version: "2.0")
+        defer { try? detachImage(dmg) }
+        let run = try install(dmg: dmg, overrides: ["CONFIRM": "2.0"])
+        XCTAssertFalse(detachCalls.isEmpty)
+        XCTAssertEqual(detachCalls.filter { $0.contains("/dev/") }, [])
+        XCTAssertFalse(isAttached(dmg))
+        XCTAssertEqual(run.status, 0)
+        XCTAssertEqual(installedVersion, "2.0")
+    }
+
     // MARK: - Failures after the app has quit
 
     func testReopensTheAppWhenItIsAlreadyGone() throws {
