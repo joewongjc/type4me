@@ -4202,9 +4202,12 @@ actor RecognitionSession {
     static func recognizeWholeRecording(
         _ audio: Data,
         client: any SpeechRecognizer,
-        config: any ASRProviderConfig
+        config: any ASRProviderConfig,
+        quietLimit: Duration = .seconds(5)
     ) async -> String? {
         var result: String?
+        var quietTimer: Task<Void, Never>?
+        defer { quietTimer?.cancel() }
         do {
             try await client.connect(config: config, options: ASRRequestOptions(enablePunc: true))
             try await client.sendAudio(audio)
@@ -4217,13 +4220,22 @@ actor RecognitionSession {
                     let text = transcript.authoritativeText.isEmpty
                         ? transcript.composedText : transcript.authoritativeText
                     if !text.isEmpty { latestText = text }
-                    if transcript.isFinal {
-                        result = text
-                        break events
+                    quietTimer?.cancel()
+                    if transcript.isFinal { result = text }
+                    if result != nil {
+                        // Bailian, Baidu, Deepgram and AssemblyAI mark every
+                        // sentence as final, so the first one is not the whole
+                        // recording. Read on until the stream completes; if it
+                        // stays quiet instead, disconnecting ends the loop.
+                        quietTimer = Task {
+                            try? await Task.sleep(for: quietLimit)
+                            if !Task.isCancelled { await client.disconnect() }
+                        }
                     }
                 case .error(let error):
                     DebugFileLogger.log("batch fallback error: \(error)")
                     latestText = ""
+                    result = nil
                     break events
                 case .completed:
                     break events

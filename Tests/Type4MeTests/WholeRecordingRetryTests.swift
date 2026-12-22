@@ -46,23 +46,59 @@ final class WholeRecordingRetryTests: XCTestCase {
         XCTAssertEqual(text, "把链接发给我。")
     }
 
+    /// Bailian, Baidu, Deepgram and AssemblyAI mark every sentence as final.
+    func testAllSentencesAreReturnedWhenEachOneIsFinal() async throws {
+        let text = try await retry([
+            .transcript(.final(["第一句。"])),
+            .transcript(.final(["第一句。", "第二句。"])),
+            .transcript(.final(["第一句。", "第二句。", "第三句。"])),
+            .completed,
+        ], finishesWithoutFinal: false)
+        XCTAssertEqual(text, "第一句。第二句。第三句。")
+    }
+
+    func testErrorAfterTheFirstSentenceFailsTheRetry() async throws {
+        let text = try await retry([
+            .transcript(.final(["第一句。"])), .error(URLError(.networkConnectionLost)), .completed,
+        ], finishesWithoutFinal: false)
+        XCTAssertNil(text)
+    }
+
+    func testFinalTextIsReturnedWhenTheStreamNeverCompletes() async throws {
+        let start = ContinuousClock.now
+        let text = try await retry(
+            [.transcript(.final(["第一句。"]))], finishesWithoutFinal: false, staysOpen: true
+        )
+        XCTAssertEqual(text, "第一句。")
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(2))
+    }
+
     func testOnlyVolcanoCanFinishWithoutFinalMarker() {
         XCTAssertTrue(VolcASRClient().finishesWithoutFinalTranscript)
         XCTAssertFalse(BailianASRClient().finishesWithoutFinalTranscript)
         XCTAssertFalse(DeepgramASRClient().finishesWithoutFinalTranscript)
     }
 
-    private func retry(_ replies: [RecognitionEvent], finishesWithoutFinal: Bool = true) async throws -> String? {
+    private func retry(
+        _ replies: [RecognitionEvent], finishesWithoutFinal: Bool = true, staysOpen: Bool = false
+    ) async throws -> String? {
         let config = try XCTUnwrap(VolcanoASRConfig(credentials: ["apiKey": "test-not-used"]))
-        let client = ScriptedASRStub(replies: replies, finishesWithoutFinalTranscript: finishesWithoutFinal)
-        let text = await RecognitionSession.recognizeWholeRecording(Data(count: 6400), client: client, config: config)
+        let client = ScriptedASRStub(
+            replies: replies, staysOpen: staysOpen, finishesWithoutFinalTranscript: finishesWithoutFinal
+        )
+        let text = await RecognitionSession.recognizeWholeRecording(
+            Data(count: 6400), client: client, config: config, quietLimit: .milliseconds(300)
+        )
         let disconnects = await client.disconnects
-        XCTAssertEqual(disconnects, 1)
+        XCTAssertGreaterThanOrEqual(disconnects, 1)
         return text
     }
 }
 
 private extension RecognitionTranscript {
+    static func final(_ sentences: [String]) -> Self {
+        .init(confirmedSegments: sentences, partialText: "", authoritativeText: sentences.joined(), isFinal: true)
+    }
     static func partial(_ text: String) -> Self {
         .init(confirmedSegments: [], partialText: text, authoritativeText: text, isFinal: false)
     }
@@ -71,17 +107,20 @@ private extension RecognitionTranscript {
     }
 }
 
-/// Plays back `replies` after the end packet and then ends the stream.
+/// Plays back `replies` after the end packet and then ends the stream, unless
+/// `staysOpen` is set.
 private actor ScriptedASRStub: SpeechRecognizer {
     private let stream: AsyncStream<RecognitionEvent>
     private let continuation: AsyncStream<RecognitionEvent>.Continuation
     private let replies: [RecognitionEvent]
+    private let staysOpen: Bool
     nonisolated let finishesWithoutFinalTranscript: Bool
     private(set) var disconnects = 0
 
-    init(replies: [RecognitionEvent], finishesWithoutFinalTranscript: Bool) {
+    init(replies: [RecognitionEvent], staysOpen: Bool, finishesWithoutFinalTranscript: Bool) {
         (stream, continuation) = AsyncStream.makeStream()
         self.replies = replies
+        self.staysOpen = staysOpen
         self.finishesWithoutFinalTranscript = finishesWithoutFinalTranscript
     }
 
@@ -90,7 +129,7 @@ private actor ScriptedASRStub: SpeechRecognizer {
     func sendAudio(_ data: Data) async throws {}
     func endAudio() async throws {
         for reply in replies { continuation.yield(reply) }
-        continuation.finish()
+        if !staysOpen { continuation.finish() }
     }
     func disconnect() async {
         disconnects += 1
