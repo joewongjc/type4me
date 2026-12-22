@@ -186,7 +186,7 @@ launches() { [ "$(events "$1" | grep -c " launched, ")" = "$2" ]; }
 # case starts and when it is gone, to see that it does not return early.
 watch_open() {
     local deadline=$((SECONDS + 120 + SLOW_START)) seen=0 now
-    while [ "$SECONDS" -lt "$deadline" ]; do
+    while [ "$SECONDS" -lt "$deadline" ] && [ ! -e "$OUT/finished" ]; do
         now=0
         ps -axww -o args= | grep -F "open -W $OUT/cases/$1/" | grep -vF grep >/dev/null && now=1
         if [ "$now" != "$seen" ]; then
@@ -205,6 +205,17 @@ seconds_between() {
     [ -n "$a" ] && [ -n "$b" ] || { echo -1; return; }
     echo $(( ($(date -j -f %H:%M:%S "$b" +%s) - $(date -j -f %H:%M:%S "$a" +%s) + 86400) % 86400 ))
 }
+# log_seconds <case> <pattern> <pattern>: the same in the installer's own log. A
+# process that lives for a moment is easily missed from outside.
+log_seconds() {
+    local log a b
+    log="$(state_dir "$1")/update.log"
+    a=$(grep -E "$2" "$log" | tail -1 | cut -c1-19)
+    b=$(grep -E "$3" "$log" | tail -1 | cut -c1-19)
+    [ -n "$a" ] && [ -n "$b" ] || { echo -1; return; }
+    echo $(( $(date -j -f "%Y-%m-%d %H:%M:%S" "$b" +%s) - $(date -j -f "%Y-%m-%d %H:%M:%S" "$a" +%s) ))
+}
+log_within() { local s; s=$(log_seconds "$1" "$2" "$3"); echo "          $s seconds"; [ "$s" -ge "$4" ] && [ "$s" -le "$5" ]; }
 within() { local s; s=$(seconds_between "$1" "$2" "$3"); echo "          $s seconds"; [ "$s" -ge "$4" ] && [ "$s" -le "$5" ]; }
 
 # start <case> [Info.plist key=value...]: installs version 1.0 and opens it
@@ -317,11 +328,11 @@ case_damaged() {
 case_nochecksum() { make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY"; publish "$1" 2.0 "$OUT/new/$1.app" ""; start "$1"; blocked "$1" invalidRelease; }
 case_newfails() {
     make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY" DrillFailsToLaunch=1; publish "$1" 2.0 "$OUT/new/$1.app"
-    watch_open "$1" & start "$1"
+    start "$1"
     wait_for "$1" "FAILED" 90 || true
     sleep 1
     check "$1" "2.0 was tried" has "$1" "\[2.0 .*exiting right away"
-    check "$1" "open -W returned soon after the crash" within "$1" "exiting right away" "open -W gone" 0 3
+    check "$1" "open -W returned soon after the crash" log_within "$1" "Launching the new version" "reports that the new version has exited" 0 3
     check "$1" "1.0 back about 10 seconds after the crash" within "$1" "exiting right away" "FAILED" 9 25
     check "$1" "1.0 is back, signature intact, reopened" eval "is_version $1 1.0 && intact $1 && one_running $1 && launches $1 3"
     check "$1" "the reopened app reports the failure" eval "has $1 'FAILED .*launchFailed' && has $1 'asked to show the failure'"
@@ -354,19 +365,38 @@ for name in $CASES; do
     [ $((running % 4)) != 0 ] || sleep 3
 done
 for job in $(jobs -p); do [ "$job" = "$SERVER" ] || wait "$job" || true; done
+
+# Ending an app before its installer has seen it start looks like a crash, and the
+# installer would put 1.0 back and open it after the drill is over.
+installers() {
+    local name pid
+    for name in $CASES; do
+        pid=$(cat "$(state_dir "$name")/installer" 2>/dev/null) || continue
+        kill -0 "$pid" 2>/dev/null && echo "$name"
+    done
+    return 0
+}
+for _ in $(seq 60); do [ -n "$(installers)" ] || break; sleep 0.5; done
+{
+    check all "every installer has finished" [ -z "$(installers)" ]
+    check all "no disk image left attached" eval '! hdiutil info | grep "^image-path" | grep -F "$SUPPORT/"'
+} > "$OUT/results/afterwards.txt"
 stop_apps
+touch "$OUT/finished" # ends any watch_open that is left
+detach_images "$SUPPORT/"
 sleep 1
 
 for name in $CASES; do
     log="$(state_dir "$name")/update.log"
     [ ! -f "$log" ] || cp "$log" "$OUT/cases/$name/update.log"
     defaults delete "$PREFIX.$name" >/dev/null 2>&1 || true
+    rm -rf "$HOME/Library/Caches/$PREFIX.$name" "$HOME/Library/HTTPStorages/$PREFIX.$name" "$HOME/Library/Preferences/$PREFIX.$name.plist"
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
         -u "$(installed "$name")" >/dev/null 2>&1 || true
 done
 rm -rf "$SUPPORT"
 
-for name in $CASES; do
+for name in $CASES afterwards; do
     echo "== $name"
     cat "$OUT/results/$name.txt"
     events "$name" | sed 's/^/    | /'
