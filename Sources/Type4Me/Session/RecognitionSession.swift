@@ -2498,7 +2498,8 @@ actor RecognitionSession {
                 state = .postProcessing
                 DebugFileLogger.log("stop: awaiting final LLM result +\(ContinuousClock.now - stopT0)")
 
-                // Timeout: don't wait more than 15s for LLM
+                // Timeout: don't wait longer than the configured post-processing budget.
+                let llmTimeoutSeconds = LLMPostProcessTimeout.seconds()
                 let finalOutcome: TimedLLMResult = await withCheckedContinuation { continuation in
                     let finished = OSAllocatedUnfairLock(initialState: false)
                     Task {
@@ -2508,11 +2509,11 @@ actor RecognitionSession {
                         }
                     }
                     Task {
-                        try? await Task.sleep(for: .seconds(15))
+                        try? await Task.sleep(for: .seconds(llmTimeoutSeconds))
                         if finished.withLock({ let old = $0; $0 = true; return !old }) {
                             finalTask.cancel()
-                            DebugFileLogger.log("stop: final LLM timeout after 15s, falling back to raw text")
-                            continuation.resume(returning: TimedLLMResult(text: nil, durationSeconds: 15))
+                            DebugFileLogger.log("stop: final LLM timeout after \(llmTimeoutSeconds)s, falling back to raw text")
+                            continuation.resume(returning: TimedLLMResult(text: nil, durationSeconds: Double(llmTimeoutSeconds)))
                         }
                     }
                 }
@@ -2643,11 +2644,12 @@ actor RecognitionSession {
                             }
                         }
                         Task {
-                            try? await Task.sleep(for: .seconds(15))
+                            let llmTimeoutSeconds = LLMPostProcessTimeout.seconds()
+                            try? await Task.sleep(for: .seconds(llmTimeoutSeconds))
                             if finished.withLock({ let old = $0; $0 = true; return !old }) {
                                 llmTask.cancel()
-                                DebugFileLogger.log("stop: sync LLM timeout after 15s, falling back to raw text")
-                                continuation.resume(returning: TimedLLMResult(text: nil, durationSeconds: 15))
+                                DebugFileLogger.log("stop: sync LLM timeout after \(llmTimeoutSeconds)s, falling back to raw text")
+                                continuation.resume(returning: TimedLLMResult(text: nil, durationSeconds: Double(llmTimeoutSeconds)))
                             }
                         }
                     }
@@ -3982,13 +3984,14 @@ actor RecognitionSession {
                 }
             }
             Task {
-                try? await Task.sleep(for: .seconds(15))
+                let llmTimeoutSeconds = LLMPostProcessTimeout.seconds()
+                try? await Task.sleep(for: .seconds(llmTimeoutSeconds))
                 if finished.withLock({ let old = $0; $0 = true; return !old }) {
                     retryTask.cancel()
-                    DebugFileLogger.log("translation retry timeout after 15s")
+                    DebugFileLogger.log("translation retry timeout after \(llmTimeoutSeconds)s")
                     continuation.resume(returning: TimedLLMResult(
                         text: nil,
-                        durationSeconds: 15
+                        durationSeconds: Double(llmTimeoutSeconds)
                     ))
                 }
             }

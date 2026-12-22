@@ -6,6 +6,23 @@ struct LLMClientCacheKey: Equatable, Sendable {
     let model: String
     let baseURL: String
     let bypassProxy: Bool
+    let timeoutSeconds: Int
+
+    init(
+        providerID: String,
+        apiKey: String,
+        model: String,
+        baseURL: String,
+        bypassProxy: Bool,
+        timeoutSeconds: Int = LLMPostProcessTimeout.defaultSeconds
+    ) {
+        self.providerID = providerID
+        self.apiKey = apiKey
+        self.model = model
+        self.baseURL = baseURL
+        self.bypassProxy = bypassProxy
+        self.timeoutSeconds = timeoutSeconds
+    }
 
     func invalidationReasons(comparedTo newKey: Self) -> [String] {
         var reasons: [String] = []
@@ -14,6 +31,7 @@ struct LLMClientCacheKey: Equatable, Sendable {
         if model != newKey.model { reasons.append("model") }
         if baseURL != newKey.baseURL { reasons.append("baseURL") }
         if bypassProxy != newKey.bypassProxy { reasons.append("proxyBypass") }
+        if timeoutSeconds != newKey.timeoutSeconds { reasons.append("timeout") }
         return reasons
     }
 }
@@ -82,11 +100,13 @@ final class LLMURLSessionMetricsDelegate: NSObject, URLSessionTaskDelegate, @unc
 enum LLMURLSessionFactory {
     static func make(
         providerID: String,
-        bypassProxy: Bool
+        bypassProxy: Bool,
+        requestTimeout: TimeInterval = LLMPostProcessTimeout.defaultHTTPRequestTimeout,
+        resourceTimeout: TimeInterval = LLMPostProcessTimeout.defaultHTTPResourceTimeout
     ) -> (session: URLSession, metricsDelegate: LLMURLSessionMetricsDelegate) {
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 60
+        config.timeoutIntervalForRequest = requestTimeout
+        config.timeoutIntervalForResource = resourceTimeout
         config.httpMaximumConnectionsPerHost = 4
         if bypassProxy {
             config.connectionProxyDictionary = [:]
