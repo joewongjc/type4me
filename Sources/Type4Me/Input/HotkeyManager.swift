@@ -772,6 +772,9 @@ final class HotkeyManager: NSObject {
             tearDownEventTap(finalState: .revoked)
             return
         }
+        // Tearing down drops the active hold without calling onStop, so finish
+        // any hold whose keys were released while the tap was dead first.
+        recoverStuckHolds()
         stop()
         let ok = start()
         NSLog("[Type4Me] Tap reinstall: %@", ok ? "OK" : "FAILED")

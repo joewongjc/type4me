@@ -292,6 +292,54 @@ final class HotkeyStateMachineTests: XCTestCase {
         }
     }
 
+    /// Replays physical key sequences around a hold that ends on its modifier.
+    func testKeysAfterAModifierEndedHoldNeitherRestartNorGetLost() throws {
+        let manager = makeManager()
+        let chord = BindingCounters()
+        let optionOnly = BindingCounters()
+        let hold = makeHoldBinding(keyCode: 49, modifiers: .maskAlternate, counters: chord)
+        manager.registerBindings([
+            hold, makeHoldBinding(keyCode: 58, modifiers: [], counters: optionOnly),
+        ])
+        func send(_ type: CGEventType, _ key: CGKeyCode, _ flags: CGEventFlags, repeats: Bool = false) throws -> Bool {
+            let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: type != .keyUp))
+            event.flags = flags
+            event.setIntegerValueField(.keyboardEventAutorepeat, value: repeats ? 1 : 0)
+            return manager.handleKeyboardEvent(type: type, event: event) != nil
+        }
+
+        _ = try send(.flagsChanged, 58, .maskAlternate)
+        XCTAssertFalse(try send(.keyDown, 49, .maskAlternate))
+        XCTAssertTrue(try send(.flagsChanged, 58, []), "The modifier release reaches the app")
+        XCTAssertEqual(chord.stopCount, 1)
+
+        // Space is still down: Option again must not start either binding.
+        _ = try send(.flagsChanged, 58, .maskAlternate)
+        XCTAssertFalse(try send(.keyDown, 49, .maskAlternate, repeats: true))
+        XCTAssertEqual(chord.startCount, 1)
+        _ = try send(.flagsChanged, 58, [])
+        XCTAssertFalse(try send(.keyUp, 49, []))
+
+        // Plain typing is untouched, and other keys were never consumed.
+        XCTAssertTrue(try send(.keyDown, 49, []))
+        XCTAssertTrue(try send(.keyDown, 49, [], repeats: true))
+        XCTAssertTrue(try send(.keyUp, 49, []))
+        XCTAssertTrue(try send(.keyDown, 0, []))
+        XCTAssertTrue(try send(.keyUp, 0, []))
+
+        // A lost key-up must not swallow the next press.
+        _ = try send(.flagsChanged, 58, .maskAlternate)
+        XCTAssertFalse(try send(.keyDown, 49, .maskAlternate))
+        _ = try send(.flagsChanged, 58, [])
+        XCTAssertTrue(try send(.keyDown, 49, []))
+        XCTAssertTrue(try send(.keyUp, 49, []))
+
+        XCTAssertEqual(chord.startCount, 2)
+        XCTAssertEqual(chord.stopCount, 2)
+        XCTAssertEqual(optionOnly.startCount, 0)
+        XCTAssertFalse(manager.hasPendingSafetyTimer(for: hold.bindingId))
+    }
+
     func testRecoveryAfterMissingModifierReleaseRespectsReleaseAllKeys() throws {
         for waitForAll in [false, true] {
             let manager = makeManager()
