@@ -5,40 +5,73 @@ actor DoubaoChatClient: LLMClient {
 
     private let logger = Logger(subsystem: "com.type4me.llm", category: "DoubaoChatClient")
     private let provider: LLMProvider
-    private let session: URLSession
-    private let metricsDelegate: LLMURLSessionMetricsDelegate
+    private var session: URLSession
+    private let makeSession: (@Sendable () -> URLSession)?
+    private var warming = false
+    private var invalidated = false
+    private let draining = NSHashTable<URLSession>.weakObjects()
 
     init(
         provider: LLMProvider = .doubao,
         bypassProxy: Bool = ProxyBypassMode.current.bypassLLM,
-        customSession: URLSession? = nil
+        customSession: URLSession? = nil,
+        sessionFactory: (@Sendable () -> URLSession)? = nil
     ) {
         self.provider = provider
-        if let customSession {
-            session = customSession
-            metricsDelegate = LLMURLSessionMetricsDelegate(providerID: provider.rawValue)
-        } else {
-            let resources = LLMURLSessionFactory.make(
-                providerID: provider.rawValue,
-                bypassProxy: bypassProxy
-            )
-            session = resources.session
-            metricsDelegate = resources.metricsDelegate
+        // Never silently replace an injected transport with the production network.
+        let factory: @Sendable () -> URLSession = sessionFactory ?? {
+            LLMURLSessionFactory.make(providerID: provider.rawValue, bypassProxy: bypassProxy).session
+        }
+        makeSession = customSession == nil ? factory : sessionFactory
+        session = customSession ?? factory()
+    }
+
+    /// An HTTP response (including an unauthenticated 401) proves transport reachability.
+    func warmUp(baseURL: String) async {
+        guard !invalidated, !warming, !Task.isCancelled, let url = URL(string: baseURL) else { return }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 5
+        let probe = session
+        warming = true
+        defer { if session === probe { warming = false } }
+        do {
+            let (_, response) = try await probe.data(for: request)
+            guard !invalidated, session === probe else { return }
+            if let http = response as? HTTPURLResponse {
+                DebugFileLogger.log("llm warmup: provider=\(provider.rawValue) http=\(http.statusCode)")
+            }
+        } catch {
+            guard !invalidated, session === probe, !Task.isCancelled,
+                  (error as? URLError)?.code != .cancelled else { return }
+            rotateSession(reason: "warmupError=\((error as NSError).code)")
         }
     }
 
-    /// Pre-establish TCP+TLS connection so the first real request skips handshake.
-    func warmUp(baseURL: String) async {
-        guard let url = URL(string: baseURL) else { return }
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 5
-        _ = try? await session.data(for: request)
-        logger.info("LLM connection pre-warmed to \(baseURL)")
+    private func rotateSession(reason: String) {
+        guard let makeSession else { return }
+        let old = session
+        session = makeSession()
+        warming = false
+        // Other requests may still be streaming. Let them finish unless the client is invalidated.
+        draining.add(old)
+        old.finishTasksAndInvalidate()
+        DebugFileLogger.log("llm session replaced provider=\(provider.rawValue) reason=\(reason)")
+    }
+
+    private func requestSession() throws -> URLSession {
+        try Task.checkCancellation()
+        guard !invalidated else { throw URLError(.cancelled) }
+        // A short recording can finish before the probe times out. Select the transport
+        // before sending the POST, never replay a possibly billable request.
+        if warming { rotateSession(reason: "warmupPending") }
+        return session
     }
 
     func invalidate() async {
+        invalidated = true
         session.invalidateAndCancel()
+        for old in draining.allObjects { old.invalidateAndCancel() }
     }
 
     /// Process text through Doubao ARK API (OpenAI-compatible streaming).
@@ -227,7 +260,7 @@ actor DoubaoChatClient: LLMClient {
 
         let (bytes, response): (URLSession.AsyncBytes, URLResponse)
         do {
-            (bytes, response) = try await session.bytes(for: request)
+            (bytes, response) = try await requestSession().bytes(for: request)
         } catch {
             recordOutcome(status: "error", completionText: "", metrics: nil)
             if provider == .magpie, let urlError = error as? URLError {
@@ -366,7 +399,7 @@ actor DoubaoChatClient: LLMClient {
     // MARK: - Non-streaming (single JSON response)
 
     private func processNonStreaming(request: URLRequest, model: String) async throws -> String {
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await requestSession().data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw LLMError.requestFailed(0)
         }
