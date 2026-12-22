@@ -7,7 +7,13 @@ import SwiftUI
 @MainActor
 @Observable
 final class AccessibilityGrantGuideState {
-    var progress: AccessibilityGrantProgress
+    var progress: AccessibilityGrantProgress {
+        didSet {
+            // Every way of removing the entry ends here.
+            if oldValue.step == .removeOldEntry, progress.step == .addApp { onOldEntryRemoved?() }
+        }
+    }
+    @ObservationIgnored var onOldEntryRemoved: (() -> Void)?
     let pane: AccessibilitySettingsPane
     let app: InstalledAppIdentity
 
@@ -23,6 +29,10 @@ final class AccessibilityGrantGuideState {
 struct InstalledAppIdentity: Equatable {
     let name: String
     let otherEditions: [String]
+    /// Paths of differently signed copies with this bundle ID, such as a
+    /// self-built app next to the release. macOS keeps one entry per bundle ID,
+    /// so removing or replacing it takes access away from them.
+    var conflictingCopies: [String] = []
 
     @MainActor
     static func current() -> InstalledAppIdentity {
@@ -31,7 +41,26 @@ struct InstalledAppIdentity: Equatable {
             .compactMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }
             .map(displayName(of:))
         let name = displayName(of: Bundle.main.bundleURL)
-        return InstalledAppIdentity(name: name, otherEditions: others.filter { $0 != name })
+        return InstalledAppIdentity(
+            name: name,
+            otherEditions: others.filter { $0 != name },
+            conflictingCopies: conflictingCopies(
+                among: Bundle.main.bundleIdentifier.map(NSWorkspace.shared.urlsForApplications(withBundleIdentifier:)) ?? [],
+                own: Bundle.main.bundleURL,
+                requirement: AccessibilityGrantRecord.designatedRequirement(ofAppAt:)
+            )
+        )
+    }
+
+    static func conflictingCopies(
+        among copies: [URL], own: URL, requirement: (URL) -> String?
+    ) -> [String] {
+        guard let ownRequirement = requirement(own) else { return [] }
+        return copies
+            .filter { $0.standardizedFileURL.path != own.standardizedFileURL.path }
+            // Copies with the same signature are refused along with this one.
+            .filter { requirement($0).map { $0 != ownRequirement } ?? false }
+            .map { ($0.path as NSString).abbreviatingWithTildeInPath }
     }
 
     private static func displayName(of url: URL) -> String {
@@ -73,9 +102,10 @@ struct AccessibilityGrantGuideView: View {
         VStack(alignment: .leading, spacing: 14) {
             header
             if step == .removeOldEntry {
-                Text(L("旧授权没生效，删掉重加", "The old entry isn't working"))
+                Text(removalNotice)
                     .font(.system(size: 12))
                     .foregroundStyle(TF.settingsAccentAmber)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(Array(steps.enumerated()), id: \.element) { index, item in
@@ -100,6 +130,18 @@ struct AccessibilityGrantGuideView: View {
         .foregroundStyle(TF.settingsText)
         .preferredColorScheme(SettingsTheme.resolve(settingsTheme).colorScheme)
         .id(language)
+        .onChange(of: step) { _, newStep in
+            AccessibilityNotification.Announcement(title(of: newStep)).post()
+        }
+    }
+
+    private var removalNotice: String {
+        if let copy = state.app.conflictingCopies.first {
+            return L("另一份 App 可能在用这条授权：\(copy)", "Another copy may be using this entry: \(copy)")
+        }
+        return state.progress.isGuess
+            ? L("还没生效，可能有条旧授权", "Still no access. There may be an old entry")
+            : L("旧授权没生效，删掉重加", "The old entry isn't working")
     }
 
     private var header: some View {
@@ -138,6 +180,7 @@ struct AccessibilityGrantGuideView: View {
                 }
             }
             .frame(width: 20, height: 20)
+            .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(title(of: item))
                     .font(.system(size: 12.5, weight: isCurrent ? .semibold : .regular))
@@ -163,6 +206,7 @@ struct AccessibilityGrantGuideView: View {
         .padding(8)
         .background(isCurrent ? TF.settingsBg : .clear, in: RoundedRectangle(cornerRadius: TF.cornerMD))
         .accessibilityElement(children: .contain)
+        .accessibilityLabel(position(number, isCurrent: isCurrent, isDone: isDone))
         .accessibilityAddTraits(isCurrent ? .isSelected : [])
     }
 
@@ -199,7 +243,7 @@ struct AccessibilityGrantGuideView: View {
         case .addApp:
             L("点「+」，选「\(appName)」", "Click +, choose “\(appName)”")
         case .chooseOverride:
-            L("点灰色的「\(pane.overrideButton)」", "Click the gray “\(pane.overrideButton)”")
+            L("点「\(pane.overrideButton)」", "Click “\(pane.overrideButton)”")
         case .confirmWarnings:
             L("逐个点「\(pane.confirmButton)」，再点左下角按钮", "Click every “\(pane.confirmButton)”, then the lower-left button")
         case .authenticate:
@@ -214,10 +258,16 @@ struct AccessibilityGrantGuideView: View {
             guard !others.isEmpty else { return nil }
             return L("不是 \(others.joined(separator: "、"))", "Not \(others.joined(separator: " or "))")
         case .chooseOverride:
-            return L("不是蓝色的", "Not the blue one")
+            return L("不是 \(pane.chooseAppsButton)", "Not \(pane.chooseAppsButton)")
         case .confirmWarnings, .authenticate:
             return nil
         }
+    }
+
+    private func position(_ number: Int, isCurrent: Bool, isDone: Bool) -> String {
+        let position = L("第 \(number) 步，共 \(steps.count) 步", "Step \(number) of \(steps.count)")
+        if isCurrent { return position + L("，当前", ", current") }
+        return isDone ? position + L("，已完成", ", done") : position
     }
 
     private var footer: some View {
@@ -225,7 +275,7 @@ struct AccessibilityGrantGuideView: View {
             Button(L("重新打开", "Reopen"), action: onReopenSettings)
                 .buttonStyle(.tf(.ghost, size: .small))
             Spacer(minLength: 0)
-            if !state.progress.removesOldEntry {
+            if step != .removeOldEntry {
                 Button(L("已在列表里？", "Already listed?"), action: onStartRemoval)
                     .buttonStyle(.tf(.ghost, size: .small))
             }
@@ -241,13 +291,23 @@ final class AccessibilityGrantGuideController {
     /// "Recently Requested" drops an app some time after it asked.
     private static let requestInterval: TimeInterval = 60
     private static let settingsClosedTimeout: TimeInterval = 120
+    /// The guide watches System Settings only while someone is likely using it.
+    static let maximumDuration: TimeInterval = 600
+
+    // Replaced in tests, which must not prompt or put windows on screen.
+    var hasAccess: () -> Bool = { PermissionManager.hasAccessibilityPermission }
+    var requestAccess: () -> Void = { PermissionManager.promptAccessibilityPermission() }
+    var readSettings: () -> SystemSettingsSnapshot = { SystemSettingsWindowLocator.snapshot() }
+    var present: (NSPanel) -> Void = { $0.orderFrontRegardless() }
 
     private var panel: PermissionDragPanel?
     private var hosting: NSHostingView<AccessibilityGrantGuideView>?
-    private var state: AccessibilityGrantGuideState?
+    private(set) var state: AccessibilityGrantGuideState?
     private var timer: Timer?
+    var isRunning: Bool { timer != nil }
     private var lastRequestAt = Date.distantPast
     private var settingsLastSeenAt = Date()
+    private var openedAt = Date()
     private var onGranted: (() -> Void)?
     private var onDismissed: (() -> Void)?
 
@@ -255,7 +315,8 @@ final class AccessibilityGrantGuideController {
         hasStaleEntry: Bool,
         removeOldEntry: @escaping () async -> Bool,
         onGranted: @escaping () -> Void,
-        onDismissed: @escaping () -> Void
+        onDismissed: @escaping () -> Void,
+        onOldEntryRemoved: @escaping () -> Void
     ) {
         dismiss()
         self.onGranted = onGranted
@@ -266,8 +327,14 @@ final class AccessibilityGrantGuideController {
             pane: .current,
             app: .current()
         )
+        state.onOldEntryRemoved = { [weak self] in
+            // Removing the entry may also take the app off "Recently Requested".
+            self?.lastRequestAt = .distantPast
+            onOldEntryRemoved()
+        }
         self.state = state
-        settingsLastSeenAt = Date()
+        openedAt = Date()
+        settingsLastSeenAt = openedAt
 
         let hosting = NSHostingView(rootView: AccessibilityGrantGuideView(
             state: state,
@@ -290,7 +357,9 @@ final class AccessibilityGrantGuideController {
 
         requestListingIfNeeded()
         tick()
-        panel.orderFrontRegardless()
+        // Access may have arrived already; then the guide is over before it began.
+        guard self.state != nil else { return }
+        present(panel)
 
         // `.common` keeps the panel attached while System Settings is dragged.
         let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
@@ -314,24 +383,29 @@ final class AccessibilityGrantGuideController {
         onDismissed?()
     }
 
-    private func tick() {
+    func tick(now: Date = Date()) {
         guard let state else { return }
-        if PermissionManager.hasAccessibilityPermission {
+        if hasAccess() {
             let onGranted = onGranted
             dismiss()
             onGranted?()
             return
         }
 
-        let snapshot = SystemSettingsWindowLocator.snapshot()
+        guard now.timeIntervalSince(openedAt) <= Self.maximumDuration else {
+            dismiss()
+            return
+        }
+
+        let snapshot = readSettings()
         var progress = state.progress
-        progress.update(with: snapshot)
+        progress.update(with: snapshot, now: now)
         if progress != state.progress { state.progress = progress }
         if progress.step == .addApp { requestListingIfNeeded() }
 
         if snapshot.mainFrame != nil {
-            settingsLastSeenAt = Date()
-        } else if Date().timeIntervalSince(settingsLastSeenAt) > Self.settingsClosedTimeout {
+            settingsLastSeenAt = now
+        } else if now.timeIntervalSince(settingsLastSeenAt) > Self.settingsClosedTimeout {
             dismiss()
             return
         }
@@ -343,17 +417,27 @@ final class AccessibilityGrantGuideController {
     private func requestListingIfNeeded() {
         guard Date().timeIntervalSince(lastRequestAt) > Self.requestInterval else { return }
         lastRequestAt = Date()
-        PermissionManager.promptAccessibilityPermission()
+        requestAccess()
     }
 
     private func layOut(beside settings: CGRect?) {
         guard let panel, let hosting else { return }
         let size = hosting.fittingSize
-        let screen = settings.flatMap { frame in NSScreen.screens.first { $0.frame.intersects(frame) } }
-            ?? NSScreen.main ?? NSScreen.screens.first
+        let screen = settings.flatMap { Self.index(ofScreenShowing: $0, in: NSScreen.screens.map(\.frame)) }
+            .map { NSScreen.screens[$0] } ?? NSScreen.main ?? NSScreen.screens.first
         guard let visible = screen?.visibleFrame else { return }
         let frame = Self.panelFrame(size: size, beside: settings, in: visible)
         if panel.frame != frame { panel.setFrame(frame, display: true) }
+    }
+
+    /// The screen that shows most of the window.
+    static func index(ofScreenShowing window: CGRect, in screens: [CGRect]) -> Int? {
+        let areas = screens.map { screen -> CGFloat in
+            let shared = screen.intersection(window)
+            return shared.isNull ? 0 : shared.width * shared.height
+        }
+        guard let largest = areas.max(), largest > 0 else { return nil }
+        return areas.firstIndex(of: largest)
     }
 
     /// Beside System Settings, never below it: "+" sits at the bottom edge and

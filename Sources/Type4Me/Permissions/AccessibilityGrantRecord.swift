@@ -19,6 +19,11 @@ struct AccessibilityGrantRecord {
         defaults.set(currentRequirement, forKey: Self.key)
     }
 
+    /// The entry that belonged to the recorded signature is gone.
+    func forget() {
+        defaults.removeObject(forKey: Self.key)
+    }
+
     /// True when access was granted to a differently signed copy of this app.
     /// Meaningful only while access is missing.
     var isStale: Bool {
@@ -33,11 +38,23 @@ struct AccessibilityGrantRecord {
     private static func designatedRequirement() -> String? {
         var code: SecCode?
         var staticCode: SecStaticCode?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
+              SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode
+        else { return nil }
+        return requirement(of: staticCode)
+    }
+
+    static func designatedRequirement(ofAppAt url: URL) -> String? {
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &staticCode) == errSecSuccess, let staticCode
+        else { return nil }
+        return requirement(of: staticCode)
+    }
+
+    private static func requirement(of code: SecStaticCode) -> String? {
         var requirement: SecRequirement?
         var text: CFString?
-        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
-              SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode,
-              SecCodeCopyDesignatedRequirement(staticCode, [], &requirement) == errSecSuccess, let requirement,
+        guard SecCodeCopyDesignatedRequirement(code, [], &requirement) == errSecSuccess, let requirement,
               SecRequirementCopyString(requirement, [], &text) == errSecSuccess
         else { return nil }
         return text as String?

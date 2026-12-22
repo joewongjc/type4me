@@ -165,15 +165,24 @@ final class PermissionDragOverlayController {
     private var permissionPollTimer: Timer?
     private var timeoutTimer: Timer?
     private var onGranted: (() -> Void)?
+    private var onDismissed: (() -> Void)?
+    /// Replaced in tests, which must not put windows on screen.
+    var present: (NSPanel) -> Void = { $0.orderFrontRegardless() }
+
     /// Show the overlay pinned to the System Settings window.
     ///
     /// - Parameters:
     ///   - appName: Name shown in the instruction and on the drag chip.
     ///   - permissionName: Title of the System Settings page.
     ///   - onGranted: Called once `AXIsProcessTrusted()` flips to true.
-    func show(appName: String, permissionName: String, onGranted: @escaping () -> Void) {
+    ///   - onDismissed: Called whenever the overlay goes away, also on timeout.
+    func show(
+        appName: String, permissionName: String,
+        onGranted: @escaping () -> Void, onDismissed: @escaping () -> Void
+    ) {
         dismiss()
         self.onGranted = onGranted
+        self.onDismissed = onDismissed
 
         // Outer panel size includes transparent margin reserved for the drop
         // shadow; the opaque card is `contentSize` inside that margin.
@@ -201,7 +210,7 @@ final class PermissionDragOverlayController {
         self.panel = panel
 
         reposition()
-        panel.orderFrontRegardless()
+        present(panel)
 
         // Follow System Settings window motion at ~60fps so the overlay
         // stays glued to its target during user drag/resize. One
@@ -249,6 +258,9 @@ final class PermissionDragOverlayController {
         panel?.orderOut(nil)
         panel = nil
         onGranted = nil
+        let onDismissed = onDismissed
+        self.onDismissed = nil
+        onDismissed?()
     }
 
     private func checkGranted() {

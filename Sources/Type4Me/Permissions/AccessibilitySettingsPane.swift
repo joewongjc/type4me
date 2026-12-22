@@ -23,9 +23,10 @@ struct AccessibilitySettingsPane: Equatable, Sendable {
     let layout: Layout
     /// Title of the page inside Privacy & Security.
     let title: String
-    /// The choice Type4Me needs: control of the whole Mac. The blue one beside
-    /// it looks recommended but only covers hand-picked apps.
+    /// The choice Type4Me needs: control of the whole Mac.
     let overrideButton: String
+    /// The choice beside it, which looks recommended but only covers hand-picked apps.
+    let chooseAppsButton: String
     let confirmButton: String
 
     /// Constant while the app runs: macOS cannot be updated underneath it.
@@ -72,8 +73,9 @@ struct AccessibilitySettingsPane: Equatable, Sendable {
 
         let hasOverrideFlow = strings["ACCESSIBILITY_ADD_BYPASS"] != nil || english["ACCESSIBILITY_ADD_BYPASS"] != nil
         let isOverrideVersion = (osVersion.majorVersion, osVersion.minorVersion) >= (27, 3)
-        // Trust what System Settings ships; go by the version only without it.
-        let layout: Layout = (table == nil ? isOverrideVersion : hasOverrideFlow) ? .protectionOverride : .switchList
+        // Either sign is enough. Guessing the old layout on a new system would
+        // ask for a drop that is refused and cover the + button.
+        let layout: Layout = hasOverrideFlow || isOverrideVersion ? .protectionOverride : .switchList
 
         let title = layout == .protectionOverride
             ? label("ACCESSIBILITY", "系统与App保护覆盖", "System & App Protection Override")
@@ -82,6 +84,7 @@ struct AccessibilitySettingsPane: Equatable, Sendable {
             layout: layout,
             title: title,
             overrideButton: label("ACCESSIBILITY_ADD_BYPASS", "覆盖系统保护", "Override System Protections"),
+            chooseAppsButton: label("ACCESSIBILITY_ADD_CHOOSE_APPS", "选取App", "Choose Apps"),
             confirmButton: label("BYPASS_APPROVAL_OK", "好", "OK")
         )
     }

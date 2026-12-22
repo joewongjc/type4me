@@ -28,22 +28,27 @@ struct AccessibilityGrantProgress: Equatable, Sendable {
         static func < (lhs: Step, rhs: Step) -> Bool { lhs.rawValue < rhs.rawValue }
     }
 
-    /// How long the sheet may take to close after the password prompt did.
-    static let sheetCloseTime: TimeInterval = 2
+    /// After a grant the sheet closes together with the password prompt. Closing
+    /// it by hand after cancelling the prompt takes longer than this.
+    static let sheetCloseTime: TimeInterval = 0.5
     /// How long macOS gets to report the new grant once the sheet is closed.
     static let settleTime: TimeInterval = 3
 
     private(set) var step: Step
     /// The list holds an entry for this app that does not work and has to go first.
     let removesOldEntry: Bool
+    /// The old entry is only a guess: the steps look finished, but a quickly
+    /// cancelled password prompt looks the same from the outside.
+    let isGuess: Bool
 
     /// Prompts that were open before the current step could have caused them.
     private var unrelatedPrompts: Set<CGWindowID>?
     private var lastPromptAt: Date?
     private var finishedAt: Date?
 
-    init(removesOldEntry: Bool = false) {
+    init(removesOldEntry: Bool = false, isGuess: Bool = false) {
         self.removesOldEntry = removesOldEntry
+        self.isGuess = isGuess
         step = removesOldEntry ? .removeOldEntry : .addApp
     }
 
@@ -81,9 +86,9 @@ struct AccessibilityGrantProgress: Equatable, Sendable {
     ) {
         switch step {
         case .removeOldEntry:
-            // Removing an entry asks for the password. Once that prompt has
-            // come and gone, so has the entry.
-            if !isAuthenticating, lastPromptAt != nil { restartAdding() }
+            // A password prompt that came and went may have been cancelled, so
+            // only the user can say that the entry is gone.
+            break
         case .addApp:
             unrelatedPrompts = prompts
         case .chooseOverride:
@@ -92,8 +97,7 @@ struct AccessibilityGrantProgress: Equatable, Sendable {
             if isAuthenticating { return }
             if let finishedAt {
                 if now.timeIntervalSince(finishedAt) >= Self.settleTime {
-                    // Every step is done and macOS still refuses: an old entry is in the way.
-                    self = AccessibilityGrantProgress(removesOldEntry: true)
+                    self = AccessibilityGrantProgress(removesOldEntry: true, isGuess: true)
                 }
             } else if let lastPromptAt, now.timeIntervalSince(lastPromptAt) <= Self.sheetCloseTime {
                 step = .authenticate

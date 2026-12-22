@@ -54,26 +54,46 @@ final class AccessibilityGrantProgressTests: XCTestCase {
         XCTAssertEqual(progress, AccessibilityGrantProgress().updated(with: snapshot(), now: start))
     }
 
-    func testFinishingWithoutAccessPointsAtTheOldEntry() {
+    func testFinishingWithoutAccessSuggestsAnOldEntry() {
         var progress = AccessibilityGrantProgress()
         progress.update(with: snapshot(), now: start)
         progress.update(with: snapshot(.warnings, prompts: [7]), now: start + 1)
-        progress.update(with: snapshot(), now: start + 2)
+        progress.update(with: snapshot(), now: start + 1.2)
         XCTAssertEqual(progress.step, .authenticate, "macOS gets a moment to report the grant")
-        progress.update(with: snapshot(), now: start + 6)
+        progress.update(with: snapshot(), now: start + 5)
         XCTAssertEqual(progress.step, .removeOldEntry)
-        XCTAssertTrue(progress.removesOldEntry)
+        XCTAssertTrue(progress.isGuess)
     }
 
-    func testRemovalAdvancesOnceThePasswordPromptCloses() {
+    func testClosingTheSheetSoonAfterCancellingThePasswordStartsOver() {
+        for delay in [0.6, 1, 1.9] {
+            var progress = AccessibilityGrantProgress()
+            progress.update(with: snapshot(), now: start)
+            progress.update(with: snapshot(.warnings, prompts: [7]), now: start + 1)
+            progress.update(with: snapshot(.warnings), now: start + 1.1)
+            progress.update(with: snapshot(), now: start + 1 + delay)
+            progress.update(with: snapshot(), now: start + 10)
+            XCTAssertEqual(progress.step, .addApp, "\(delay)")
+            XCTAssertFalse(progress.removesOldEntry, "\(delay)")
+        }
+    }
+
+    func testOnlyTheUserCanSayThatTheOldEntryIsGone() {
         var progress = AccessibilityGrantProgress(removesOldEntry: true)
         progress.update(with: snapshot(), now: start)
-        XCTAssertEqual(progress.step, .removeOldEntry)
         progress.update(with: snapshot(prompts: [7]), now: start + 1)
-        XCTAssertEqual(progress.step, .removeOldEntry)
         progress.update(with: snapshot(), now: start + 2)
+        XCTAssertEqual(progress.step, .removeOldEntry, "the prompt may have been cancelled")
+
+        progress.finishRemoval()
         XCTAssertEqual(progress.step, .addApp)
         XCTAssertTrue(progress.removesOldEntry, "the finished step stays on the checklist")
+    }
+
+    func testOpeningTheAddSheetLeavesTheRemovalStep() {
+        var progress = AccessibilityGrantProgress(removesOldEntry: true)
+        progress.update(with: snapshot(.scopeChoice), now: start)
+        XCTAssertEqual(progress.step, .chooseOverride)
     }
 
     /// Another app's keychain prompt can sit on screen the whole time.
@@ -82,11 +102,6 @@ final class AccessibilityGrantProgressTests: XCTestCase {
         adding.update(with: snapshot(prompts: [3]), now: start)
         adding.update(with: snapshot(.warnings, prompts: [3]), now: start + 1)
         XCTAssertEqual(adding.step, .confirmWarnings)
-
-        var removing = AccessibilityGrantProgress(removesOldEntry: true)
-        removing.update(with: snapshot(prompts: [3]), now: start)
-        removing.update(with: snapshot(), now: start + 1)
-        XCTAssertEqual(removing.step, .removeOldEntry)
     }
 }
 
@@ -125,6 +140,16 @@ final class AccessibilitySettingsPaneTests: XCTestCase {
             languages: ["en-US"], osVersion: macOS27_2)
         XCTAssertEqual(pane.layout, .switchList)
         XCTAssertEqual(pane.title, "Device Control and Data Access")
+    }
+
+    func testARenamedKeyDoesNotBringBackTheDragOverlay() {
+        let table = ["en": ["ACCESSIBILITY": "Some New Name"]]
+        for candidate in [table, [:]] {
+            let pane = AccessibilitySettingsPane.make(table: candidate, languages: ["en-US"], osVersion: macOS27_4)
+            XCTAssertEqual(pane.layout, .protectionOverride)
+            XCTAssertEqual(pane.overrideButton, "Override System Protections")
+            XCTAssertEqual(pane.chooseAppsButton, "Choose Apps")
+        }
     }
 
     func testFallsBackToTheVersionWithoutATable() {
@@ -188,10 +213,35 @@ final class AccessibilityGrantRecordTests: XCTestCase {
         XCTAssertTrue(new.isStale)
         new.noteGranted()
         XCTAssertFalse(new.isStale)
+
+        old.noteGranted()
+        XCTAssertTrue(new.isStale)
+        new.forget()
+        XCTAssertFalse(new.isStale, "the old entry was removed")
     }
 
     func testReadsItsOwnRequirement() {
         XCTAssertNotNil(AccessibilityGrantRecord().currentRequirement)
+    }
+}
+
+final class InstalledAppIdentityTests: XCTestCase {
+    /// macOS keeps one entry per bundle ID, so only copies it treats
+    /// differently from this one can lose something.
+    func testFindsOnlyCopiesWithAnotherSignature() {
+        let own = URL(fileURLWithPath: "/Applications/Type4Me.app")
+        let backup = URL(fileURLWithPath: "/Backup/Type4Me.app")
+        let selfBuilt = URL(fileURLWithPath: "/Builds/Type4Me.app")
+        let unsigned = URL(fileURLWithPath: "/Unsigned/Type4Me.app")
+        let requirements = [own: "team", backup: "team", selfBuilt: "ad hoc"]
+
+        let copies = [own, backup, selfBuilt, unsigned]
+        XCTAssertEqual(
+            InstalledAppIdentity.conflictingCopies(among: copies, own: own) { requirements[$0] },
+            ["/Builds/Type4Me.app"])
+        XCTAssertEqual(
+            InstalledAppIdentity.conflictingCopies(among: copies, own: selfBuilt) { requirements[$0] },
+            ["/Applications/Type4Me.app", "/Backup/Type4Me.app"])
     }
 }
 
@@ -214,6 +264,14 @@ final class AccessibilityGrantGuideLayoutTests: XCTestCase {
 
         let atRightEdge = CGRect(x: 1166, y: 200, width: 754, height: 722)
         XCTAssertLessThan(card(beside: atRightEdge, in: visible).maxX, atRightEdge.minX)
+    }
+
+    func testUsesTheScreenThatShowsMostOfTheWindow() {
+        let screens = [CGRect(x: 0, y: 0, width: 1920, height: 1080), CGRect(x: 1920, y: 0, width: 1920, height: 1080)]
+        let index = { AccessibilityGrantGuideController.index(ofScreenShowing: $0, in: screens) }
+        XCTAssertEqual(index(CGRect(x: 1800, y: 100, width: 754, height: 722)), 1)
+        XCTAssertEqual(index(CGRect(x: 1500, y: 100, width: 754, height: 722)), 0)
+        XCTAssertNil(index(CGRect(x: 5000, y: 100, width: 754, height: 722)))
     }
 
     /// The menu of "+" opens near the lower left of the page.

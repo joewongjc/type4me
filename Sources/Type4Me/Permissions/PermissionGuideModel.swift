@@ -55,12 +55,19 @@ final class PermissionGuideModel {
     private let dragOverlay = PermissionDragOverlayController()
     private let grantGuide = AccessibilityGrantGuideController()
     private let grantRecord: AccessibilityGrantRecord
+    private let hasAccess: () -> Bool
+    /// Replaced in tests, which must not take the focus.
+    @ObservationIgnored var activateApp: () -> Void = { NSApp.activate(ignoringOtherApps: true) }
     private var appActiveObserver: NSObjectProtocol?
 
     // MARK: - Lifecycle
 
-    init(grantRecord: AccessibilityGrantRecord = AccessibilityGrantRecord()) {
+    init(
+        grantRecord: AccessibilityGrantRecord = AccessibilityGrantRecord(),
+        hasAccess: @escaping () -> Bool = { PermissionManager.hasAccessibilityPermission }
+    ) {
         self.grantRecord = grantRecord
+        self.hasAccess = hasAccess
         refresh()
         observeAppActivation()
     }
@@ -69,7 +76,7 @@ final class PermissionGuideModel {
 
     func refresh() {
         micGranted = PermissionManager.hasMicrophonePermission
-        accessibilityGranted = PermissionManager.hasAccessibilityPermission
+        accessibilityGranted = hasAccess()
         speechGranted = PermissionManager.hasSpeechRecognitionPermission
         isAppleASRSelected = (KeychainService.selectedASRProvider == .apple)
 
@@ -151,6 +158,9 @@ final class PermissionGuideModel {
         if let hostRaiseCallback {
             self.onFlowCompleteOrRaise = hostRaiseCallback
         }
+        // The button may be older than the grant.
+        refresh()
+        guard !accessibilityGranted else { return }
         dismissDragOverlay()
         PermissionManager.openAccessibilitySettings()
         isDragOverlayShown = true
@@ -162,15 +172,16 @@ final class PermissionGuideModel {
                 hasStaleEntry: hasStaleAccessibilityGrant,
                 removeOldEntry: { [weak self] in await self?.removeStaleAccessibilityGrant() ?? false },
                 onGranted: { [weak self] in self?.accessibilityFlowDidSucceed() },
-                onDismissed: { [weak self] in self?.isDragOverlayShown = false }
+                onDismissed: { [weak self] in self?.isDragOverlayShown = false },
+                onOldEntryRemoved: { [weak self] in self?.oldEntryWasRemoved() }
             )
         case .switchList:
             dragOverlay.show(
                 appName: InstalledAppIdentity.current().name,
-                permissionName: pane.title
-            ) { [weak self] in
-                self?.accessibilityFlowDidSucceed()
-            }
+                permissionName: pane.title,
+                onGranted: { [weak self] in self?.accessibilityFlowDidSucceed() },
+                onDismissed: { [weak self] in self?.isDragOverlayShown = false }
+            )
         }
     }
 
@@ -185,12 +196,17 @@ final class PermissionGuideModel {
     private func accessibilityFlowDidSucceed() {
         isDragOverlayShown = false
         refresh()
-        NSApp.activate(ignoringOtherApps: true)
+        activateApp()
         if let raise = onFlowCompleteOrRaise {
             raise()
         } else {
             AppDelegate.openPermissionGuideAction?()
         }
+    }
+
+    func oldEntryWasRemoved() {
+        grantRecord.forget()
+        refresh()
     }
 
     func dismissDragOverlay() {

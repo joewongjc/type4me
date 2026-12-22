@@ -105,7 +105,7 @@ struct PermissionGuideView: View {
                 : nil
         }
         return model.hasStaleAccessibilityGrant
-            ? L("旧授权已失效，点「允许」重新添加。", "The old access no longer works. Click Allow to add it again.")
+            ? L("旧授权对这份 App 无效，点「允许」重新添加。", "The old access doesn't cover this copy. Click Allow to add it again.")
             : nil
     }
 
