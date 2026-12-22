@@ -12,6 +12,8 @@
 # Names are not accepted: several certificates can share one, and using a key from
 # another keychain can open a password window for every codesign call.
 # FOREIGN_APP is any installed app signed by another team.
+# SLOW_START is how many seconds the slow new version needs to start (default 30).
+# With 200 it is slower than the installer waits, and has to stay all the same.
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")/../.." && /bin/pwd -P)"
@@ -21,8 +23,10 @@ SUPPORT="$HOME/Library/Application Support/Type4Me Updater Drill"
 PREFIX=com.type4me.updaterdrill
 LOGIN_KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
 SIGN_TIMEOUT=15
+SLOW_START="${SLOW_START:-30}"
 fail() { echo "ERROR: $*" >&2; exit 1; }
 [ ! -e "$OUT" ] || fail "$OUT already exists."
+[[ "$SLOW_START" =~ ^[0-9]+$ ]] || fail "SLOW_START must be a number of seconds."
 
 # team_fingerprints [keychain]
 team_fingerprints() {
@@ -178,6 +182,31 @@ wait_until_ready() {
 }
 launches() { [ "$(events "$1" | grep -c " launched, ")" = "$2" ]; }
 
+# watch_open <case>: notes in the events when the installer's `open -W` for this
+# case starts and when it is gone, to see that it does not return early.
+watch_open() {
+    local deadline=$((SECONDS + 120 + SLOW_START)) seen=0 now
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        now=0
+        ps -axww -o args= | grep -F "open -W $OUT/cases/$1/" | grep -vF grep >/dev/null && now=1
+        if [ "$now" != "$seen" ]; then
+            [ "$now" = 1 ] && note "$1" "open -W started" || { note "$1" "open -W gone"; return 0; }
+            seen=1
+        fi
+        sleep 0.1
+    done
+}
+note() { echo "$(date -u +%H:%M:%S.000Z) [drill] $2" >> "$OUT/cases/$1/events.log"; }
+# seconds_between <case> <pattern> <pattern>: between the first match of each
+seconds_between() {
+    local a b
+    a=$(events "$1" | grep -E "$2" | head -1 | cut -c1-8)
+    b=$(events "$1" | grep -E "$3" | head -1 | cut -c1-8)
+    [ -n "$a" ] && [ -n "$b" ] || { echo -1; return; }
+    echo $(( ($(date -j -f %H:%M:%S "$b" +%s) - $(date -j -f %H:%M:%S "$a" +%s) + 86400) % 86400 ))
+}
+within() { local s; s=$(seconds_between "$1" "$2" "$3"); echo "          $s seconds"; [ "$s" -ge "$4" ] && [ "$s" -le "$5" ]; }
+
 # start <case> [Info.plist key=value...]: installs version 1.0 and opens it
 start() {
     local name="$1"
@@ -197,19 +226,29 @@ blocked() {
 }
 
 case_update() {
-    make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY"; publish "$1" 2.0 "$OUT/new/$1.app"; start "$1"
+    make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY"; publish "$1" 2.0 "$OUT/new/$1.app"
+    watch_open "$1" & start "$1"
     wait_for "$1" "\[2.0 .*launched" 60 || true
     for _ in $(seq 40); do no_leftovers "$1" && break; sleep 0.3; done
+    wait_for "$1" "open -W gone" 10 || true
+    check "$1" "open -W did not return before 2.0 was up" before "$1" "\[2.0 .*launched" "open -W gone"
     check "$1" "2.0 installed and running" eval "is_version $1 2.0 && intact $1 && one_running $1"
     check "$1" "previous version removed after the launch was confirmed" no_leftovers "$1"
     check "$1" "download carried no quarantine flag" eval "! xattr -r '$(installed "$1")' | grep quarantine"
 }
 # The new version needs longer to report in than the installer once allowed.
 case_slowstart() {
-    make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY" DrillSlowStart=30; publish "$1" 2.0 "$OUT/new/$1.app"; start "$1"
-    wait_for "$1" "\[2.0 .*launched" 90 || true
-    check "$1" "previous version kept until the new one reports in" eval "! no_leftovers $1"
-    for _ in $(seq 40); do no_leftovers "$1" && break; sleep 0.3; done
+    make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY" DrillSlowStart="$SLOW_START"; publish "$1" 2.0 "$OUT/new/$1.app"
+    watch_open "$1" & start "$1"
+    wait_for "$1" "starting slowly" 60 || true
+    wait_for "$1" "\[2.0 .*launched" $((SLOW_START + 30)) || true
+    if [ "$SLOW_START" -le 170 ]; then
+        check "$1" "previous version kept until the new one reports in" eval "! no_leftovers $1"
+        for _ in $(seq 40); do no_leftovers "$1" && break; sleep 0.3; done
+        check "$1" "open -W did not return before 2.0 was up" before "$1" "\[2.0 .*launched" "open -W gone"
+    elif [ "$SLOW_START" -ge 190 ]; then
+        check "$1" "the installer stopped waiting after 3 minutes, not earlier" within "$1" "open -W started" "open -W gone" 175 195
+    fi
     check "$1" "2.0 stays, in a path with Chinese and a space" eval "is_version $1 2.0 && intact $1 && one_running $1 && no_leftovers $1"
     check "$1" "1.0 was not opened again" eval "[ \"\$(events $1 | grep -c '\[1.0 .*launched')\" = 1 ]"
 }
@@ -229,8 +268,15 @@ case_reopened() {
     check "$1" "a second 1.0 was opened during the update and follows it" eval "launches $1 2 && has $1 'state: installing'"
     wait_for "$1" "\[2.0 .*launched" 60 || true
     for _ in $(seq 40); do no_leftovers "$1" && break; sleep 0.3; done
-    check "$1" "both quit before 2.0 was opened" eval "[ \"\$(events $1 | sed '/\[2.0 /,\$d' | grep -c quitting)\" = 2 ]"
+    check "$1" "both quit by themselves before 2.0 was opened" eval "[ \"\$(events $1 | sed '/\[2.0 /,\$d' | grep -c quitting)\" = 2 ]"
     check "$1" "only 2.0 is running" eval "is_version $1 2.0 && one_running $1 && no_leftovers $1"
+}
+case_hangs() { # 1.0 never finishes quitting
+    make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY"; publish "$1" 2.0 "$OUT/new/$1.app"; start "$1" DrillHangsOnQuit=1
+    wait_for "$1" "hanging" 60 || true
+    wait_for "$1" "\[2.0 .*launched" 90 || true
+    check "$1" "ended after about a minute" within "$1" hanging "\[2.0 .*launched" 58 80
+    check "$1" "2.0 installed, and the only one running" eval "is_version $1 2.0 && intact $1 && one_running $1"
 }
 case_tampered() {
     make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY"; publish "$1" 2.0 "$OUT/new/$1.app"; start "$1" DrillBusySeconds=12
@@ -270,10 +316,13 @@ case_damaged() {
 }
 case_nochecksum() { make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY"; publish "$1" 2.0 "$OUT/new/$1.app" ""; start "$1"; blocked "$1" invalidRelease; }
 case_newfails() {
-    make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY" DrillFailsToLaunch=1; publish "$1" 2.0 "$OUT/new/$1.app"; start "$1"
+    make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY" DrillFailsToLaunch=1; publish "$1" 2.0 "$OUT/new/$1.app"
+    watch_open "$1" & start "$1"
     wait_for "$1" "FAILED" 90 || true
     sleep 1
     check "$1" "2.0 was tried" has "$1" "\[2.0 .*exiting right away"
+    check "$1" "open -W returned soon after the crash" within "$1" "exiting right away" "open -W gone" 0 3
+    check "$1" "1.0 back about 10 seconds after the crash" within "$1" "exiting right away" "FAILED" 9 25
     check "$1" "1.0 is back, signature intact, reopened" eval "is_version $1 1.0 && intact $1 && one_running $1 && launches $1 3"
     check "$1" "the reopened app reports the failure" eval "has $1 'FAILED .*launchFailed' && has $1 'asked to show the failure'"
     check "$1" "nothing left next to the app" no_leftovers "$1"
@@ -293,7 +342,7 @@ case_remembered() {
         eval "launches $1 2 && is_version $1 1.0 && [ \"\$(events $1 | grep -c 'restored updates: \\[\"2.0\"\\], badge: true')\" = 1 ]"
 }
 
-CASES="update slowstart busy reopened tampered dmgsigner adhoc unnotarized wrongversion downgrade olderoffered mountfailure damaged nochecksum newfails remembered"
+CASES="update slowstart busy reopened hangs tampered dmgsigner adhoc unnotarized wrongversion downgrade olderoffered mountfailure damaged nochecksum newfails remembered"
 [ -z "$FOREIGN_APP" ] || CASES="$CASES otherteam"
 mkdir -p "$OUT/new" "$OUT/results"
 running=0

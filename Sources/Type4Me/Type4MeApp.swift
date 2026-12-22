@@ -436,6 +436,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appUpdater.isBusy = { [weak self] in
             guard let self else { return false }
             return self.isTakingInput || !self.askAnythingCoordinator.canStartNewConversation
+                || SettingsDraftCoordinator.shared.hasUnsavedChanges
+                // Quitting is refused with a beep while a sheet is open.
+                || NSApp.modalWindow != nil || NSApp.windows.contains { $0.attachedSheet != nil }
         }
         appUpdater.checkPostUpdateStatus()
 
@@ -1933,7 +1936,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        appUpdater.confirmLaunch()
+        appUpdater.appWillTerminate()
         SyncController.shared.stop()
         hotkeyManager.stop()
         inputDeviceChangeObservers.forEach(NotificationCenter.default.removeObserver)

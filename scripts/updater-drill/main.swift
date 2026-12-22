@@ -73,7 +73,8 @@ func log(_ text: String) {
 
     func applicationWillTerminate(_ notification: Notification) {
         log("quitting")
-        updater.confirmLaunch()
+        updater.appWillTerminate()
+        if info("DrillHangsOnQuit") == "1" { log("hanging"); Thread.sleep(forTimeInterval: 600) }
     }
 
     private func observe() {

@@ -85,7 +85,9 @@ final class AppUpdater {
         lastDownloadProgress = 0
         resumeData = nil
         let url = release.downloadURL(isLocalInstallation: isLocalInstallation)
+        let size = release.dmgSize(isLocalInstallation: isLocalInstallation)
         guard release.dmgSHA256(isLocalInstallation: isLocalInstallation)?.isEmpty == false,
+              size.map(UpdateInfo.plausibleSizes.contains) ?? true,
               policy.allowsDownload(from: url)
         else {
             state = .failed(.invalidRelease)
@@ -96,7 +98,7 @@ final class AppUpdater {
             return
         }
         // The image and the copy made from it exist side by side.
-        let needed = 2 * (release.dmgSize(isLocalInstallation: isLocalInstallation) ?? 0) + Self.spareDiskSpace
+        let needed = 2 * (size ?? 0) + Self.spareDiskSpace
         guard Self.hasRoom(for: needed, at: FileManager.default.homeDirectoryForCurrentUser) else {
             state = .failed(.diskFull(needed: needed))
             return
@@ -136,14 +138,16 @@ final class AppUpdater {
         session?.finishTasksAndInvalidate()
     }
 
-    /// `latest` is used when the failure was reported by a previous run of the app.
-    func canRetry(latest: UpdateInfo?) -> Bool { (currentRelease ?? latest) != nil }
+    func canRetry(latest: UpdateInfo?) -> Bool { (latest ?? currentRelease) != nil }
 
+    /// Prefers `latest`, because what was wrong may have been corrected since.
     func retryDownload(latest: UpdateInfo?) {
-        guard let release = currentRelease ?? latest else {
+        guard let release = latest ?? currentRelease else {
             NSWorkspace.shared.open(Self.releasesPage)
             return
         }
+        // Part of another download.
+        if release != currentRelease { resumeData = nil }
         state = .idle
         retryAttempt = 0
         if resumeData != nil {
@@ -268,8 +272,17 @@ final class AppUpdater {
         }
     }
 
-    /// Tells the installer that this version works. Also called on quit, so
-    /// closing the app within the first seconds does not undo the update.
+    /// Call when the app is really quitting. Closing the new version within the
+    /// first seconds does not undo the update, and the installer waits only a
+    /// minute for an instance that hangs from here on.
+    func appWillTerminate() {
+        confirmLaunch()
+        guard runningInstaller != nil else { return }
+        let marker = "quitting.\(ProcessInfo.processInfo.processIdentifier)"
+        try? Data().write(to: stagingDir.appendingPathComponent(marker))
+    }
+
+    /// Tells the installer that this version works.
     func confirmLaunch() {
         guard runningInstaller != nil, readState("awaiting-launch") == Self.currentVersion else { return }
         try? Data(Self.currentVersion.utf8)

@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - Models
 
-struct UpdateInfo: Codable, Identifiable {
+struct UpdateInfo: Codable, Equatable, Identifiable {
     let version: String
     let date: String
     let notes: String
@@ -31,11 +31,20 @@ struct UpdateInfo: Codable, Identifiable {
         date = try c.decode(String.self, forKey: .date)
         notes = try c.decode(String.self, forKey: .notes)
         cloudDmgURL = try c.decodeIfPresent(String.self, forKey: .cloudDmgURL)
-        cloudDmgSize = try c.decodeIfPresent(Int64.self, forKey: .cloudDmgSize)
+        cloudDmgSize = Self.size(in: c, forKey: .cloudDmgSize)
         cloudDmgSHA256 = try c.decodeIfPresent(String.self, forKey: .cloudDmgSHA256)
         localDmgURL = try c.decodeIfPresent(String.self, forKey: .localDmgURL)
-        localDmgSize = try c.decodeIfPresent(Int64.self, forKey: .localDmgSize)
+        localDmgSize = Self.size(in: c, forKey: .localDmgSize)
         localDmgSHA256 = try c.decodeIfPresent(String.self, forKey: .localDmgSHA256)
+    }
+
+    /// Anything else is a mistake in `updates.json`.
+    static let plausibleSizes: ClosedRange<Int64> = 1...10_000_000_000
+
+    /// A size that does not fit becomes an implausible one, so that a mistake in one
+    /// release does not hide the others.
+    private static func size(in container: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> Int64? {
+        do { return try container.decodeIfPresent(Int64.self, forKey: key) } catch { return -1 }
     }
 
     /// Resolved cloud DMG download URL (explicit or fallback from version).
@@ -67,7 +76,7 @@ struct UpdateInfo: Codable, Identifiable {
 
     func formattedSize(isLocalInstallation: Bool) -> String? {
         let size = dmgSize(isLocalInstallation: isLocalInstallation)
-        guard let size else { return nil }
+        guard let size, Self.plausibleSizes.contains(size) else { return nil }
         let formatter = ByteCountFormatter()
         formatter.countStyle = .file
         return formatter.string(fromByteCount: size)

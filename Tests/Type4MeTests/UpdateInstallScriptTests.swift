@@ -12,9 +12,12 @@ final class UpdateInstallScriptTests: XCTestCase {
     private var root: URL!
     private var appURL: URL!
     private var stateURL: URL { root.appendingPathComponent("state") }
+    private var readerURL: URL { root.appendingPathComponent("bin/reader") }
     private var openLog: URL { root.appendingPathComponent("open.log") }
 
-    /// `Sample <seconds> [stubborn]`: sleeps, and may ignore SIGTERM.
+    /// `Sample <seconds> [stubborn]` sleeps, and may ignore SIGTERM.
+    /// `reader <seconds> <file>` is the same program under another name and maps the
+    /// file into memory, like Spotlight or a virus scanner.
     private static let executable = Result<URL, Error> {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("updater-sample-\(getpid())")
         let clang = Process()
@@ -24,11 +27,18 @@ final class UpdateInstallScriptTests: XCTestCase {
         clang.standardInput = source
         try clang.run()
         source.fileHandleForWriting.write(Data("""
+        #include <fcntl.h>
         #include <signal.h>
         #include <stdlib.h>
+        #include <string.h>
+        #include <sys/mman.h>
         #include <unistd.h>
         int main(int argc, char **argv) {
-            if (argc > 2) signal(SIGTERM, SIG_IGN);
+            if (argc > 2 && !strcmp(argv[2], "stubborn")) signal(SIGTERM, SIG_IGN);
+            else if (argc > 2) {
+                volatile char *file = mmap(0, 4096, PROT_READ, MAP_PRIVATE, open(argv[2], O_RDONLY), 0);
+                if (file == MAP_FAILED || !*file) return 1;
+            }
             return argc > 1 ? sleep(atoi(argv[1])) : 0;
         }
         """.utf8))
@@ -48,6 +58,7 @@ final class UpdateInstallScriptTests: XCTestCase {
                 at: root.appendingPathComponent(name), withIntermediateDirectories: true)
         }
         appURL = root.appendingPathComponent("Apps/Sample.app")
+        try FileManager.default.copyItem(at: Self.executable.get(), to: readerURL)
         try makeApp(at: appURL, version: "1.0")
         // The new version is opened with `open -W`, which returns when it exits.
         try stub("open", """
@@ -193,6 +204,15 @@ final class UpdateInstallScriptTests: XCTestCase {
         try assertStays("sleep 12; \(Self.start) 60", timeout: 15)
     }
 
+    func testKeepsASlowNewVersionWhileAnotherProgramReadsItsFile() throws {
+        try assertStays(#"reader 3 "$app/Contents/MacOS/Sample" >/dev/null 2>&1 & sleep 16; "# + "\(Self.start) 60", timeout: 30)
+    }
+
+    /// As long as `open -W` waits, the system does not consider the app gone.
+    func testKeepsANewVersionThatIsReplacedByAnotherProcess() throws {
+        try assertStays("\(Self.start) 1; sleep 13; \(Self.start) 60", timeout: 30)
+    }
+
     func testKeepsANewVersionAlthoughOpeningReportedAnError() throws {
         try assertStays("mkdir \"$STATE_DIR/once\" && { (sleep 2; \(Self.start) 60) >/dev/null 2>&1 & }; exit 1", timeout: 9)
     }
@@ -215,6 +235,8 @@ final class UpdateInstallScriptTests: XCTestCase {
         /bin/mv "$@" || exit 1
         case "$1" in */new.app)
             "$2/Contents/MacOS/Sample" 60 stubborn >/dev/null 2>&1 &
+            reader 60 "$2/Contents/MacOS/Sample" >/dev/null 2>&1 &
+            sleep 0.5
             echo changed > "$2/Contents/Resources/data.txt"
         esac
         """)
@@ -223,7 +245,7 @@ final class UpdateInstallScriptTests: XCTestCase {
         XCTAssertEqual(run.reason, .signatureInvalid)
         XCTAssertEqual(installedVersion, "1.0")
         XCTAssertEqual(running(appURL), [])
-        XCTAssertEqual(try processes(), [], "the new version must have ended")
+        XCTAssertEqual(processNames(), ["reader"], "the new version must have ended, but nothing else")
         XCTAssertEqual(opened, [appURL.path])
     }
 
@@ -242,14 +264,42 @@ final class UpdateInstallScriptTests: XCTestCase {
     func testWaitsForAnInstanceOpenedInTheMeantime() throws {
         let second = try startInstalledApp()
         var versionWhileSecondRan: String?
-        let run = try install(dmg: makeDMG(version: "2.0"), overrides: ["CONFIRM": "2.0"], afterQuit: {
-            Thread.sleep(forTimeInterval: 2)
+        // The minute for an instance that is quitting is not for this one.
+        let run = try install(dmg: makeDMG(version: "2.0"), marksQuitting: true,
+                              overrides: ["CONFIRM": "2.0", "EXIT_TIMEOUT": "1"], afterQuit: {
+            Thread.sleep(forTimeInterval: 4)
             versionWhileSecondRan = self.installedVersion
             second.terminate()
         })
         XCTAssertEqual(versionWhileSecondRan, "1.0")
         XCTAssertEqual(run.status, 0)
         XCTAssertEqual(installedVersion, "2.0")
+    }
+
+    func testDoesNotWaitForAProgramThatOnlyReadsTheApp() throws {
+        let reader = Process()
+        reader.executableURL = readerURL
+        reader.arguments = ["60", appURL.appendingPathComponent("Contents/MacOS/Sample").path]
+        try reader.run()
+        let run = try install(dmg: makeDMG(version: "2.0"), overrides: ["CONFIRM": "2.0", "QUIT_TIMEOUT": "4"])
+        XCTAssertNil(run.reason)
+        XCTAssertEqual(installedVersion, "2.0")
+        XCTAssertTrue(reader.isRunning)
+    }
+
+    func testEndsAnOldVersionThatHangsWhileQuitting() throws {
+        let run = try install(dmg: makeDMG(version: "2.0"), quits: false, stubborn: true, marksQuitting: true,
+                              overrides: ["CONFIRM": "2.0", "EXIT_TIMEOUT": "1"])
+        XCTAssertNil(run.reason)
+        XCTAssertEqual(installedVersion, "2.0")
+        XCTAssertEqual(processNames(), [])
+    }
+
+    func testReopensTheAppWhenInterruptedWhileItQuits() throws {
+        let run = try install(dmg: makeDMG(version: "2.0"), quits: false, stubborn: true, marksQuitting: true, interrupt: true)
+        XCTAssertEqual(run.reason, .unexpected)
+        XCTAssertEqual(installedVersion, "1.0")
+        XCTAssertEqual(opened, [appURL.path], "an instance that is quitting shows nothing")
     }
 
     func testRestoresWhenThePreviousVersionIsOpenedDuringTheSwap() throws {
@@ -321,11 +371,11 @@ final class UpdateInstallScriptTests: XCTestCase {
 
     private func install(
         dmg: URL, version: String = "2.0", appAlreadyQuit: Bool = false, quits: Bool = true,
-        interrupt: Bool = false, overrides: [String: String] = [:],
+        stubborn: Bool = false, marksQuitting: Bool = false, interrupt: Bool = false, overrides: [String: String] = [:],
         whenAsked: () throws -> Void = {}, afterQuit: () throws -> Void = {}
     ) throws -> Run {
-        let app = try startInstalledApp()
-        defer { app.terminate() }
+        let app = try startInstalledApp(arguments: stubborn ? ["60", "stubborn"] : ["60"])
+        defer { kill(app.processIdentifier, SIGKILL) }
         if appAlreadyQuit { app.terminate(); app.waitUntilExit() }
 
         let plan = UpdateInstallScript.Plan(
@@ -349,6 +399,9 @@ final class UpdateInstallScriptTests: XCTestCase {
         let asked = isAsked()
         let versionWhenAsked = asked ? installedVersion : nil
         if asked { try whenAsked() }
+        if asked, marksQuitting {
+            try Data().write(to: stateURL.appendingPathComponent("quitting.\(app.processIdentifier)"))
+        }
         if asked, quits { app.terminate(); try afterQuit() }
         if asked, interrupt { process.terminate() }
         process.waitUntilExit()
@@ -366,10 +419,10 @@ final class UpdateInstallScriptTests: XCTestCase {
         XCTAssertEqual(leftovers, [], line: line)
     }
 
-    private func startInstalledApp() throws -> Process {
+    private func startInstalledApp(arguments: [String] = ["60"]) throws -> Process {
         let app = Process()
         app.executableURL = appURL.appendingPathComponent("Contents/MacOS/Sample")
-        app.arguments = ["60"]
+        app.arguments = arguments
         try app.run()
         return app
     }
@@ -387,8 +440,11 @@ final class UpdateInstallScriptTests: XCTestCase {
               app.appendingPathComponent("Contents/MacOS/Sample").path)
     }
 
-    /// Everything still running from this test's directory.
-    private func processes() throws -> [String] { lines(of: "/usr/bin/pgrep", "-f", root.lastPathComponent) }
+    /// The programs still running from this test's directory.
+    private func processNames() -> [String] {
+        lines(of: "/usr/bin/pgrep", "-f", root.lastPathComponent).flatMap { lines(of: "/bin/ps", "-ww", "-o", "comm=", "-p", $0) }
+            .map { ($0 as NSString).lastPathComponent }
+    }
 
     private func lines(of tool: String, _ arguments: String...) -> [String] {
         let process = Process()

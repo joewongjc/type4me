@@ -3,6 +3,9 @@ import Foundation
 
 @MainActor
 final class SettingsDraftCoordinator {
+    /// The settings window's.
+    static let shared = SettingsDraftCoordinator()
+
     enum ParticipantID: Hashable {
         case modes
         case asrCredentials

@@ -50,6 +50,32 @@ final class AppUpdaterTests: XCTestCase {
         XCTAssertTrue(UpdatePolicy.official.allowsDownload(from: try release("9.0", sha: "a").downloadURL(isLocalInstallation: true)))
     }
 
+    func testImplausibleSizesAreInvalidAndHideNothingElse() throws {
+        for size in ["9223372036854775807", "-9223372036854775808", "0", "-1", "10000000001", "1e300", "99999999999999999999", "\"big\""] {
+            let broken = try release("9.0", sha: "abc", size: size)
+            let updater = AppUpdater(canInstallUpdates: true)
+            updater.downloadUpdate(release: broken)
+            XCTAssertEqual(updater.state, .failed(.invalidRelease), size)
+            XCTAssertNil(broken.formattedSize(isLocalInstallation: false), size)
+        }
+        XCTAssertEqual(try release("9.0", sha: "abc", size: "718189665").dmgSize(isLocalInstallation: false), 718_189_665)
+    }
+
+    func testRetryUsesTheCorrectedRelease() throws {
+        let local = "http://127.0.0.1:9/"
+        let updater = AppUpdater(policy: UpdatePolicy(
+            bundleID: "x", teamID: "x", requiresNotarization: false, downloadPrefix: local,
+            fallbackInstallPath: stateURL.appendingPathComponent("Some.app").path), canInstallUpdates: true)
+        updater.downloadUpdate(release: try release("9.0", sha: nil, url: local + "a.dmg"))
+        XCTAssertEqual(updater.state, .failed(.invalidRelease))
+        updater.retryDownload(latest: nil)
+        XCTAssertEqual(updater.state, .failed(.invalidRelease), "nothing newer is known")
+
+        updater.retryDownload(latest: try release("9.0", sha: "abc", url: local + "a.dmg"))
+        defer { updater.cancelDownload() }
+        XCTAssertNotEqual(updater.state, .failed(.invalidRelease))
+    }
+
     func testAppOwnedByAnotherAdministratorIsNotReplaceable() throws {
         let app = stateURL.appendingPathComponent("Some.app")
         XCTAssertTrue(AppUpdater.canReplaceApp(at: app), "not installed yet")
@@ -137,6 +163,18 @@ final class AppUpdaterTests: XCTestCase {
         try await wait { self.files.contains("launched") }
         XCTAssertEqual(try String(contentsOf: stateURL.appendingPathComponent("launched"), encoding: .utf8),
                        AppUpdater.currentVersion)
+    }
+
+    func testQuittingIsReportedOnlyToARunningInstaller() throws {
+        let updater = AppUpdater()
+        updater.appWillTerminate()
+        XCTAssertEqual(files, [])
+
+        let installer = try startInstaller()
+        defer { installer.terminate() }
+        try write(AppUpdater.currentVersion + "\n", to: "awaiting-launch")
+        updater.appWillTerminate()
+        XCTAssertEqual(files, ["awaiting-launch", "installer", "launched", "quitting.\(ProcessInfo.processInfo.processIdentifier)"])
     }
 
     func testLeftoversOfAnInterruptedInstallAreRemoved() throws {
@@ -257,8 +295,9 @@ final class AppUpdaterTests: XCTestCase {
         try Data(text.utf8).write(to: stateURL.appendingPathComponent(name))
     }
 
-    private func release(_ version: String, sha: String?, url: String? = nil) throws -> UpdateInfo {
+    private func release(_ version: String, sha: String?, url: String? = nil, size: String? = nil) throws -> UpdateInfo {
         let hash = (sha.map { ",\"cloud_dmg_sha256\":\"\($0)\"" } ?? "") + (url.map { ",\"cloud_dmg_url\":\"\($0)\"" } ?? "")
+            + (size.map { ",\"cloud_dmg_size\":\($0)" } ?? "")
         return try JSONDecoder().decode(
             UpdateInfo.self, from: Data("{\"version\":\"\(version)\",\"date\":\"d\",\"notes\":\"n\"\(hash)}".utf8))
     }

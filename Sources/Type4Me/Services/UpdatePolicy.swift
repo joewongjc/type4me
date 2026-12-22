@@ -138,8 +138,8 @@ enum UpdateFailure: Equatable {
             return L("新版本复制失败，可能是磁盘空间不足。请清理后重试，或从 GitHub 手动下载。",
                      "The new version could not be copied, possibly because the disk is full. Free some space and try again, or download it from GitHub.")
         case .appDidNotQuit:
-            return L("Type4Me 没能退出。请重试，或从 GitHub 手动下载。",
-                     "Type4Me could not quit. Try again, or download it from GitHub.")
+            return L("Type4Me 一直没能退出，可能还有录音、回答、未保存的设置或打开的对话框。处理完后请重试，或从 GitHub 手动下载。",
+                     "Type4Me could not quit, possibly because of a recording, an answer, unsaved settings or an open dialog. Finish it and try again, or download it from GitHub.")
         case .launchFailed:
             return L("新版本打不开，已换回原来的版本。请重试，或从 GitHub 手动下载。",
                      "The new version did not open, so the previous one was put back. Try again, or download it from GitHub.")

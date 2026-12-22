@@ -207,7 +207,8 @@ struct AboutTab: View {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text(appUpdater.isWaitingForIdle
-                    ? L("新版本已就绪，当前的录音或回答结束后自动重启", "The update is ready. Type4Me restarts when the current recording or answer is finished")
+                    ? L("新版本已就绪。当前的录音、回答结束，未保存的设置和打开的对话框处理完后，会自动重启",
+                        "The update is ready. Type4Me restarts once recordings and answers are finished and no unsaved settings or dialogs are left")
                     : L("安装中，请勿关闭应用...", "Installing, do not close the app..."))
                     .font(.system(size: 12))
                     .foregroundStyle(TF.settingsTextSecondary)

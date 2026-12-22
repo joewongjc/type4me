@@ -13,6 +13,7 @@ import Foundation
 /// - `installer`: the script's PID. Any instance of the app that finds it alive
 ///   follows along instead of cleaning up.
 /// - `ready`: the script's PID, once it waits for the app to quit.
+/// - `quitting.<PID>`: written by an instance of the app that is really quitting.
 /// - `awaiting-launch`: the version being launched. That version should create
 ///   `launched`, containing its own version. Keep this working: the *previous*
 ///   release waits for it.
@@ -95,24 +96,36 @@ enum UpdateInstallScript {
 
     # pids <bundle>: processes running its main executable. lsof compares files, not
     # names: it works for any path, and still tells the two versions apart after
-    # they were renamed. ps would show the path each was started from.
+    # they were renamed. It also lists processes that only read the file through
+    # mmap (Spotlight, virus scanners); ps knows what each process really is. Only
+    # the last part of the ps path counts, the rest is where it was started from.
     pids() {
-        local exe
-        exe="$1/Contents/MacOS/$(plist "$1" CFBundleExecutable)"
-        [ -f "$exe" ] && lsof -w -t -a -d txt -- "$exe"
+        local name users
+        name=$(plist "$1" CFBundleExecutable)
+        [ -f "$1/Contents/MacOS/$name" ] || return 0
+        users=$(lsof -w -t -a -d txt -- "$1/Contents/MacOS/$name" | paste -sd, -)
+        [ -n "$users" ] || return 0
+        ps -ww -p "$users" -o pid=,comm= \
+            | NAME="$name" awk '{ pid = $1; sub(/^ *[0-9]+ +/, ""); sub(/.*\//, "") } $0 == ENVIRON["NAME"] { print pid }'
     }
     running() { [ -n "$(pids "$1")" ]; }
-    app_running() { kill -0 "$APP_PID" 2>/dev/null || running "$APP_PATH"; }
 
-    # stop <bundle>: ends every process that runs it.
+    # Every instance of the installed app: `staying` ones can be used, `leaving` ones
+    # have started to quit.
+    instances() { { ! kill -0 "$APP_PID" 2>/dev/null || echo "$APP_PID"; pids "$APP_PATH"; } | sort -u; }
+    staying() { local pid; for pid in $(instances); do [ -e "$STATE_DIR/quitting.$pid" ] || echo "$pid"; done; }
+    leaving() { local pid; for pid in $(instances); do [ ! -e "$STATE_DIR/quitting.$pid" ] || echo "$pid"; done; }
+
+    # stop <command...>: ends the processes the command lists, until it lists none.
     stop() {
-        local signal attempt
+        local signal attempt found
         for signal in TERM KILL; do
-            running "$1" || return 0
-            log "Stopping $(pids "$1" | tr '\n' ' ')with $signal"
-            kill -"$signal" $(pids "$1") 2>/dev/null
+            found=$("$@")
+            [ -n "$found" ] || return 0
+            log "Stopping $(echo $found) with $signal"
+            kill -"$signal" $found 2>/dev/null
             for attempt in $(seq 25); do
-                running "$1" || return 0
+                [ -n "$("$@")" ] || return 0
                 sleep 0.2
             done
         done
@@ -135,10 +148,10 @@ enum UpdateInstallScript {
         # Never got moved, so it is still in place.
         if [ "$HAD_APP" = 1 ] && [ ! -d "$WORK/previous.app" ]; then return 0; fi
         if [ -e "$APP_PATH" ]; then
-            stop "$APP_PATH" || return 1
+            stop pids "$APP_PATH" || return 1
             mv "$APP_PATH" "$WORK/failed.app" || return 1
             # Opened in the meantime.
-            if ! stop "$WORK/failed.app"; then
+            if ! stop pids "$WORK/failed.app"; then
                 mv "$WORK/failed.app" "$APP_PATH"
                 return 1
             fi
@@ -164,7 +177,7 @@ enum UpdateInstallScript {
         fi
 
         log "FAILED: $REASON"
-        local reopen="$APP_PATH"
+        local reopen="$APP_PATH" attempt
         if restore; then
             [ -z "$WORK" ] || rm -rf "$WORK"
         else
@@ -174,7 +187,12 @@ enum UpdateInstallScript {
         fi
         put result "$REASON"
         rm -f "$STATE_DIR/ready" "$STATE_DIR/awaiting-launch" "$STATE_DIR/launched" "$STATE_DIR/installer"
-        if app_running; then
+        # One that is just quitting will not show anything, and has to be gone first.
+        for attempt in $(seq 25); do
+            [ -n "$(leaving)" ] || break
+            sleep 0.2
+        done
+        if [ -n "$(staying)" ]; then
             log "The app is still running and will show the reason."
         else
             [ -d "$reopen" ] || reopen="$RUNNING_PATH"
@@ -218,18 +236,19 @@ enum UpdateInstallScript {
     # at the deadline. Waiting too long is better than replacing a version that
     # works, so not having seen it is no reason to give up: it has to have been
     # there and be gone for 10 seconds. `open -W` returns 0 when the app has exited,
-    # which also covers one that crashes before it can be seen. An error from `open`
-    # proves nothing, the app may have started anyway.
+    # which also covers one that crashes before it can be seen. As long as it has
+    # not returned, the app is not gone. An error from `open` proves nothing, the
+    # app may have started anyway.
     launch() {
         local opener="" errors=0 seen=0 gone_since="" deadline=$((SECONDS + ${LAUNCH_TIMEOUT:-180}))
         while [ "$SECONDS" -lt "$deadline" ]; do
             launch_confirmed && break
             if running "$APP_PATH"; then
                 seen=1; gone_since=""
-            elif [ "$seen" = 1 ]; then
+            elif [ "$seen" = 1 ] && [ -z "$opener" ]; then
                 [ -n "$gone_since" ] || gone_since=$SECONDS
                 [ $((SECONDS - gone_since)) -lt 10 ] || break
-            elif [ -z "$opener" ] && [ "$errors" -lt 5 ]; then
+            elif [ "$seen" = 0 ] && [ -z "$opener" ] && [ "$errors" -lt 5 ]; then
                 open -W "$APP_PATH" &
                 opener=$!
             fi
@@ -237,6 +256,7 @@ enum UpdateInstallScript {
             if [ -n "$opener" ] && ! kill -0 "$opener" 2>/dev/null; then
                 if wait "$opener"; then
                     seen=1
+                    log "The system reports that the new version has exited."
                 else
                     errors=$((errors + 1))
                     log "The system reported an error opening the app ($errors)."
@@ -253,7 +273,8 @@ enum UpdateInstallScript {
     trap finish EXIT
     trap 'exit 1' HUP INT TERM
 
-    rm -rf "$STATE_DIR/result" "$STATE_DIR/ready" "$STATE_DIR/launched" "$STATE_DIR/awaiting-launch"
+    rm -rf "$STATE_DIR/result" "$STATE_DIR/ready" "$STATE_DIR/launched" "$STATE_DIR/awaiting-launch" \
+        "$STATE_DIR"/quitting.*
     put installer $$
     log "Updating $APP_PATH to $EXPECTED_VERSION"
     PREVIOUS_VERSION=$(plist "$APP_PATH" CFBundleShortVersionString) || PREVIOUS_VERSION=""
@@ -284,12 +305,24 @@ enum UpdateInstallScript {
     xattr -dr com.apple.quarantine "$WORK/new.app" 2>/dev/null
 
     # 2. Wait until no instance is left, including one the user opened in the
-    #    meantime. The app may be finishing a dictation first.
+    #    meantime. The app may be finishing a dictation first, and can be used for
+    #    as long as that takes. One that hangs while quitting cannot, and the system
+    #    would not open another one next to it, so it is ended after a minute.
     log "Checks passed, waiting for the app to quit."
     put ready $$
     deadline=$((SECONDS + ${QUIT_TIMEOUT:-900}))
-    while app_running; do
-        [ "$SECONDS" -lt "$deadline" ] || fail app_did_not_quit
+    leaving_since=""
+    while [ -n "$(instances)" ]; do
+        if [ -n "$(staying)" ]; then
+            leaving_since=""
+            [ "$SECONDS" -lt "$deadline" ] || fail app_did_not_quit
+        else
+            [ -n "$leaving_since" ] || leaving_since=$SECONDS
+            if [ $((SECONDS - leaving_since)) -ge "${EXIT_TIMEOUT:-60}" ]; then
+                log "The app hangs while quitting."
+                stop leaving || fail app_did_not_quit
+            fi
+        fi
         sleep 0.2
     done
     put awaiting-launch "$EXPECTED_VERSION"
