@@ -8,6 +8,10 @@ struct SecItemStore: Sendable {
     var add: @Sendable (CFDictionary) -> OSStatus
     var update: @Sendable (CFDictionary, CFDictionary) -> OSStatus
     var delete: @Sendable (CFDictionary) -> OSStatus
+    #if DEBUG
+    /// Lets the tests check that they are not using the system keychain.
+    var isInMemory = false
+    #endif
 
     static let system = SecItemStore(
         copyMatching: { SecItemCopyMatching($0, $1) },
@@ -58,7 +62,8 @@ extension SecItemStore {
                     data = nil
                     return errSecSuccess
                 }
-            }
+            },
+            isInMemory: true
         )
     }
 

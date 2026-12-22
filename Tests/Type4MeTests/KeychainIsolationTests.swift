@@ -14,6 +14,10 @@ final class KeychainIsolationTests: XCTestCase {
 
     func testCredentialsAreKeptInMemory() throws {
         XCTAssertTrue(AppDataLocation.isRunningTests)
+        // Checked first, so that a wrong default fails here without saving anything.
+        guard SecItemStore.current.isInMemory else {
+            return XCTFail("Tests must use the in-memory store by default, not the login keychain")
+        }
         let account = "isolation-\(UUID().uuidString)"
         try KeychainService.save(key: account, value: "secret")
         XCTAssertEqual(KeychainService.load(key: account), "secret")
