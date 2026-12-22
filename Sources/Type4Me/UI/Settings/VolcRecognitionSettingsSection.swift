@@ -82,13 +82,13 @@ struct VolcRecognitionSettingsSection: View, SettingsCardHelpers {
         switch preset {
         case .accurate:
             return L(
-                "end_window_size 3000 ms，force_to_speech_time 0。松手后最多等 2000 ms，超时继续等待。2026-10 评测中松手到出字的中位数约 690 ms。",
-                "end_window_size 3000 ms, force_to_speech_time 0. Waits up to 2000 ms after release, then keeps waiting. Median release-to-text in the 2026-10 benchmark: about 690 ms."
+                "end_window_size 3000 ms，force_to_speech_time 0。松手后等到完整结果再出字，服务端没有回应就重新识别整段录音。评测中位数约 690 ms。",
+                "end_window_size 3000 ms, force_to_speech_time 0. Waits for the complete result after release; if the server stops responding, the whole recording is recognized again. Benchmark median about 690 ms."
             )
         case .fast:
             return L(
-                "不发送 end_window_size，由服务端按约 800 ms 静音判停。松手后最多等 3000 ms，超时直接使用当前文本。评测中位数约 520 ms，停顿处出现句号的情况多于「准确」。",
-                "end_window_size not sent, so the server ends sentences after about 800 ms of silence. Waits up to 3000 ms after release, then uses the current text. Benchmark median about 520 ms, with more full stops at pauses than Accurate."
+                "不发送 end_window_size，静音约 800 ms 就断句，停顿处的句号比「准确」多。松手后等到完整结果再出字，服务端没有回应就重新识别整段录音。评测中位数约 520 ms。",
+                "end_window_size not sent: sentences end after about 800 ms of silence, with more full stops at pauses than Accurate. Waits for the complete result after release; if the server stops responding, the whole recording is recognized again. Benchmark median about 520 ms."
             )
         case .custom:
             return L("使用下方参数。", "Uses the parameters below.")
@@ -303,8 +303,8 @@ struct VolcRecognitionSettingsSection: View, SettingsCardHelpers {
             settingsOptionRow(
                 L("超时处理", "On Timeout"),
                 subtitle: L(
-                    "超过等待上限后的做法。直接使用当前文本时，服务端尚未返回的末尾文字不会出现在结果里。",
-                    "What happens after the wait limit. With the current text, any ending the server has not returned yet is missing."
+                    "超过等待上限后的做法。使用当前文本时，服务端尚未返回的末尾文字不会出现在结果里；等到完整结果时，服务端连续 5000 ms 没有新文字就重新识别整段录音。",
+                    "What happens after the wait limit. With the current text, any ending the server has not returned yet is missing. When waiting for the full result, the whole recording is recognized again after 5000 ms without new text."
                 ),
                 controlWidth: SettingsControlWidth.standard
             ) {
@@ -319,7 +319,7 @@ struct VolcRecognitionSettingsSection: View, SettingsCardHelpers {
                     ),
                     options: [
                         ("commit", L("使用当前文本", "Use Current Text")),
-                        ("wait", L("继续等待，最多 5000 ms", "Keep Waiting, Up to 5000 ms")),
+                        ("wait", L("等到完整结果", "Wait for the Full Result")),
                     ]
                 )
             }
@@ -327,8 +327,8 @@ struct VolcRecognitionSettingsSection: View, SettingsCardHelpers {
             millisecondsSliderRow(
                 L("短录音首字等待", "Short Recording First-Text Wait"),
                 subtitle: L(
-                    "录音不足 5 秒且还没有任何识别文本时的等待上限，超时后视为没有语音。",
-                    "For recordings under 5 s with no text yet, the wait limit before treating the recording as silent."
+                    "录音不足 5 秒且还没有任何识别文本时，发送结束包后的等待上限，超时后视为没有语音。服务端提前结束时不再等待。",
+                    "For recordings under 5 s with no text yet, the wait limit after the end packet before treating the recording as silent. Ends early if the server finishes first."
                 ),
                 milliseconds: customBinding(\.shortRecordingFirstTextWaitMs),
                 range: VolcTuningSettings.shortRecordingWaitRange

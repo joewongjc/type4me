@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - Models
 
-struct UpdateInfo: Codable, Identifiable {
+struct UpdateInfo: Codable, Equatable, Identifiable {
     let version: String
     let date: String
     let notes: String
@@ -31,11 +31,20 @@ struct UpdateInfo: Codable, Identifiable {
         date = try c.decode(String.self, forKey: .date)
         notes = try c.decode(String.self, forKey: .notes)
         cloudDmgURL = try c.decodeIfPresent(String.self, forKey: .cloudDmgURL)
-        cloudDmgSize = try c.decodeIfPresent(Int64.self, forKey: .cloudDmgSize)
+        cloudDmgSize = Self.size(in: c, forKey: .cloudDmgSize)
         cloudDmgSHA256 = try c.decodeIfPresent(String.self, forKey: .cloudDmgSHA256)
         localDmgURL = try c.decodeIfPresent(String.self, forKey: .localDmgURL)
-        localDmgSize = try c.decodeIfPresent(Int64.self, forKey: .localDmgSize)
+        localDmgSize = Self.size(in: c, forKey: .localDmgSize)
         localDmgSHA256 = try c.decodeIfPresent(String.self, forKey: .localDmgSHA256)
+    }
+
+    /// Anything else is a mistake in `updates.json`.
+    static let plausibleSizes: ClosedRange<Int64> = 1...10_000_000_000
+
+    /// A size that does not fit becomes an implausible one, so that a mistake in one
+    /// release does not hide the others.
+    private static func size(in container: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> Int64? {
+        do { return try container.decodeIfPresent(Int64.self, forKey: key) } catch { return -1 }
     }
 
     /// Resolved cloud DMG download URL (explicit or fallback from version).
@@ -67,7 +76,7 @@ struct UpdateInfo: Codable, Identifiable {
 
     func formattedSize(isLocalInstallation: Bool) -> String? {
         let size = dmgSize(isLocalInstallation: isLocalInstallation)
-        guard let size else { return nil }
+        guard let size, Self.plausibleSizes.contains(size) else { return nil }
         let formatter = ByteCountFormatter()
         formatter.countStyle = .file
         return formatter.string(fromByteCount: size)
@@ -90,18 +99,30 @@ final class UpdateChecker {
 
     static let shared = UpdateChecker()
 
-    private let url = URL(string: "https://raw.githubusercontent.com/joewongjc/type4me/main/updates.json")!
+    private let url: URL
+    private let defaults: UserDefaults
+    private let currentVersion: String
+    private let availableUpdatesKey = "tf_availableUpdates"
     private let checkIntervalKey = "tf_lastUpdateCheck"
     private let seenVersionKey = "tf_lastSeenVersion"
     private let checkInterval: TimeInterval = 24 * 60 * 60 // 24 hours
     private var timer: Timer?
 
-    private init() {}
+    init(
+        url: URL = URL(string: "https://raw.githubusercontent.com/joewongjc/type4me/main/updates.json")!,
+        defaults: UserDefaults = .standard,
+        currentVersion: String = AppUpdater.currentVersion
+    ) {
+        self.url = url
+        self.defaults = defaults
+        self.currentVersion = currentVersion
+    }
 
     // MARK: - Public
 
     /// Start periodic checking: immediate check + 24h timer.
     func startPeriodicChecking(appState: AppState) {
+        restoreAvailableUpdates(appState: appState)
         Task {
             await check(appState: appState)
         }
@@ -122,23 +143,19 @@ final class UpdateChecker {
     /// Mark the latest available version as "seen" so the red badge clears.
     func markAsSeen(appState: AppState) {
         guard let latest = appState.availableUpdates.first else { return }
-        UserDefaults.standard.set(latest.version, forKey: seenVersionKey)
+        defaults.set(latest.version, forKey: seenVersionKey)
         appState.hasUnseenUpdate = false
     }
 
     var lastSeenVersion: String {
-        UserDefaults.standard.string(forKey: seenVersionKey) ?? currentVersion
+        defaults.string(forKey: seenVersionKey) ?? currentVersion
     }
 
     // MARK: - Private
 
-    private var currentVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
-    }
-
     /// Check with 24h cooldown.
     private func check(appState: AppState) async {
-        let lastCheck = UserDefaults.standard.double(forKey: checkIntervalKey)
+        let lastCheck = defaults.double(forKey: checkIntervalKey)
         let now = Date().timeIntervalSince1970
         if lastCheck > 0 && (now - lastCheck) < checkInterval {
             return
@@ -153,24 +170,38 @@ final class UpdateChecker {
         do {
             let (data, _) = try await URLSession.shared.data(from: url)
             let manifest = try JSONDecoder().decode(UpdateManifest.self, from: data)
-            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: checkIntervalKey)
+            defaults.set(Date().timeIntervalSince1970, forKey: checkIntervalKey)
 
-            let current = currentVersion
-            let newer = manifest.releases
-                .filter { compareVersions($0.version, isGreaterThan: current) }
-                .sorted { compareVersions($0.version, isGreaterThan: $1.version) }
-
-            appState.availableUpdates = newer
+            show(manifest.releases, appState: appState)
+            // Keep the latest one even when it is this version: if the update is
+            // undone, the previous version still knows about it.
+            let latest = manifest.releases.max { compareVersions($1.version, isGreaterThan: $0.version) }
+            let found = appState.availableUpdates.isEmpty ? [latest].compactMap { $0 } : appState.availableUpdates
+            defaults.set(try JSONEncoder().encode(found), forKey: availableUpdatesKey)
             appState.lastUpdateCheck = Date()
-
-            if let latest = newer.first {
-                appState.hasUnseenUpdate = compareVersions(latest.version, isGreaterThan: lastSeenVersion)
-            } else {
-                appState.hasUnseenUpdate = false
-            }
         } catch {
             NSLog("[UpdateChecker] fetch failed: \(error)")
         }
+    }
+
+    /// The cooldown can skip the check at launch, so what the last one found has
+    /// to come from disk.
+    func restoreAvailableUpdates(appState: AppState) {
+        guard let data = defaults.data(forKey: availableUpdatesKey),
+              let releases = try? JSONDecoder().decode([UpdateInfo].self, from: data)
+        else { return }
+        show(releases, appState: appState)
+    }
+
+    private func show(_ releases: [UpdateInfo], appState: AppState) {
+        let newer = releases
+            // The version becomes part of file names and URLs.
+            .filter { $0.version.range(of: #"^[0-9]+(\.[0-9]+)+$"#, options: .regularExpression) != nil }
+            .filter { compareVersions($0.version, isGreaterThan: currentVersion) }
+            .sorted { compareVersions($0.version, isGreaterThan: $1.version) }
+        appState.availableUpdates = newer
+        appState.hasUnseenUpdate = newer.first
+            .map { compareVersions($0.version, isGreaterThan: lastSeenVersion) } ?? false
     }
 
     /// Semantic version comparison: "1.2.0" > "1.1.0"

@@ -203,9 +203,15 @@ protocol SpeechRecognizer: Sendable {
     func endAudio() async throws
     func disconnect() async
     var events: AsyncStream<RecognitionEvent> { get async }
+    /// True when `.completed` without a preceding `.error` means that the last
+    /// transcript is the full text, even if it was not marked as final. Leave it
+    /// false when `.completed` can also follow a lost connection.
+    nonisolated var finishesWithoutFinalTranscript: Bool { get }
 }
 
 extension SpeechRecognizer {
+    nonisolated var finishesWithoutFinalTranscript: Bool { false }
+
     func sendAudioBuffer(_ buffer: AVAudioPCMBuffer) async throws {
         _ = buffer
     }
