@@ -51,10 +51,14 @@ struct AccessibilityGrantGuideView: View {
     let onReopenSettings: () -> Void
     let onStartRemoval: () -> Void
     let onRemoved: () -> Void
+    /// Clears the old entry for the user; false when that did not work.
+    let onRemoveForMe: () async -> Bool
     let onClose: () -> Void
 
     @AppStorage(SettingsTheme.storageKey) private var settingsTheme = SettingsTheme.defaultValue.rawValue
     @AppStorage("tf_language") private var language = AppLanguage.systemDefault
+    @State private var isRemoving = false
+    @State private var removalFailed = false
 
     /// Transparent margin for the shadow. The controller subtracts it when it
     /// lines the card up with System Settings.
@@ -149,9 +153,7 @@ struct AccessibilityGrantGuideView: View {
                             .background(TF.settingsAccentAmber.opacity(0.12), in: RoundedRectangle(cornerRadius: 5))
                     }
                     if item == .removeOldEntry {
-                        Button(L("已删掉", "Removed"), action: onRemoved)
-                            .buttonStyle(.tf(.secondary, size: .small))
-                            .padding(.top, 2)
+                        removalActions
                     }
                 }
             }
@@ -162,6 +164,32 @@ struct AccessibilityGrantGuideView: View {
         .background(isCurrent ? TF.settingsBg : .clear, in: RoundedRectangle(cornerRadius: TF.cornerMD))
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(isCurrent ? .isSelected : [])
+    }
+
+    @ViewBuilder
+    private var removalActions: some View {
+        HStack(spacing: 6) {
+            Button(L("帮我删掉", "Remove it for me"), action: removeForMe)
+                .buttonStyle(.tf(.primary, size: .small))
+                .disabled(isRemoving)
+                .help(L("只删「\(appName)」自己这一条", "Removes only the entry for “\(appName)”"))
+            Button(L("已删掉", "Removed"), action: onRemoved)
+                .buttonStyle(.tf(.secondary, size: .small))
+        }
+        .padding(.top, 2)
+        if removalFailed {
+            Text(L("没删成，请手动删", "Didn't work. Remove it by hand."))
+                .font(.system(size: 11))
+                .foregroundStyle(TF.settingsAccentRed)
+        }
+    }
+
+    private func removeForMe() {
+        isRemoving = true
+        Task {
+            removalFailed = !(await onRemoveForMe())
+            isRemoving = false
+        }
     }
 
     private func title(of item: AccessibilityGrantProgress.Step) -> String {
@@ -225,6 +253,7 @@ final class AccessibilityGrantGuideController {
 
     func show(
         hasStaleEntry: Bool,
+        removeOldEntry: @escaping () async -> Bool,
         onGranted: @escaping () -> Void,
         onDismissed: @escaping () -> Void
     ) {
@@ -245,6 +274,13 @@ final class AccessibilityGrantGuideController {
             onReopenSettings: { PermissionManager.openAccessibilitySettings() },
             onStartRemoval: { state.progress = AccessibilityGrantProgress(removesOldEntry: true) },
             onRemoved: { state.progress.finishRemoval() },
+            onRemoveForMe: { [weak self] in
+                guard await removeOldEntry() else { return false }
+                // Resetting also takes the app off "Recently Requested".
+                self?.lastRequestAt = .distantPast
+                state.progress.finishRemoval()
+                return true
+            },
             onClose: { [weak self] in self?.dismiss() }
         ))
         let panel = PermissionDragPanel(contentRect: NSRect(origin: .zero, size: hosting.fittingSize))
