@@ -34,7 +34,7 @@ enum SyncSecretKey {
         var query = query(vaultID)
         query[kSecReturnData] = true
         var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        let status = SecItemStore.current.copyMatching(query as CFDictionary, &result)
         if status == errSecMissingEntitlement { return .unsupported }
         guard status == errSecSuccess, let data = result as? Data, data.count == 32 else { return .missing }
         return .found(SymmetricKey(data: data))
@@ -48,7 +48,7 @@ enum SyncSecretKey {
         item[kSecValueData] = key.withUnsafeBytes { Data($0) }
         item[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlock
         item[kSecAttrLabel] = "Type4Me Sync"
-        switch SecItemAdd(item as CFDictionary, nil) {
+        switch SecItemStore.current.add(item as CFDictionary) {
         case errSecSuccess: return .found(key)
         case errSecMissingEntitlement: return .unsupported
         case let status:
@@ -58,7 +58,7 @@ enum SyncSecretKey {
     }
 
     static func delete(vaultID: String) {
-        SecItemDelete(query(vaultID) as CFDictionary)
+        _ = SecItemStore.current.delete(query(vaultID) as CFDictionary)
     }
 
     // MARK: - Sealing
