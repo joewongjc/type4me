@@ -3302,6 +3302,14 @@ actor RecognitionSession {
 
     // MARK: - ASR Events
 
+    /// Volcano errors that only mean the audio did not get through in time.
+    private static func isRetriedWhileFinishing(_ error: Error) -> Bool {
+        switch error {
+        case VolcASRError.connectionLost, VolcProtocolError.serverError(code: VolcProtocolError.packetTimeoutCode, _): true
+        default: false
+        }
+    }
+
     private func handleASREvent(_ event: RecognitionEvent, expectedGeneration: UInt64) {
         guard expectedGeneration == sessionGeneration else {
             DebugFileLogger.log("ignoring stale ASR event for gen=\(expectedGeneration), active=\(sessionGeneration)")
@@ -3331,7 +3339,7 @@ actor RecognitionSession {
         // recording become recoverable interruptions, not red error toasts.
         if case .error = event, state == .recording {
             // beginStreamRecovery surfaces the user-facing state.
-        } else if case .error(VolcASRError.connectionLost) = event {
+        } else if case .error(let error) = event, Self.isRetriedWhileFinishing(error) {
             // The stop flow retries the whole recording; an error toast here
             // would end the floating bar's session before the text arrives.
         } else {

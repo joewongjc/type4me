@@ -56,6 +56,14 @@ final class VolcShortRecordingStopTests: XCTestCase {
         XCTAssertEqual(result.retries, 1)
     }
 
+    /// Volcano gave up waiting for the next packet on a slow link.
+    func testPacketTimeoutIsRetriedWithoutShowingAnError() async throws {
+        let result = try await stop(.packetTimeoutError)
+        XCTAssertEqual(result.text, "整段重试")
+        XCTAssertEqual(result.retries, 1)
+        XCTAssertFalse(result.showedError)
+    }
+
     /// Other streaming providers keep their one second limit.
     func testOtherProvidersKeepTheOneSecondLimit() async throws {
         let config = try XCTUnwrap(StepFunASRConfig(credentials: ["apiKey": "test-not-used"]))
@@ -107,6 +115,7 @@ private actor ShortRecordingStub: SpeechRecognizer {
         case text(String, after: Duration)
         case noSpeech(after: Duration)
         case emptyAudioError
+        case packetTimeoutError
         case nothing
         case sendFailure
     }
@@ -138,6 +147,10 @@ private actor ShortRecordingStub: SpeechRecognizer {
         case .emptyAudioError:
             respond(after: .milliseconds(100), [
                 .error(VolcProtocolError.serverError(code: 45000002, message: "empty audio")), .completed,
+            ])
+        case .packetTimeoutError:
+            respond(after: .milliseconds(100), [
+                .error(VolcProtocolError.serverError(code: 45000081, message: "waiting next packet timeout")), .completed,
             ])
         case .nothing:
             break

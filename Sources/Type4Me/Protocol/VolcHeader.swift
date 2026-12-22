@@ -119,6 +119,8 @@ enum VolcProtocolError: Error, Sendable {
 extension VolcProtocolError {
     /// Documented as 空音频 (empty audio).
     static let emptyAudioCode = 45000002
+    /// The next audio packet took too long, as on a slow connection.
+    static let packetTimeoutCode = 45000081
 }
 
 extension VolcProtocolError: LocalizedError {
@@ -145,7 +147,7 @@ protocol TerminalASRError: Error {
 
 extension VolcProtocolError: TerminalASRError {
     var isTerminalServerError: Bool {
-        if case .serverError = self { return true }
-        return false
+        guard case .serverError(let code, _) = self else { return false }
+        return code != Self.packetTimeoutCode
     }
 }
