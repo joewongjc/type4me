@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import XCTest
 @testable import Type4Me
 
@@ -242,6 +244,155 @@ final class InstalledAppIdentityTests: XCTestCase {
         XCTAssertEqual(
             InstalledAppIdentity.conflictingCopies(among: copies, own: selfBuilt) { requirements[$0] },
             ["/Applications/Type4Me.app", "/Backup/Type4Me.app"])
+    }
+}
+
+@MainActor
+final class AccessibilityGrantGuideControllerTests: XCTestCase {
+    private var granted = false
+    private var requests = 0
+    private var presented = 0
+    private var events: [String] = []
+    private var settings = SystemSettingsSnapshot(mainFrame: CGRect(x: 0, y: 0, width: 754, height: 722))
+
+    private func makeController() -> AccessibilityGrantGuideController {
+        _ = NSApplication.shared
+        let controller = AccessibilityGrantGuideController()
+        controller.hasAccess = { self.granted }
+        controller.requestAccess = { self.requests += 1 }
+        controller.readSettings = { self.settings }
+        controller.present = { _ in self.presented += 1 }
+        return controller
+    }
+
+    private func show(_ controller: AccessibilityGrantGuideController, hasStaleEntry: Bool = false) {
+        controller.show(
+            hasStaleEntry: hasStaleEntry,
+            onGranted: { self.events.append("granted") },
+            onDismissed: { self.events.append("dismissed") },
+            onOldEntryRemoved: { self.events.append("removed") })
+    }
+
+    func testDoesNotAppearWhenAccessIsAlreadyThere() {
+        granted = true
+        let controller = makeController()
+        show(controller)
+        XCTAssertEqual(presented, 0)
+        XCTAssertNil(controller.state)
+        XCTAssertFalse(controller.isRunning)
+        XCTAssertEqual(events, ["dismissed", "granted"])
+    }
+
+    func testEndsOnceWhenAccessArrives() {
+        let controller = makeController()
+        show(controller)
+        XCTAssertEqual(presented, 1)
+        XCTAssertTrue(controller.isRunning)
+        granted = true
+        controller.tick()
+        controller.tick()
+        XCTAssertFalse(controller.isRunning)
+        XCTAssertEqual(events, ["dismissed", "granted"])
+    }
+
+    func testEndsWhenSystemSettingsStaysClosed() {
+        let controller = makeController()
+        show(controller)
+        settings = SystemSettingsSnapshot()
+        controller.tick(now: Date() + 60)
+        XCTAssertTrue(controller.isRunning)
+        controller.tick(now: Date() + 130)
+        XCTAssertFalse(controller.isRunning)
+        XCTAssertEqual(events, ["dismissed"])
+    }
+
+    func testDoesNotWatchAnOpenSystemSettingsForever() {
+        let controller = makeController()
+        show(controller)
+        controller.tick(now: Date() + AccessibilityGrantGuideController.maximumDuration - 5)
+        XCTAssertTrue(controller.isRunning)
+        controller.tick(now: Date() + AccessibilityGrantGuideController.maximumDuration + 5)
+        XCTAssertFalse(controller.isRunning)
+    }
+
+    func testRemovingTheOldEntryIsReportedAndAsksAgain() throws {
+        let controller = makeController()
+        show(controller, hasStaleEntry: true)
+        let state = try XCTUnwrap(controller.state)
+        XCTAssertEqual(requests, 1)
+        state.progress.finishRemoval()
+        XCTAssertEqual(events, ["removed"])
+        controller.tick()
+        XCTAssertEqual(requests, 2, "the app has to be under Recently Requested again")
+        controller.dismiss()
+    }
+
+    func testTheDragOverlayReportsGoingAway() {
+        _ = NSApplication.shared
+        let overlay = PermissionDragOverlayController()
+        overlay.present = { _ in }
+        overlay.show(appName: "Type4Me", permissionName: "Accessibility", onGranted: {}, onDismissed: {
+            self.events.append("dismissed")
+        })
+        overlay.dismiss()
+        overlay.dismiss()
+        XCTAssertEqual(events, ["dismissed"])
+    }
+}
+
+/// Type4Me's language can change while the guide is open.
+@MainActor
+final class AccessibilityGrantGuideLanguageTests: XCTestCase {
+    private var savedLanguage: String?
+
+    override func setUp() async throws {
+        savedLanguage = UserDefaults.standard.string(forKey: "tf_language")
+    }
+
+    override func tearDown() async throws {
+        UserDefaults.standard.set(savedLanguage, forKey: "tf_language")
+    }
+
+    private func host(_ progress: AccessibilityGrantProgress) -> (NSWindow, NSView) {
+        _ = NSApplication.shared
+        let state = AccessibilityGrantGuideState(
+            progress: progress,
+            pane: .make(table: nil, languages: ["en"],
+                        osVersion: OperatingSystemVersion(majorVersion: 27, minorVersion: 4, patchVersion: 0)),
+            app: InstalledAppIdentity(name: "Type4Me", otherEditions: ["Type4Me Dev"]))
+        let view = NSHostingView(rootView: AccessibilityGrantGuideView(
+            state: state, onReopenSettings: {}, onStartRemoval: {}, onRemoved: {}, onClose: {}))
+        view.frame = NSRect(x: 0, y: 0, width: 328, height: 460)
+        let window = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        return (window, view)
+    }
+
+    private func image(of view: NSView) throws -> Data {
+        RunLoop.main.run(until: Date() + 0.1)
+        view.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        return try XCTUnwrap(bitmap.tiffRepresentation)
+    }
+
+    func testAnOpenGuideFollowsTheLanguage() throws {
+        for progress in [AccessibilityGrantProgress(), AccessibilityGrantProgress(removesOldEntry: true)] {
+            UserDefaults.standard.set("zh", forKey: "tf_language")
+            let (openWindow, open) = host(progress)
+            let chinese = try image(of: open)
+
+            UserDefaults.standard.set("en", forKey: "tf_language")
+            let switched = try image(of: open)
+            let (freshWindow, fresh) = host(progress)
+            XCTAssertNotEqual(switched, chinese)
+            XCTAssertEqual(switched, try image(of: fresh), "nothing may stay in the old language")
+
+            UserDefaults.standard.set("zh", forKey: "tf_language")
+            XCTAssertEqual(try image(of: open), chinese)
+            withExtendedLifetime((openWindow, freshWindow)) {}
+        }
     }
 }
 
