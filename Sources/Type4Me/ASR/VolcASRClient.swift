@@ -164,6 +164,10 @@ actor VolcASRClient: SpeechRecognizer {
         category: "VolcASRClient"
     )
 
+    /// The last response is normally flagged. Should a service version leave
+    /// that out, the text it had returned when it closed is still complete.
+    nonisolated var finishesWithoutFinalTranscript: Bool { true }
+
     // MARK: - State
 
     private var webSocketTask: URLSessionWebSocketTask?
@@ -550,7 +554,7 @@ actor VolcASRClient: SpeechRecognizer {
                 let response = try VolcProtocol.decodeServerResponse(data)
                 let accumulation = transcriptAccumulator.apply(
                     result: response.result,
-                    isFinal: response.header.flags == .asyncFinal
+                    isFinal: response.header.flags.marksLastMessage
                 )
                 let transcript = accumulation.transcript
                 if accumulation.transition == .blankHeld {

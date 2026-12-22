@@ -14,11 +14,18 @@ enum VolcMessageFlags: UInt8, Sendable {
     case positiveSequence        = 0b0001
     case lastPacketNoSequence    = 0b0010
     case negativeSequenceLast    = 0b0011
-    case asyncFinal              = 0b0100  // bigmodel_async endpoint final response
+    case asyncFinal              = 0b0100  // undocumented; not seen in captured sessions
 
     /// Whether the header is followed by a 4-byte sequence number.
     var hasSequence: Bool {
         self == .positiveSequence || self == .negativeSequenceLast
+    }
+
+    /// Whether the sender has nothing more to say after this message. The
+    /// server documents 0b0011 for its last result and sends it even when no
+    /// speech was found.
+    var marksLastMessage: Bool {
+        self == .lastPacketNoSequence || self == .negativeSequenceLast || self == .asyncFinal
     }
 }
 

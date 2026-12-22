@@ -4016,8 +4016,7 @@ actor RecognitionSession {
     }
 
     /// Wait for the ASR to emit a finalized transcript, with timeout.
-    /// "Finalized" means either isFinal flag is set, or confirmed segments exist
-    /// with no remaining partial text (Volcano bigmodel_async doesn't send asyncFinal).
+    /// "Finalized" means that the isFinal flag is set or the stream completed.
     private func awaitFinalTranscript(timeout: Duration) async -> String? {
         if isTranscriptEffectivelyFinal {
             return currentTranscript.displayText
@@ -4050,11 +4049,11 @@ actor RecognitionSession {
     }
 
     /// Whether the current transcript is effectively final.
-    /// Only trust the explicit isFinal flag (asyncFinal from server).
+    /// Only trust the explicit isFinal flag (the server's last response).
     /// The previous heuristic (partialText.isEmpty) caused premature triggers
     /// when the server cleared partials during finalization before sending the
     /// complete result, losing tail audio that was spoken but not yet transcribed.
-    /// For providers that never send asyncFinal, we fall through to the .completed
+    /// For providers that never mark a final, we fall through to the .completed
     /// event handler which also resumes the finalTranscriptCont.
     private var isTranscriptEffectivelyFinal: Bool {
         currentTranscript.isFinal
@@ -4171,37 +4170,7 @@ actor RecognitionSession {
         // Other providers: fresh streaming connection with all audio at once
         let resultTask = Task.detached { () -> String? in
             guard let client = ASRProviderRegistry.createClient(for: provider, config: config) else { return nil }
-            do {
-                let options = ASRRequestOptions(enablePunc: true)
-                try await client.connect(config: config, options: options)
-                try await client.sendAudio(audio)
-                try await client.endAudio()
-
-                let events = await client.events
-                for await event in events {
-                    switch event {
-                    case .transcript(let transcript) where transcript.isFinal:
-                        await client.disconnect()
-                        let text = transcript.authoritativeText.isEmpty
-                            ? transcript.composedText : transcript.authoritativeText
-                        return text.isEmpty ? nil : text
-                    case .error:
-                        await client.disconnect()
-                        return nil
-                    case .completed:
-                        await client.disconnect()
-                        return nil
-                    default:
-                        continue
-                    }
-                }
-                await client.disconnect()
-                return nil
-            } catch {
-                DebugFileLogger.log("batch fallback error: \(error)")
-                await client.disconnect()
-                return nil
-            }
+            return await Self.recognizeWholeRecording(audio, client: client, config: config)
         }
         // Hard timeout via withCheckedContinuation (same pattern as withTimeout).
         // If resultTask is stuck in a non-cooperative await, we return nil after 90s.
@@ -4222,6 +4191,50 @@ actor RecognitionSession {
                 }
             }
         }
+    }
+
+    /// Sends a finished recording through a fresh streaming client. Returns nil
+    /// unless the client delivered the complete text.
+    static func recognizeWholeRecording(
+        _ audio: Data,
+        client: any SpeechRecognizer,
+        config: any ASRProviderConfig
+    ) async -> String? {
+        var result: String?
+        do {
+            try await client.connect(config: config, options: ASRRequestOptions(enablePunc: true))
+            try await client.sendAudio(audio)
+            try await client.endAudio()
+
+            var latestText = ""
+            events: for await event in await client.events {
+                switch event {
+                case .transcript(let transcript):
+                    let text = transcript.authoritativeText.isEmpty
+                        ? transcript.composedText : transcript.authoritativeText
+                    if !text.isEmpty { latestText = text }
+                    if transcript.isFinal {
+                        result = text
+                        break events
+                    }
+                case .error(let error):
+                    DebugFileLogger.log("batch fallback error: \(error)")
+                    latestText = ""
+                    break events
+                case .completed:
+                    break events
+                default:
+                    continue
+                }
+            }
+            // Without a final marker the text is only complete when the client
+            // says that a stream ending without an error means so.
+            if result == nil, client.finishesWithoutFinalTranscript { result = latestText }
+        } catch {
+            DebugFileLogger.log("batch fallback error: \(error)")
+        }
+        await client.disconnect()
+        return result?.isEmpty == false ? result : nil
     }
 
     // MARK: - Force Reset

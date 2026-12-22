@@ -127,12 +127,14 @@ private actor ShortRecordingStub: SpeechRecognizer {
     func endAudio() async throws {
         switch reply {
         case .text(let text, let delay):
-            // Volcano marks no transcript as final; the closing stream does.
             respond(after: delay, [.transcript(RecognitionTranscript(
-                confirmedSegments: [text], partialText: "", authoritativeText: text, isFinal: false
+                confirmedSegments: [text], partialText: "", authoritativeText: text, isFinal: true
             )), .completed])
         case .noSpeech(let delay):
-            respond(after: delay, [.completed])
+            // The last response carries no text then.
+            respond(after: delay, [.transcript(RecognitionTranscript(
+                confirmedSegments: [], partialText: "", authoritativeText: "", isFinal: true
+            )), .completed])
         case .emptyAudioError:
             respond(after: .milliseconds(100), [
                 .error(VolcProtocolError.serverError(code: 45000002, message: "empty audio")), .completed,
