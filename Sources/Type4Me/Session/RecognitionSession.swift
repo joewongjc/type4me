@@ -1982,7 +1982,9 @@ actor RecognitionSession {
         let provider = activeProvider
         let providerIsStreaming = ASRProviderRegistry.capabilities(for: provider, config: currentConfig).isStreaming
         let tuning = VolcTuningStorage.effective(for: provider)
-        if providerIsStreaming {
+        // With audio left unsent, missing text says nothing about silence: skip
+        // the shortcut and let the batch fallback below decide.
+        if providerIsStreaming && audioUploadDrained {
             let duration = recordingStartTime.map { Date().timeIntervalSince($0) } ?? 0
             let hasStreamingText = !currentTranscript.composedText
                 .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -2145,7 +2147,9 @@ actor RecognitionSession {
         // results. A cancelled stream that never produced text is the exception:
         // after the normal finalization grace, don't replay it solely because the
         // provider omitted its final event. This is not a general silence detector.
-        let uploadFailed = uploadFailureFlag?.failed == true
+        // Audio dropped when the upload window closed never reached the server, so
+        // even a final transcript is missing its tail (issue #428).
+        let uploadFailed = uploadFailureFlag?.failed == true || !audioUploadDrained
         let hasUsableStreamingResult = !currentTranscript.confirmedSegments.isEmpty
         let streamingFailed = Self.shouldAttemptBatchFallback(
             uploadFailed: uploadFailed,
