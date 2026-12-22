@@ -22,7 +22,7 @@ FOREIGN_APP="${FOREIGN_APP:-}"
 SUPPORT="$HOME/Library/Application Support/Type4Me Updater Drill"
 PREFIX=com.type4me.updaterdrill
 LOGIN_KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
-SIGN_TIMEOUT=15
+SIGN_TIMEOUT=10
 SLOW_START="${SLOW_START:-30}"
 fail() { echo "ERROR: $*" >&2; exit 1; }
 [ ! -e "$OUT" ] || fail "$OUT already exists."
@@ -253,7 +253,7 @@ case_slowstart() {
     check "$1" "1.0 was not opened again" eval "[ \"\$(events $1 | grep -c '\[1.0 .*launched')\" = 1 ]"
 }
 case_busy() {
-    make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY"; publish "$1" 2.0 "$OUT/new/$1.app"; start "$1" DrillBusySeconds=15
+    make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY"; publish "$1" 2.0 "$OUT/new/$1.app"; start "$1" DrillBusySeconds=45
     wait_until_ready "$1" || true
     check "$1" "ready while the app is busy" hasnt "$1" "no longer busy"
     wait_for "$1" "\[2.0 .*launched" 60 || true
@@ -261,7 +261,7 @@ case_busy() {
     check "$1" "2.0 installed and running" eval "is_version $1 2.0 && one_running $1"
 }
 case_reopened() {
-    make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY"; publish "$1" 2.0 "$OUT/new/$1.app"; start "$1" DrillBusySeconds=12
+    make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY"; publish "$1" 2.0 "$OUT/new/$1.app"; start "$1" DrillBusySeconds=30
     wait_until_ready "$1" || true
     open -n "$(installed "$1")"
     for _ in $(seq 30); do launches "$1" 2 && break; sleep 0.3; done
@@ -279,7 +279,7 @@ case_hangs() { # 1.0 never finishes quitting
     check "$1" "2.0 installed, and the only one running" eval "is_version $1 2.0 && intact $1 && one_running $1"
 }
 case_tampered() {
-    make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY"; publish "$1" 2.0 "$OUT/new/$1.app"; start "$1" DrillBusySeconds=12
+    make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY"; publish "$1" 2.0 "$OUT/new/$1.app"; start "$1" DrillBusySeconds=30
     wait_until_ready "$1" || true
     local copy
     for copy in "$OUT/cases/$1/Apps"/.*-update.*/new.app; do echo changed >> "$copy/Contents/MacOS/drill"; done
