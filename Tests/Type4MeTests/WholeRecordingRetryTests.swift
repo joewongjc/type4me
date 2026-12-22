@@ -73,6 +73,16 @@ final class WholeRecordingRetryTests: XCTestCase {
         XCTAssertLessThan(ContinuousClock.now - start, .seconds(2))
     }
 
+    /// Offline, a retry used to keep the user waiting for 90 s.
+    func testRetryWithoutAnswerGivesUpAndReturnsNoHalfText() async throws {
+        for replies in [[], [.transcript(.partial("把链接"))]] as [[RecognitionEvent]] {
+            let start = ContinuousClock.now
+            let text = try await retry(replies, staysOpen: true, noAnswerLimit: .milliseconds(300))
+            XCTAssertNil(text)
+            XCTAssertLessThan(ContinuousClock.now - start, .seconds(2))
+        }
+    }
+
     func testAudioIsSentInRecordingSizedPacketsWithoutLosingAByte() async throws {
         let audio = Data((0..<15_001).map { UInt8(truncatingIfNeeded: $0 / 7) })
         let client = ScriptedASRStub(replies: [.completed], staysOpen: false, finishesWithoutFinalTranscript: true)
@@ -90,14 +100,15 @@ final class WholeRecordingRetryTests: XCTestCase {
     }
 
     private func retry(
-        _ replies: [RecognitionEvent], finishesWithoutFinal: Bool = true, staysOpen: Bool = false
+        _ replies: [RecognitionEvent], finishesWithoutFinal: Bool = true, staysOpen: Bool = false,
+        noAnswerLimit: Duration? = nil
     ) async throws -> String? {
         let config = try XCTUnwrap(VolcanoASRConfig(credentials: ["apiKey": "test-not-used"]))
         let client = ScriptedASRStub(
             replies: replies, staysOpen: staysOpen, finishesWithoutFinalTranscript: finishesWithoutFinal
         )
         let text = await RecognitionSession.recognizeWholeRecording(
-            Data(count: 6400), client: client, config: config, quietLimit: .milliseconds(300)
+            Data(count: 6400), client: client, config: config, quietLimit: .milliseconds(300), noAnswerLimit: noAnswerLimit
         )
         let disconnects = await client.disconnects
         XCTAssertGreaterThanOrEqual(disconnects, 1)

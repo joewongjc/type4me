@@ -52,6 +52,14 @@ final class VolcClosingTests: XCTestCase {
         XCTAssertEqual(text, "把链接发给我。")
     }
 
+    /// The server accepts the connection and then never answers.
+    func testRetryEndsWhenTheRealClientGetsNoAnswer() async throws {
+        let start = ContinuousClock.now
+        let text = try await retry(.never, noAnswerLimit: .milliseconds(500))
+        XCTAssertNil(text)
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(3))
+    }
+
     /// Guards the server above: it must reject what the real service rejects.
     func testServerGivesUpOnAPacketThatTakesTooLong() async throws {
         let events = try await eventsAfterEndPacket(.regular, packetSeconds: 20, uploadKbps: 160)
@@ -112,12 +120,14 @@ final class VolcClosingTests: XCTestCase {
     }
 
     private func retry(
-        _ ending: LocalVolcServer.Ending, audioSeconds: Double = 0.2, uploadKbps: Double? = nil
+        _ ending: LocalVolcServer.Ending, audioSeconds: Double = 0.2, uploadKbps: Double? = nil,
+        noAnswerLimit: Duration? = nil
     ) async throws -> String? {
         let server = try await LocalVolcServer.start(ending: ending, uploadKbps: uploadKbps)
         defer { server.stop() }
         return await RecognitionSession.recognizeWholeRecording(
-            Data(count: Int(audioSeconds * 32000)), client: RedirectedVolcClient(options: server.options), config: try config()
+            Data(count: Int(audioSeconds * 32000)), client: RedirectedVolcClient(options: server.options), config: try config(),
+            noAnswerLimit: noAnswerLimit
         )
     }
 
@@ -157,6 +167,8 @@ private final class LocalVolcServer: @unchecked Sendable {
         case lastResponseThenCut
         /// A partial, then the connection drops.
         case cut
+        /// No answer at all.
+        case never
     }
 
     /// How long the real service waits for the next complete packet.
@@ -216,6 +228,7 @@ private final class LocalVolcServer: @unchecked Sendable {
                 receive(on: connection, ending: ending, uploadKbps: uploadKbps)
                 return
             }
+            if ending == .never { return }
             var responses = [response("把链接", definite: false, flags: .positiveSequence)]
             switch ending {
             case .regular, .lastResponseThenCut:
@@ -224,7 +237,7 @@ private final class LocalVolcServer: @unchecked Sendable {
                 responses = [response("", definite: false, flags: .negativeSequenceLast)]
             case .unflagged:
                 responses.append(response("把链接发给我。", definite: true, flags: .positiveSequence))
-            case .cut:
+            case .cut, .never:
                 break
             }
             send(responses, on: connection) {

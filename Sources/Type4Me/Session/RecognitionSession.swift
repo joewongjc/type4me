@@ -4212,7 +4212,12 @@ actor RecognitionSession {
         // Other providers: fresh streaming connection, audio sent without pacing
         let resultTask = Task.detached { () -> String? in
             guard let client = ASRProviderRegistry.createClient(for: provider, config: config) else { return nil }
-            return await Self.recognizeWholeRecording(audio, client: client, config: config)
+            // Volcano sends text while it receives audio. Other services may
+            // stay silent until the end, so silence says nothing there.
+            return await Self.recognizeWholeRecording(
+                audio, client: client, config: config,
+                noAnswerLimit: provider == .volcano ? .seconds(30) : nil
+            )
         }
         // Hard timeout via withCheckedContinuation (same pattern as withTimeout).
         // If resultTask is stuck in a non-cooperative await, we return nil after 90s.
@@ -4241,12 +4246,25 @@ actor RecognitionSession {
         _ audio: Data,
         client: any SpeechRecognizer,
         config: any ASRProviderConfig,
-        quietLimit: Duration = .seconds(5)
+        quietLimit: Duration = .seconds(5),
+        noAnswerLimit: Duration? = nil
     ) async -> String? {
         var result: String?
         var quietTimer: Task<Void, Never>?
+        let gaveUp = OSAllocatedUnfairLock(initialState: false)
+        func giveUpWithoutAnswer() {
+            guard let noAnswerLimit else { return }
+            quietTimer = Task {
+                try? await Task.sleep(for: noAnswerLimit)
+                guard !Task.isCancelled else { return }
+                DebugFileLogger.log("batch fallback: no answer for \(noAnswerLimit), giving up")
+                gaveUp.withLock { $0 = true }
+                await client.disconnect()
+            }
+        }
         defer { quietTimer?.cancel() }
         do {
+            giveUpWithoutAnswer()
             try await client.connect(config: config, options: ASRRequestOptions(enablePunc: true))
             // Packets of the size used while recording. On a slow link one packet
             // with everything takes longer than Volcano waits for the next one
@@ -4276,6 +4294,8 @@ actor RecognitionSession {
                             try? await Task.sleep(for: quietLimit)
                             if !Task.isCancelled { await client.disconnect() }
                         }
+                    } else {
+                        giveUpWithoutAnswer()
                     }
                 case .error(let error):
                     DebugFileLogger.log("batch fallback error: \(error)")
@@ -4290,7 +4310,7 @@ actor RecognitionSession {
             }
             // Without a final marker the text is only complete when the client
             // says that a stream ending without an error means so.
-            if result == nil, client.finishesWithoutFinalTranscript { result = latestText }
+            if result == nil, client.finishesWithoutFinalTranscript, !gaveUp.withLock({ $0 }) { result = latestText }
         } catch {
             DebugFileLogger.log("batch fallback error: \(error)")
         }
