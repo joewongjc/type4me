@@ -5,8 +5,12 @@
 #
 # Every case has its own bundle ID (com.type4me.updaterdrill.*), install
 # location and update feed on 127.0.0.1, so the cases run side by side and never
-# touch an installed Type4Me, its data or its permissions. Needs the Developer ID
-# certificate of team T98LK79X2K, found automatically or given as CODESIGN_IDENTITY.
+# touch an installed Type4Me, its data or its permissions.
+#
+# Signs with the Developer ID certificate of team T98LK79X2K in the login keychain.
+# CODESIGN_IDENTITY overrides it with the full SHA-1 fingerprint of another one.
+# Names are not accepted: several certificates can share one, and using a key from
+# another keychain can open a password window for every codesign call.
 # FOREIGN_APP is any installed app signed by another team.
 set -euo pipefail
 
@@ -15,9 +19,64 @@ OUT="${1:?output directory}"
 FOREIGN_APP="${FOREIGN_APP:-}"
 SUPPORT="$HOME/Library/Application Support/Type4Me Updater Drill"
 PREFIX=com.type4me.updaterdrill
-IDENTITY="${CODESIGN_IDENTITY:-$(security find-identity -v -p codesigning | awk '/"Developer ID Application:.*\(T98LK79X2K\)"/ {print $2; exit}')}"
-[ -n "$IDENTITY" ] || { echo "No Developer ID of team T98LK79X2K." >&2; exit 1; }
-[ ! -e "$OUT" ] || { echo "$OUT already exists." >&2; exit 1; }
+LOGIN_KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
+SIGN_TIMEOUT=15
+fail() { echo "ERROR: $*" >&2; exit 1; }
+[ ! -e "$OUT" ] || fail "$OUT already exists."
+
+# team_fingerprints [keychain]
+team_fingerprints() {
+    security find-identity -v -p codesigning "$@" \
+        | awk '/"Developer ID Application:.*\(T98LK79X2K\)"/ {print $2}' | sort -u
+}
+if [ -n "${CODESIGN_IDENTITY:-}" ]; then
+    IDENTITY=$(printf '%s' "$CODESIGN_IDENTITY" | tr '[:lower:]' '[:upper:]')
+    [[ "$IDENTITY" =~ ^[0-9A-F]{40}$ ]] || fail "CODESIGN_IDENTITY must be a full SHA-1 fingerprint, not a name."
+    team_fingerprints | grep -Fx "$IDENTITY" >/dev/null || fail "$IDENTITY is not a valid Developer ID of team T98LK79X2K."
+else
+    IDENTITY=$(team_fingerprints "$LOGIN_KEYCHAIN")
+    [ -n "$IDENTITY" ] || fail "No Developer ID of team T98LK79X2K in the login keychain. Set CODESIGN_IDENTITY to a fingerprint."
+    [[ "$IDENTITY" != *$'\n'* ]] || fail "Several certificates in the login keychain. Set CODESIGN_IDENTITY to one of: $(echo $IDENTITY)"
+fi
+
+# sign <path> <identity>: one codesign at a time, across all cases. After one of
+# them hangs, no other is started.
+SIGN_DIR=$(mktemp -d)
+trap 'rm -rf "$SIGN_DIR"' EXIT
+sign() {
+    local pid deadline status=0
+    until mkdir "$SIGN_DIR/lock" 2>/dev/null; do sleep 0.1; done
+    if [ -e "$SIGN_DIR/hung" ]; then
+        status=1
+    else
+        codesign --force --options runtime --timestamp=none --sign "$2" "$1" 2>>"$SIGN_DIR/codesign.log" &
+        pid=$!
+        deadline=$((SECONDS + SIGN_TIMEOUT))
+        while kill -0 "$pid" 2>/dev/null; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+                touch "$SIGN_DIR/hung"
+                kill "$pid" 2>/dev/null || true
+                break
+            fi
+            sleep 0.1
+        done
+        wait "$pid" 2>/dev/null || status=$?
+    fi
+    rmdir "$SIGN_DIR/lock"
+    return "$status"
+}
+
+# Try the certificate once before anything else starts.
+cp /usr/bin/true "$SIGN_DIR/trial"
+if ! sign "$SIGN_DIR/trial" "$IDENTITY"; then
+    if [ -e "$SIGN_DIR/hung" ]; then
+        fail "codesign did not finish within $SIGN_TIMEOUT seconds with $IDENTITY, most likely because macOS is asking for a keychain password. It was stopped and nothing else was started. The window may still be open: choose Deny."
+    fi
+    cat "$SIGN_DIR/codesign.log" >&2
+    fail "codesign failed with $IDENTITY. Nothing else was started."
+fi
+echo "Signing with $IDENTITY"
+
 mkdir -p "$OUT/www"
 OUT="$(cd "$OUT" && /bin/pwd -P)"
 
@@ -41,7 +100,7 @@ detach_images() {
     hdiutil info | awk -v out="$OUT/" '/^image-path/ { ours = index($0, out) } /^\/dev\/disk[0-9]+[ \t]/ && ours { print $1; ours = 0 }' \
         | while read -r disk; do hdiutil detach -quiet "$disk" 2>/dev/null || true; done
 }
-cleanup() { kill "$SERVER" 2>/dev/null || true; wait "$SERVER" 2>/dev/null || true; stop_apps; detach_images; }
+cleanup() { rm -rf "$SIGN_DIR"; kill "$SERVER" 2>/dev/null || true; wait "$SERVER" 2>/dev/null || true; stop_apps; detach_images; }
 trap cleanup EXIT
 for _ in $(seq 50); do [ -s "$PORT_FILE" ] && break; sleep 0.1; done
 PORT=$(cat "$PORT_FILE")
@@ -61,7 +120,7 @@ make_app() {
     done
     plutil -insert LSUIElement -bool YES "$plist"
     plutil -insert NSAppTransportSecurity -json '{"NSAllowsArbitraryLoads":true}' "$plist"
-    codesign --force --options runtime --timestamp=none --sign "$identity" "$app" 2>>"$OUT/build.log"
+    sign "$app" "$identity" || { echo "  FAIL  could not sign $app"; tail -3 "$SIGN_DIR/codesign.log"; exit 1; }
 }
 
 # publish <case> <announced version> <app or file> [sha256]
@@ -203,7 +262,7 @@ rm -rf "$SUPPORT"
 for name in $CASES; do
     echo "== $name"
     cat "$OUT/results/$name.txt"
-    sed 's/^/    | /' "$OUT/cases/$name/events.log"
+    events "$name" | sed 's/^/    | /'
 done | tee "$OUT/summary.txt"
 ! grep -q FAIL\  "$OUT/summary.txt" || { echo "Some checks failed."; exit 1; }
 echo "All checks passed. Evidence: $OUT"
