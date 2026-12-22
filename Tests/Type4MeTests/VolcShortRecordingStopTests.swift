@@ -56,6 +56,45 @@ final class VolcShortRecordingStopTests: XCTestCase {
         XCTAssertEqual(result.retries, 1)
     }
 
+    /// Nothing has been sent by then, and `endAudio` returns without an error.
+    func testReleaseBeforeTheConnectionIsUpRetriesAtOnce() async throws {
+        let stepfun = try XCTUnwrap(StepFunASRConfig(credentials: ["apiKey": "test-not-used"]))
+        for (provider, config) in [(ASRProvider.volcano, nil), (.stepfun, stepfun)] as [(ASRProvider, (any ASRProviderConfig)?)] {
+            for short in [true, false] {
+                let result = try await stop(.nothing, provider: provider, config: config, connected: false, short: short)
+                XCTAssertEqual(result.text, "整段重试", "\(provider) short=\(short)")
+                XCTAssertEqual(result.retries, 1)
+                XCTAssertLessThan(result.elapsed, .seconds(1))
+            }
+        }
+    }
+
+    func testSilenceBeforeTheConnectionIsUpIsNotRetried() async throws {
+        let result = try await stop(.nothing, connected: false, speechDetected: false)
+        XCTAssertNil(result.text)
+        XCTAssertEqual(result.retries, 0)
+    }
+
+    /// Both would otherwise answer for the previous recording's connection.
+    func testNewRecordingForgetsThePreviousConnection() async throws {
+        let session = RecognitionSession(audioEngine: MockAudioCaptureEngine())
+        let config = try XCTUnwrap(VolcanoASRConfig(credentials: ["apiKey": "test-not-used"]))
+        await session.prepareRecordingStopForTesting(
+            client: ShortRecordingStub(reply: .nothing), config: config, provider: .volcano, speechDetected: false
+        ) { nil }
+        await session.stopRecording()
+        await session.ingestASREventForTesting(.completed)
+        let before = await session.connectionStateForTesting()
+        XCTAssertTrue(before.connected && before.completed)
+
+        await session.setInjectedASRClientForTesting(ShortRecordingStub(reply: .nothing))
+        await session.startRecording(mode: .direct)
+        let after = await session.connectionStateForTesting()
+        XCTAssertFalse(after.connected)
+        XCTAssertFalse(after.completed)
+        await session.cancelRecording()
+    }
+
     /// Volcano gave up waiting for the next packet on a slow link.
     func testPacketTimeoutIsRetriedWithoutShowingAnError() async throws {
         let result = try await stop(.packetTimeoutError)
@@ -79,20 +118,22 @@ final class VolcShortRecordingStopTests: XCTestCase {
     private func stop(
         _ reply: ShortRecordingStub.Reply,
         provider: ASRProvider = .volcano,
-        config: (any ASRProviderConfig)? = nil
+        config: (any ASRProviderConfig)? = nil,
+        connected: Bool = true, speechDetected: Bool = true, short: Bool = true
     ) async throws -> Result {
         let retries = OSAllocatedUnfairLock(initialState: 0)
         let showedError = OSAllocatedUnfairLock(initialState: false)
         let volcano = try XCTUnwrap(VolcanoASRConfig(credentials: ["apiKey": "test-not-used"]))
         let session = RecognitionSession()
         await session.prepareRecordingStopForTesting(
-            client: ShortRecordingStub(reply: reply), config: config ?? volcano, provider: provider
+            client: ShortRecordingStub(reply: reply), config: config ?? volcano, provider: provider,
+            speechDetected: speechDetected, connected: connected
         ) {
             retries.withLock { $0 += 1 }
             return "整段重试"
         }
         // `.ready` restarts the recording clock, which makes it a short recording.
-        await session.ingestASREventForTesting(.ready)
+        if short { await session.ingestASREventForTesting(.ready) }
         await session.setOnASREvent { event in
             if case .error = event { showedError.withLock { $0 = true } }
         }

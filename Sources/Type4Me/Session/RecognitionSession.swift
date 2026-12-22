@@ -544,6 +544,7 @@ actor RecognitionSession {
         uploadFailed: Bool = false,
         speechDetected: Bool = true,
         audioSender: Task<Void, Never>? = nil,
+        connected: Bool = true,
         batchFallback: @escaping @Sendable () async -> String?
     ) async {
         sessionGeneration &+= 1
@@ -561,13 +562,14 @@ actor RecognitionSession {
         asrClient = client
         currentConfig = config
         lastStreamingError = nil
-        uploadFailureFlag = UploadFailureFlag()
+        uploadFailureFlag = connected ? UploadFailureFlag() : nil
         uploadFailureFlag?.failed = uploadFailed
         audioChunkSenderTask = audioSender
         recordedAudioForTesting = Data(repeating: 0, count: 320_000)
         batchFallbackForTesting = batchFallback
         capturesTextOutputForTesting = true
         capturedTextOutputForTesting = nil
+        guard connected else { return }
         let events = await client.events
         let generation = sessionGeneration
         eventConsumptionTask = Task { [weak self] in
@@ -580,6 +582,7 @@ actor RecognitionSession {
     }
 
     func stoppedTextForTesting() -> String? { capturedTextOutputForTesting?.text }
+    func connectionStateForTesting() -> (connected: Bool, completed: Bool) { (uploadFailureFlag != nil, asrStreamCompleted) }
     func speechDetectedForTesting() -> Bool { speechDetected }
     func hasReceivedASRTextForTesting() -> Bool { hasReceivedASRText }
     #endif
@@ -708,6 +711,7 @@ actor RecognitionSession {
     private var hasEmittedReadyForCurrentSession = false
     private var audioChunkContinuation: AsyncStream<Data>.Continuation?
     private var audioChunkSenderTask: Task<Void, Never>?
+    /// Nil until the connection is up and audio starts going out.
     private var uploadFailureFlag: UploadFailureFlag?
     private var lastStreamingError: Error?
     private var recoveryTask: Task<Void, Never>?
@@ -1437,12 +1441,12 @@ actor RecognitionSession {
         hasEmittedReadyForCurrentSession = false
         pendingLLMError = nil
         lastStreamingError = nil
+        uploadFailureFlag = nil
         state = .starting
 
         if manualInput {
             currentTranscript = .empty
             currentConfig = nil
-            uploadFailureFlag = nil
             await resolvePromptContextIfNeeded(generation: myGeneration)
             _ = await intelliSenseContextTask?.value
             guard sessionGeneration == myGeneration else { return }
@@ -1602,6 +1606,8 @@ actor RecognitionSession {
             return
         }
 
+        let events = await client.events
+
         // Bail out if session was superseded or user stopped while we were connecting
         guard sessionGeneration == myGeneration, state == .recording else {
             DebugFileLogger.log("startRecording: zombie or state change after connect (gen=\(myGeneration) current=\(sessionGeneration) state=\(state)), bailing")
@@ -1614,7 +1620,6 @@ actor RecognitionSession {
 
         // ── Phase 3: Flush buffer → switch to live pipeline ──
 
-        let events = await client.events
         let expectedGeneration = sessionGeneration
         eventConsumptionTask = Task { [weak self] in
             for await event in events {
@@ -2046,6 +2051,16 @@ actor RecognitionSession {
             return
         }
 
+        // Released before the connection was up: no audio has been sent, and the
+        // clients return from endAudio without an error. The batch fallback below
+        // recognizes the recording instead.
+        let neverConnected = uploadFailureFlag == nil
+        if neverConnected, let client = asrClient {
+            DebugFileLogger.log("stop: released before the ASR connection was up")
+            await client.disconnect()
+            asrClient = nil
+        }
+
         // Two-phase wait: for streaming providers with short recordings and no
         // streaming text yet, let ASR respond before deciding to skip.
         // Phase 1: send endAudio so the server finalizes what it has, then wait
@@ -2061,7 +2076,7 @@ actor RecognitionSession {
         let needsLastResponse = provider == .volcano && !tuning.commitOnFinalTimeout
         // With audio left unsent, missing text says nothing about silence: skip
         // the shortcut and let the batch fallback below decide.
-        if providerIsStreaming && audioUploadDrained {
+        if providerIsStreaming && audioUploadDrained && !neverConnected {
             let duration = recordingStartTime.map { Date().timeIntervalSince($0) } ?? 0
             let hasStreamingText = !currentTranscript.composedText
                 .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -2261,7 +2276,7 @@ actor RecognitionSession {
         // provider omitted its final event. This is not a general silence detector.
         // Audio dropped when the upload window closed never reached the server, so
         // even a final transcript is missing its tail (issue #428).
-        let uploadFailed = uploadFailureFlag?.failed == true || !audioUploadDrained
+        let uploadFailed = uploadFailureFlag?.failed == true || !audioUploadDrained || neverConnected
         let hasUsableStreamingResult = !currentTranscript.confirmedSegments.isEmpty
         let streamingFailed = Self.shouldAttemptBatchFallback(
             uploadFailed: uploadFailed,
