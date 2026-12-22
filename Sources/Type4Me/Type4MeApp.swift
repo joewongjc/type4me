@@ -258,7 +258,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         recognitionEventTask = Task { @MainActor [weak self] in
             guard let self else { return }
             for await event in recognitionEvents {
+                    // Read first: a new recording can be requested during this wait.
+                    var completionReason = StopRecordingReason.user
+                    if case .completed = event, await session.stoppedByMaxDuration {
+                        completionReason = .maxDuration
+                    }
+                    guard appState.accepts(event) else {
+                        if case .error(let error) = event {
+                            DebugFileLogger.log("error of the previous recording not shown: \(error)")
+                        }
+                        self.hotkeyManager.isProcessing = false
+                        continue
+                    }
                     switch event {
+                    case .recordingStarted:
+                        break
                     case .sessionReady(let generation):
                         NSLog("[Type4Me] sessionReady event received gen=\(generation)")
                         DebugFileLogger.log("sessionReady event received gen=\(generation), current barPhase=\(String(describing: appState.barPhase))")
@@ -333,9 +347,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         appState.setLiveTranscript(transcript)
                     case .completed:
                         self.askAnythingRecordingDidEnd(.finish)
-                        appState.recordingDidComplete(
-                            reason: await session.stoppedByMaxDuration ? .maxDuration : .user
-                        )
+                        appState.stopRecording(reason: completionReason)
                         self.hotkeyManager.isProcessing = false
                         self.safeResetHotkeyState()
                     case .processingLabelOverride(let label):
@@ -379,14 +391,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         let selectedText,
                         let contextWasTruncated
                     ):
-                        appState.cancel()
+                        // Closing the bar of a recording that starts next would
+                        // leave it recording without one.
+                        let startsNext = appState.awaitsRecordingStart
+                        if !startsNext { appState.cancel() }
                         self.ensureSelectionAskController().begin(
                             requestID: requestID,
                             question: question,
                             selectedText: selectedText,
                             contextWasTruncated: contextWasTruncated
                         )
-                        self.hotkeyManager.isProcessing = true
+                        self.hotkeyManager.isProcessing = !startsNext
                     case .selectionAskAnswerDelta(let requestID, let delta):
                         self.selectionAskController?.appendAnswerDelta(requestID: requestID, delta: delta)
                     case .selectionAskAnswerCompleted(let requestID):
@@ -803,6 +818,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DebugFileLogger.log("\(source.rawValue) record start mode=\(effectiveMode.name)")
         appState.selectModeForRecording(effectiveMode)
         appState.startRecording()
+        let requestID = appState.recordingRequestID
 
         Task {
             // Keep the existing session as the only recording owner and wait
@@ -826,7 +842,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 mode: effectiveMode,
                 requestedAt: recordingRequestedAt,
                 awaitIdleDuration: awaitIdleDuration,
-                isAutomation: isAutomation
+                isAutomation: isAutomation,
+                requestID: requestID
             )
         }
     }
@@ -855,10 +872,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             switch prepResult {
             case .success(let prepared):
-                await MainActor.run {
+                let requestID = await MainActor.run {
                     self.appState.startReviseRecording()
+                    return self.appState.recordingRequestID
                 }
-                await self.session.startReviseRecording(prepared)
+                await self.session.startReviseRecording(prepared, requestID: requestID)
             case .failure(let failure):
                 await MainActor.run {
                     SoundFeedback.playError()
@@ -966,6 +984,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         registerHotkeys(for: KeychainService.selectedASRProvider)
         floatingBarController?.setManualInputEditing(true)
         appState.startRecording(showsPanel: false)
+        let requestID = appState.recordingRequestID
         manualInputStartTask = Task { [weak self] in
             guard let self else { return }
             let idle = await self.session.awaitIdle()
@@ -974,7 +993,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.cancelManualInput()
                 return
             }
-            let ready = await self.session.startManualInput(modes: modes)
+            let ready = await self.session.startManualInput(modes: modes, requestID: requestID)
             guard !Task.isCancelled, self.manualInputGeneration == generation else { return }
             guard ready else {
                 self.cancelManualInput()
@@ -1108,13 +1127,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     Task {
                         let action = await self.session.handleRecoveryHotkeyPress()
                         guard action == .interrupted else { return }
-                        await MainActor.run {
+                        let requestID = await MainActor.run {
                             self.appState.selectModeForRecording(effectiveMode)
                             self.appState.startRecording()
+                            return self.appState.recordingRequestID
                         }
                         await self.session.startRecording(
                             mode: effectiveMode,
-                            isAutomation: false
+                            isAutomation: false,
+                            requestID: requestID
                         )
                     }
                     return
@@ -1474,6 +1495,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let generation = selectionAskFollowUpStartGate.begin()
         appState.selectModeForRecording(effectiveMode)
         appState.startRecording()
+        let requestID = appState.recordingRequestID
         Task {
             let ready = await self.session.awaitIdle()
             if !ready {
@@ -1488,13 +1510,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             guard shouldStart else {
                 DebugFileLogger.log("selectionAsk follow-up start: cancelled before session start")
+                // The answer to a previous question can take over the panel.
+                if self.appState.awaitsRecordingStart, self.appState.recordingRequestID == requestID {
+                    self.appState.cancel()
+                    self.hotkeyManager.resetActiveState()
+                }
                 return
             }
             await self.session.setSelectionAskRequestContext(requestContext)
             await self.session.startRecording(
                 mode: effectiveMode,
                 requestedAt: recordingRequestedAt,
-                isAutomation: false
+                isAutomation: false,
+                requestID: requestID
             )
         }
         return true

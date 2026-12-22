@@ -418,6 +418,301 @@ final class RecordingCancellationTests: XCTestCase {
         XCTAssertEqual(text, "uploaded speech")
     }
 
+    // MARK: - The bar during the change from one recording to the next
+
+    /// Escape hides the bar, then a shortcut requests the next recording. The
+    /// answer to Escape has not arrived by then.
+    @MainActor
+    private func requestNextRecording(
+        after session: RecognitionSession, bar: BarStub
+    ) async throws -> Task<Void, Never> {
+        bar.app.barPhase = .recording
+        bar.app.stopRecording(suppressProcessingUI: true)
+        await session.abortInjection()
+        let stopTask = Task { await session.stopRecording() }
+        try await Task.sleep(for: .milliseconds(100))
+        bar.app.startRecording()
+        return stopTask
+    }
+
+    @MainActor
+    func testErrorOfAnEarlierRecordingDoesNotHideTheNextOne() async throws {
+        let client = FinishingASRStub(emitsError: true, endAudioTime: .seconds(1))
+        let session = try await makeSession(
+            client: client, retryCount: OSAllocatedUnfairLock(initialState: 0),
+            policy: .cancelRawTranscript, audioEngine: MockAudioCaptureEngine()
+        )
+        await session.ingestASREventForTesting(.transcript(Self.partial("text so far")))
+        let bar = BarStub()
+        await bar.follow(session)
+        let stopTask = try await requestNextRecording(after: session, bar: bar)
+
+        let ready = await session.awaitIdle()
+        XCTAssertTrue(ready)
+        await session.setInjectedASRClientForTesting(FinishingASRStub())
+        await session.startRecording(mode: .direct, requestID: bar.app.recordingRequestID)
+        await stopTask.value
+        // An error notice would have closed the bar by now.
+        try await Task.sleep(for: .milliseconds(2300))
+
+        XCTAssertTrue(bar.ignored.contains { if case .error = $0 { true } else { false } })
+        XCTAssertEqual(bar.app.barPhase, .recording)
+        let state = await session.state
+        XCTAssertEqual(state, .recording)
+        await session.cancelRecording()
+    }
+
+    /// The other side of the rule above.
+    @MainActor
+    func testErrorOfTheNextRecordingItselfIsShown() async throws {
+        let client = FinishingASRStub(emitsError: true, endAudioTime: .seconds(1))
+        let session = try await makeSession(
+            client: client, retryCount: OSAllocatedUnfairLock(initialState: 0),
+            policy: .cancelRawTranscript, audioEngine: MockAudioCaptureEngine()
+        )
+        let bar = BarStub()
+        await bar.follow(session)
+        let stopTask = try await requestNextRecording(after: session, bar: bar)
+
+        _ = await session.awaitIdle()
+        await stopTask.value
+        XCTAssertEqual(bar.app.barPhase, .preparing)
+        var mode = ProcessingMode.translation()
+        mode.translationTargetLanguageCode = "invalid-lang-code"
+        await session.startRecording(mode: mode, requestID: bar.app.recordingRequestID)
+        try await Task.sleep(for: .milliseconds(100))
+
+        XCTAssertEqual(bar.app.barPhase, .error)
+        XCTAssertTrue(bar.app.feedbackMessage.contains("unsupportedTarget"), bar.app.feedbackMessage)
+        let state = await session.state
+        XCTAssertEqual(state, .idle)
+    }
+
+    @MainActor
+    func testLateTextOfAnEarlierRecordingIsNotShownInTheNextOne() async throws {
+        let client = FinishingASRStub(finalText: "earlier speech", finalDelay: .seconds(1))
+        let session = try await makeSession(
+            client: client, retryCount: OSAllocatedUnfairLock(initialState: 0),
+            policy: .cancelRawTranscript, audioEngine: MockAudioCaptureEngine()
+        )
+        let bar = BarStub()
+        await bar.follow(session)
+        let stopTask = try await requestNextRecording(after: session, bar: bar)
+
+        _ = await session.awaitIdle()
+        await session.setInjectedASRClientForTesting(FinishingASRStub())
+        await session.startRecording(mode: .direct, requestID: bar.app.recordingRequestID)
+        await stopTask.value
+        try await Task.sleep(for: .milliseconds(100))
+
+        let kept = await session.stoppedTextForTesting()
+        XCTAssertEqual(kept, "earlier speech")
+        XCTAssertEqual(bar.app.barPhase, .recording)
+        XCTAssertEqual(bar.app.transcriptionText, "")
+
+        await session.ingestASREventForTesting(.transcript(Self.partial("new speech")))
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(bar.app.transcriptionText, "new speech")
+        await session.cancelRecording()
+    }
+
+    /// The end of a cancelled recording without text used to end the question too,
+    /// which was then never recorded.
+    @MainActor
+    func testAskAnythingQuestionRecordsRightAfterACancelledRecording() async throws {
+        let session = try await makeSession(
+            client: FinishingASRStub(), retryCount: OSAllocatedUnfairLock(initialState: 0), provider: .volcano,
+            policy: .cancelRawTranscript, audioEngine: MockAudioCaptureEngine()
+        )
+        let database = FileManager.default.temporaryDirectory.appendingPathComponent("ask-\(UUID().uuidString).db")
+        defer { try? FileManager.default.removeItem(at: database) }
+        let ask = AskAnythingCoordinator(store: AskAnythingStore(path: database.path), historyEnabled: true)
+        let bar = BarStub(ask: ask)
+        await bar.follow(session)
+        var gate = SelectionAskFollowUpStartGate()
+        var token = 0
+        ask.configureRuntime(
+            onStartFollowUp: { _ in false },
+            onStartNewQuestion: { _ in
+                token = gate.begin()
+                bar.app.startRecording()
+                return true
+            },
+            onFinishFollowUp: {}, onCancelFollowUp: {}
+        )
+        bar.app.barPhase = .recording
+        bar.app.stopRecording(suppressProcessingUI: true)
+        await session.abortInjection()
+        let stopTask = Task { await session.stopRecording() }
+        try await Task.sleep(for: .milliseconds(100))
+
+        XCTAssertTrue(ask.startNewQuestionRecording())
+        let ready = await session.awaitIdle()
+        XCTAssertTrue(ready)
+        await stopTask.value
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(gate.allowsStart(
+            token: token, isFollowUpActive: ask.isRecordingFollowUp, phase: bar.app.barPhase
+        ))
+        await session.setInjectedASRClientForTesting(FinishingASRStub())
+        await session.startRecording(mode: .selectionAsk, requestID: bar.app.recordingRequestID)
+        try await Task.sleep(for: .milliseconds(100))
+
+        XCTAssertEqual(bar.app.barPhase, .recording)
+        let state = await session.state
+        XCTAssertEqual(state, .recording)
+        await session.cancelRecording()
+    }
+
+    /// A refused account ends the session at once, while the stop flow of that
+    /// recording is still waiting. It must not touch the recording started since.
+    func testStopFlowOfARejectedRecordingLeavesTheNextOneAlone() async throws {
+        let rejected = VolcProtocolError.serverError(code: 45_000_292, message: "quota exceeded")
+        for shortWithoutText in [true, false] {
+            let session = try await makeSession(
+                client: FinishingASRStub(), retryCount: OSAllocatedUnfairLock(initialState: 0), provider: .volcano,
+                policy: .cancelRawTranscript, audioEngine: MockAudioCaptureEngine(),
+                recordedFor: shortWithoutText ? 2 : 10
+            )
+            if !shortWithoutText {
+                await session.ingestASREventForTesting(.transcript(Self.partial("text so far")))
+            }
+            await session.abortInjection()
+            let stopTask = Task { await session.stopRecording() }
+            try await Task.sleep(for: .milliseconds(200))
+            await session.ingestASREventForTesting(.error(rejected))
+            let ready = await session.awaitIdle()
+            XCTAssertTrue(ready)
+
+            let next = FinishingASRStub()
+            await session.setInjectedASRClientForTesting(next)
+            await session.startRecording(mode: .direct)
+            let ended = OSAllocatedUnfairLock(initialState: 0)
+            await session.setOnASREvent { event in
+                if case .completed = event { ended.withLock { $0 += 1 } }
+            }
+            await stopTask.value
+
+            let state = await session.state
+            XCTAssertEqual(state, .recording)
+            let hasClient = await session.hasASRClientForTesting()
+            XCTAssertTrue(hasClient, "short=\(shortWithoutText)")
+            let disconnects = await next.disconnectCount
+            XCTAssertEqual(disconnects, 0)
+            XCTAssertEqual(ended.withLock { $0 }, 0, "short=\(shortWithoutText)")
+            await session.cancelRecording()
+        }
+    }
+
+    func testRetryOfARejectedRecordingDoesNotReplaceTheNextText() async throws {
+        let retryStarted = expectation(description: "retry started")
+        let session = try await makeSession(
+            client: FinishingASRStub(endAudioTime: .milliseconds(500)),
+            retryCount: OSAllocatedUnfairLock(initialState: 0), retryResult: "earlier speech",
+            retryTime: .seconds(1), onRetry: { retryStarted.fulfill() }, audioEngine: MockAudioCaptureEngine()
+        )
+        let stopTask = Task { await session.stopRecording() }
+        try await Task.sleep(for: .milliseconds(200))
+        await session.ingestASREventForTesting(.error(
+            VolcProtocolError.serverError(code: 45_000_292, message: "quota exceeded")
+        ))
+        await fulfillment(of: [retryStarted], timeout: 12)
+
+        await session.setInjectedASRClientForTesting(FinishingASRStub())
+        await session.startRecording(mode: .direct)
+        await session.ingestASREventForTesting(.transcript(Self.partial("new speech")))
+        await stopTask.value
+
+        let text = await session.transcriptForTesting()
+        XCTAssertEqual(text, "new speech")
+        await session.cancelRecording()
+    }
+
+    /// Three seconds is what a cancelled recording may take by itself. A new one
+    /// has to wait longer than that, or it just misses the end.
+    func testNewRecordingWaitsLongerThanACancelledOneMayTake() async throws {
+        let client = FinishingASRStub(finalText: "uploaded speech", endAudioTime: .seconds(4))
+        let session = try await makeSession(
+            client: client, retryCount: OSAllocatedUnfairLock(initialState: 0), recognitionMode: .batch
+        )
+        await session.abortInjection()
+        let stopTask = Task { await session.stopRecording() }
+        try await Task.sleep(for: .milliseconds(100))
+
+        let ready = await session.awaitIdle()
+        XCTAssertTrue(ready)
+        await stopTask.value
+    }
+
+    func testEscapeInTwoRecordingsInARowWaitsTheLimitEachTime() async throws {
+        let session = try await makeSession(
+            client: FinishingASRStub(), retryCount: OSAllocatedUnfairLock(initialState: 0), provider: .volcano,
+            audioEngine: MockAudioCaptureEngine()
+        )
+        for round in 1...2 {
+            if round == 2 {
+                await session.setInjectedASRClientForTesting(FinishingASRStub())
+                await session.startRecording(mode: .direct)
+                try await prepareStop(
+                    of: session, client: FinishingASRStub(), retryCount: OSAllocatedUnfairLock(initialState: 0),
+                    provider: .volcano
+                )
+            }
+            await session.ingestASREventForTesting(.transcript(Self.partial("text \(round)")))
+            let start = ContinuousClock.now
+            await session.abortInjection()
+            await session.stopRecording()
+
+            assertEndedAtLimit(since: start, "round \(round)")
+            let text = await session.stoppedTextForTesting()
+            XCTAssertEqual(text, "text \(round)")
+        }
+    }
+
+    func testEscapeDuringARetryKeepsTextTheProviderClearedBefore() async throws {
+        let retryStarted = expectation(description: "retry started")
+        let session = try await makeSession(
+            client: FinishingASRStub(emitsError: true), retryCount: OSAllocatedUnfairLock(initialState: 0),
+            retryResult: "retried", retryTime: .seconds(30), onRetry: { retryStarted.fulfill() }
+        )
+        await session.ingestASREventForTesting(.transcript(Self.partial("spoken words")))
+        await session.ingestASREventForTesting(.transcript(Self.partial("")))
+        let stopTask = Task { await session.stopRecording() }
+        await fulfillment(of: [retryStarted], timeout: 5)
+
+        await session.abortInjection()
+        await stopTask.value
+
+        let text = await session.stoppedTextForTesting()
+        XCTAssertEqual(text, "spoken words")
+    }
+
+    func testRefusedReviseDoesNotStayBusy() async throws {
+        let prepared = RevisePreparedTarget(
+            transactionID: UUID(), targetID: UUID(), targetGeneration: 0, sourceRecordID: "record",
+            currentText: "text", currentFullValue: "text", currentRange: NSRange(location: 0, length: 4),
+            confidence: .exact, controlKind: .multiLine, sourceModeKind: .direct,
+            learningResumePlan: nil, isDeletionTombstone: false
+        )
+        await ReviseCoordinator.shared.beginTransactionForTesting(prepared)
+        let session = try await makeSession(
+            client: FinishingASRStub(), retryCount: OSAllocatedUnfairLock(initialState: 0), recognitionMode: .batch
+        )
+        let blocked = expectation(description: "start refused")
+        await session.setOnASREvent { event in
+            if case .startBlocked = event { blocked.fulfill() }
+        }
+        await session.abortInjection()
+        let stopTask = Task { await session.stopRecording() }
+        try await Task.sleep(for: .milliseconds(100))
+
+        await session.startReviseRecording(prepared)
+        await fulfillment(of: [blocked], timeout: 1)
+        let busy = await ReviseCoordinator.shared.isBusyForTesting()
+        XCTAssertFalse(busy)
+        await stopTask.value
+    }
+
     private func inParallel<Item>(
         _ items: [Item], _ body: @escaping @Sendable (Item) async throws -> Void
     ) async throws {
@@ -449,23 +744,86 @@ final class RecordingCancellationTests: XCTestCase {
         retryResult: String? = nil,
         retryTime: Duration = .zero,
         onRetry: @escaping @Sendable () -> Void = {},
-        audioEngine: MockAudioCaptureEngine? = nil
+        audioEngine: MockAudioCaptureEngine? = nil,
+        recordedFor: TimeInterval = 10
     ) async throws -> RecognitionSession {
+        let session = audioEngine.map { RecognitionSession(audioEngine: $0) } ?? RecognitionSession()
+        try await prepareStop(
+            of: session, client: client, retryCount: retryCount, provider: provider,
+            recognitionMode: recognitionMode, policy: policy, uploadFailed: uploadFailed, audioSender: audioSender,
+            connected: connected, retryResult: retryResult, retryTime: retryTime, onRetry: onRetry,
+            recordedFor: recordedFor
+        )
+        return session
+    }
+
+    private func prepareStop(
+        of session: RecognitionSession,
+        client: FinishingASRStub,
+        retryCount: OSAllocatedUnfairLock<Int>,
+        provider: ASRProvider = .stepfun,
+        recognitionMode: ASRRecognitionMode = .streaming,
+        policy: ClipboardOutputPolicy = .cancelProcessed,
+        uploadFailed: Bool = false,
+        audioSender: Task<Void, Never>? = nil,
+        connected: Bool = true,
+        retryResult: String? = nil,
+        retryTime: Duration = .zero,
+        onRetry: @escaping @Sendable () -> Void = {},
+        recordedFor: TimeInterval = 10
+    ) async throws {
         let credentials = ["apiKey": "test-not-used", "recognitionMode": recognitionMode.rawValue]
         let config: any ASRProviderConfig = provider == .volcano
             ? try XCTUnwrap(VolcanoASRConfig(credentials: credentials))
             : try XCTUnwrap(StepFunASRConfig(credentials: credentials))
-        let session = audioEngine.map { RecognitionSession(audioEngine: $0) } ?? RecognitionSession()
         await session.prepareRecordingStopForTesting(
             client: client, config: config, provider: provider, policy: policy,
-            uploadFailed: uploadFailed, audioSender: audioSender, connected: connected
+            uploadFailed: uploadFailed, audioSender: audioSender, connected: connected,
+            recordedFor: recordedFor
         ) {
             retryCount.withLock { $0 += 1 }
             onRetry()
             try? await Task.sleep(for: retryTime)
             return retryResult
         }
-        return session
+    }
+}
+
+/// Handles the session's events like `Type4MeApp`, as far as the bar is concerned.
+@MainActor
+private final class BarStub {
+    let app = AppState()
+    private let ask: AskAnythingCoordinator?
+    private(set) var ignored: [RecognitionEvent] = []
+
+    init(ask: AskAnythingCoordinator? = nil) { self.ask = ask }
+
+    func follow(_ session: RecognitionSession) async {
+        let (events, continuation) = AsyncStream<RecognitionEvent>.makeStream()
+        await session.setOnASREvent { continuation.yield($0) }
+        Task { for await event in events { handle(event) } }
+    }
+
+    private func handle(_ event: RecognitionEvent) {
+        guard app.accepts(event) else {
+            ignored.append(event)
+            return
+        }
+        switch event {
+        case .sessionReady(let generation): app.markRecordingReady(generation: generation)
+        case .startBlocked: if app.showStartBlocked() { ask?.recordingDidEnd(.cancel) }
+        case .transcript(let transcript): app.setLiveTranscript(transcript)
+        case .completed:
+            ask?.recordingDidEnd(.finish)
+            app.stopRecording()
+        case .processingResult(let text): app.showProcessingResult(text)
+        case .finalized(let text, let injection, let llmFailed):
+            app.finalize(text: text, outcome: injection, llmFailed: llmFailed)
+        case .error(let error):
+            app.showError("\(error)")
+            ask?.recordingDidEnd(.cancel)
+        default: break
+        }
     }
 }
 

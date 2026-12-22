@@ -943,13 +943,34 @@ final class AppStateTests: XCTestCase {
         appState.stopRecording(suppressProcessingUI: true)
         appState.startRecording()
 
-        appState.showProcessingResult("")
-        appState.recordingDidComplete(reason: .user)
-        appState.finalize(text: "原始识别", outcome: .copiedToClipboard)
-        XCTAssertEqual(appState.barPhase, .preparing)
+        let events: [RecognitionEvent] = [
+            .processingResult(text: ""), .completed, .error(AudioCaptureError.converterCreationFailed),
+            .finalized(text: "原始识别", injection: .copiedToClipboard, llmFailed: false),
+        ]
+        for event in events { XCTAssertFalse(appState.accepts(event), "\(event)") }
 
+        let requestID = appState.recordingRequestID
+        XCTAssertTrue(appState.accepts(.recordingStarted(requestID: requestID)))
+        for event in events { XCTAssertTrue(appState.accepts(event), "\(event)") }
         appState.markRecordingReady(generation: 2)
         XCTAssertEqual(appState.barPhase, .recording)
+    }
+
+    /// Pressed, released and pressed again: the first request can still reach the session.
+    func testAnswerToAnEarlierRequestIsNotTakenForTheLatest() {
+        let appState = AppState()
+        appState.startRecording()
+        let first = appState.recordingRequestID
+        appState.cancel()
+        appState.startReviseRecording()
+
+        XCTAssertFalse(appState.accepts(.recordingStarted(requestID: first)))
+        XCTAssertFalse(appState.accepts(.startBlocked(requestID: first)))
+        XCTAssertFalse(appState.accepts(.completed))
+        XCTAssertTrue(appState.awaitsRecordingStart)
+        XCTAssertTrue(appState.accepts(.startBlocked(requestID: appState.recordingRequestID)))
+        XCTAssertTrue(appState.accepts(.recordingStarted(requestID: appState.recordingRequestID)))
+        XCTAssertFalse(appState.awaitsRecordingStart)
     }
 
     func testBlockedStartShowsABriefHintThenCloses() async throws {

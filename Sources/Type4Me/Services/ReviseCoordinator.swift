@@ -486,4 +486,12 @@ actor ReviseCoordinator {
     func getLatestUndoTicketID() -> UUID? {
         undoTicket?.id
     }
+
+    #if DEBUG
+    /// Test seams: `prepareForRecording` needs a focused text field.
+    func beginTransactionForTesting(_ prepared: RevisePreparedTarget) {
+        transaction = ReviseTransaction(prepared: prepared, phase: .recording, startedAt: Date())
+    }
+    func isBusyForTesting() -> Bool { transaction != nil }
+    #endif
 }

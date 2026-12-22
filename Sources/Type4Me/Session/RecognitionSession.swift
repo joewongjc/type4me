@@ -547,6 +547,7 @@ actor RecognitionSession {
         speechDetected: Bool = true,
         audioSender: Task<Void, Never>? = nil,
         connected: Bool = true,
+        recordedFor: TimeInterval = 10,
         batchFallback: @escaping @Sendable () async -> String?
     ) async {
         sessionGeneration &+= 1
@@ -554,10 +555,9 @@ actor RecognitionSession {
         currentMode = .direct
         recordingPurpose = .input(.direct)
         completionIntent = .normal
-        resetCancelledWait()
         clipboardOutputPolicy = policy
         activeProvider = provider
-        recordingStartTime = Date().addingTimeInterval(-10)
+        recordingStartTime = Date().addingTimeInterval(-recordedFor)
         currentTranscript = .empty
         hasReceivedASRText = false
         asrStreamCompleted = false
@@ -584,6 +584,8 @@ actor RecognitionSession {
         }
     }
 
+    func hasASRClientForTesting() -> Bool { asrClient != nil }
+    func transcriptForTesting() -> String { currentTranscript.displayText }
     func stoppedTextForTesting() -> String? { capturedTextOutputForTesting?.text }
     func connectionStateForTesting() -> (connected: Bool, completed: Bool) { (uploadFailureFlag != nil, asrStreamCompleted) }
     func speechDetectedForTesting() -> Bool { speechDetected }
@@ -1109,21 +1111,23 @@ actor RecognitionSession {
         mode: ProcessingMode = .direct,
         requestedAt: ContinuousClock.Instant? = nil,
         awaitIdleDuration: Duration? = nil,
-        isAutomation: Bool = false
+        isAutomation: Bool = false,
+        requestID: Int? = nil
     ) async {
         await startRecording(
             purpose: .input(mode),
             requestedAt: requestedAt,
             awaitIdleDuration: awaitIdleDuration,
-            isAutomation: isAutomation
+            isAutomation: isAutomation,
+            requestID: requestID
         )
     }
 
     /// Freeze the original destination and any context needed by the offered modes,
     /// before the editor takes keyboard focus. No mode is chosen and no ASR starts.
-    func startManualInput(modes: [ProcessingMode]) async -> Bool {
+    func startManualInput(modes: [ProcessingMode], requestID: Int? = nil) async -> Bool {
         guard state == .idle, modes.contains(where: \.supportsManualInput) else { return false }
-        await startRecording(purpose: .input(.direct), manualInput: true)
+        await startRecording(purpose: .input(.direct), manualInput: true, requestID: requestID)
         guard isManualInput, state == .recording else { return false }
         let generation = sessionGeneration
         for mode in modes where mode.supportsManualInput {
@@ -1168,8 +1172,8 @@ actor RecognitionSession {
                                needsLLM: Self.shouldRunInputModeLLM(recordingPurpose: recordingPurpose, mode: mode))
     }
 
-    func startReviseRecording(_ target: RevisePreparedTarget) async {
-        await startRecording(purpose: .revise(target))
+    func startReviseRecording(_ target: RevisePreparedTarget, requestID: Int? = nil) async {
+        await startRecording(purpose: .revise(target), requestID: requestID)
     }
 
     func cancelReviseRecording() async {
@@ -1185,14 +1189,18 @@ actor RecognitionSession {
         requestedAt: ContinuousClock.Instant? = nil,
         awaitIdleDuration: Duration? = nil,
         isAutomation: Bool = false,
-        manualInput: Bool = false
+        manualInput: Bool = false,
+        requestID: Int? = nil
     ) async {
         let recordingRequestStartedAt = requestedAt ?? ContinuousClock.now
         let sessionEntryAt = ContinuousClock.now
         if state == .finishing || state == .injecting || state == .postProcessing || state == .recovering {
             NSLog("[Session] startRecording: blocked, current session still processing (state=%@)", String(describing: state))
             DebugFileLogger.log("startRecording blocked: still processing state=\(state)")
-            onASREvent?(.startBlocked)
+            if case .revise(let prepared) = purpose {
+                await ReviseCoordinator.shared.cancel(transactionID: prepared.transactionID)
+            }
+            onASREvent?(.startBlocked(requestID: requestID))
             return
         }
         if state != .idle {
@@ -1200,6 +1208,7 @@ actor RecognitionSession {
             DebugFileLogger.log("session forcing reset from state=\(state)")
             await forceReset()
         }
+        onASREvent?(.recordingStarted(requestID: requestID))
 
         sessionGeneration &+= 1
         let myGeneration = sessionGeneration
@@ -2144,6 +2153,12 @@ actor RecognitionSession {
                     }
                 }
                 let gotText = await awaitFirstStreamingText(timeout: .milliseconds(tuning.shortRecordingFirstTextWaitMs))
+                // An error that ends the session does not end these waits, so a
+                // new recording can have started meanwhile.
+                guard sessionGeneration == myGeneration else {
+                    DebugFileLogger.log("stopRecording: zombie after waiting for text, bailing")
+                    return
+                }
                 // A broken connection says nothing about silence: leave that to
                 // the batch fallback instead of dropping the recording.
                 shortRecordingConnectionFailed = !gotText
@@ -2185,6 +2200,11 @@ actor RecognitionSession {
                         let final = await awaitFinalTranscript(timeout: .milliseconds(tuning.shortRecordingFinalWaitMs))
                         if final == nil, needsLastResponse {
                             lastResponseMissing = !(await awaitLateLastResponse())
+                        }
+                        guard sessionGeneration == myGeneration else {
+                            DebugFileLogger.log("stopRecording: zombie after waiting for the final text, bailing")
+                            await client.disconnect()
+                            return
                         }
                     }
                     DebugFileLogger.log("stop: phase 2 done, streamCompleted=\(asrStreamCompleted) +\(ContinuousClock.now - stopT0)")
@@ -2254,6 +2274,12 @@ actor RecognitionSession {
                 if endAudioOK, audioUploadDrained { finalArrived = await awaitLateLastResponse() }
                 lastResponseMissing = !finalArrived
             }
+            guard sessionGeneration == myGeneration else {
+                DebugFileLogger.log("stopRecording: zombie after waiting for the final text, bailing")
+                await client.disconnect()
+                return
+            }
+            let events = eventConsumptionTask
             let commitWithoutFinal = providerIsStreaming && !finalArrived && tuning.commitOnFinalTimeout
             if finalArrived || commitWithoutFinal {
                 // Fast path: isFinal arrived (or the tuning panel chose to commit
@@ -2264,11 +2290,11 @@ actor RecognitionSession {
                         ? "stop: isFinal received +\(ContinuousClock.now - stopT0)"
                         : "stop: isFinal timeout after \(finalWaitMs)ms, committing current text +\(ContinuousClock.now - stopT0)"
                 )
-                var evtTask = eventConsumptionTask
+                var evtTask = events
                 if commitWithoutFinal {
                     // The committed text is final from here on; late server
                     // updates must not rewrite it while LLM/injection run.
-                    eventConsumptionTask?.cancel()
+                    events?.cancel()
                     evtTask = nil
                 }
                 asrCleanupTask?.cancel()
@@ -2285,14 +2311,14 @@ actor RecognitionSession {
                 }
             } else if lastResponseMissing {
                 await client.disconnect()
-                eventConsumptionTask?.cancel()
+                events?.cancel()
                 DebugFileLogger.log("stop: server went quiet without a last response +\(ContinuousClock.now - stopT0)")
             } else {
                 // Non-streaming or isFinal timeout: fall back to full drain.
                 if providerIsStreaming {
                     DebugFileLogger.log("stop: isFinal timeout, full drain +\(ContinuousClock.now - stopT0)")
                 }
-                if let evtTask = eventConsumptionTask {
+                if let evtTask = events {
                     let drainTimeout: Duration = providerIsStreaming ? .seconds(5) : .seconds(5)
                     let drained = await withTimeout(drainTimeout, endsWithCancelledWait: true) {
                         await evtTask.value
@@ -2303,19 +2329,18 @@ actor RecognitionSession {
                     }
                 }
                 await client.disconnect()
-                eventConsumptionTask?.cancel()
+                events?.cancel()
                 DebugFileLogger.log("stop: ASR teardown complete (clean=\(asrTeardownClean)) +\(ContinuousClock.now - stopT0)")
             }
         }
-        historyASRDurationSeconds = max(0, Date().timeIntervalSince(asrFinishingStartedAt))
-
-        eventConsumptionTask = nil
-        asrClient = nil
-        hasEmittedReadyForCurrentSession = false
         guard sessionGeneration == myGeneration else {
             DebugFileLogger.log("stopRecording: zombie after ASR teardown, bailing")
             return
         }
+        historyASRDurationSeconds = max(0, Date().timeIntervalSince(asrFinishingStartedAt))
+        eventConsumptionTask = nil
+        asrClient = nil
+        hasEmittedReadyForCurrentSession = false
 
         // Preserve recovery for interrupted uploads, explicit errors and missing
         // results. A cancelled stream is the exception: whoever pressed Escape
@@ -2335,13 +2360,6 @@ actor RecognitionSession {
             && !skipsCancelledRetry
         if streamingFailed && skipsCancelledRetry {
             DebugFileLogger.log("stop: cancelled, skipping batch fallback")
-            if currentTranscript.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                // Whitespace-only provider updates must use the empty-result cleanup
-                // too, without sending blank text to the LLM, clipboard or history.
-                currentTranscript = lastSpokenText.isEmpty ? .empty : RecognitionTranscript(
-                    confirmedSegments: [lastSpokenText], partialText: "", authoritativeText: "", isFinal: false
-                )
-            }
         } else if streamingFailed && !needsBatchFallback {
             DebugFileLogger.log("stop: drain timeout but streaming has confirmed text, skipping batch fallback")
         }
@@ -2356,7 +2374,12 @@ actor RecognitionSession {
             #endif
             if !fullAudio.isEmpty, let config = currentConfig {
                 onASREvent?(.processingResult(text: partialText.isEmpty ? L("重新识别中...", "Retrying recognition...") : partialText))
-                if let batchText = await attemptBatchFallback(audio: fullAudio, config: config, provider: activeProvider) {
+                let batchText = await attemptBatchFallback(audio: fullAudio, config: config, provider: activeProvider)
+                guard sessionGeneration == myGeneration else {
+                    DebugFileLogger.log("stopRecording: zombie after batch fallback, bailing")
+                    return
+                }
+                if let batchText {
                     currentTranscript = RecognitionTranscript(
                         confirmedSegments: [batchText],
                         partialText: "",
@@ -2369,6 +2392,15 @@ actor RecognitionSession {
                 }
             }
             historyASRDurationSeconds = max(0, Date().timeIntervalSince(asrFinishingStartedAt))
+        }
+        // Also after a retry: Escape can have ended it.
+        if streamingFailed, completionIntent == .cancelled, providerIsStreaming,
+           currentTranscript.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            // Whitespace-only provider updates must use the empty-result cleanup
+            // too, without sending blank text to the LLM, clipboard or history.
+            currentTranscript = lastSpokenText.isEmpty ? .empty : RecognitionTranscript(
+                confirmedSegments: [lastSpokenText], partialText: "", authoritativeText: "", isFinal: false
+            )
         }
         uploadFailureFlag = nil
         lastStreamingError = nil
@@ -3484,7 +3516,7 @@ actor RecognitionSession {
              .selectionAskStarted, .selectionAskAnswerDelta,
              .selectionAskAnswerCompleted, .selectionAskAnswerFailed,
              .reviseProcessing, .reviseCompleted, .reviseFailed,
-             .reviseCancelled, .reviseUndone, .startBlocked, .finishHint, .useFinishingLabel, .willInject, .enterProcessing:
+             .reviseCancelled, .reviseUndone, .recordingStarted, .startBlocked, .finishHint, .useFinishingLabel, .willInject, .enterProcessing:
             break
         }
     }

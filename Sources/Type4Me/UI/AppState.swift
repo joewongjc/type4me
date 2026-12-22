@@ -1622,10 +1622,43 @@ final class AppState {
         }
     }
 
+    // MARK: Requests to record
+
+    /// Identifies the latest request to record. The session reports it back when
+    /// it has started that recording or refused to.
+    @ObservationIgnored private(set) var recordingRequestID = 0
+    @ObservationIgnored private var startedRequestID = 0
+
+    /// The bar shows a new recording that the session has not taken up yet,
+    /// usually because it is still finishing the previous one.
+    var awaitsRecordingStart: Bool {
+        barPhase == .preparing && startedRequestID != recordingRequestID
+    }
+
+    /// Whether an event may change the bar. Until the session has taken up the
+    /// requested recording, everything it reports is about the previous one.
+    func accepts(_ event: RecognitionEvent) -> Bool {
+        switch event {
+        case .recordingStarted(let requestID):
+            guard requestID ?? recordingRequestID == recordingRequestID else { return false }
+            startedRequestID = recordingRequestID
+            return true
+        case .startBlocked(let requestID):
+            return requestID ?? recordingRequestID == recordingRequestID
+        case .selectionAskStarted, .selectionAskAnswerDelta,
+             .selectionAskAnswerCompleted, .selectionAskAnswerFailed:
+            // These have a panel of their own.
+            return true
+        default:
+            return !awaitsRecordingStart
+        }
+    }
+
     // MARK: Actions
 
     func startRecording(showsPanel: Bool = true) {
         captureRecordingMetadata()
+        recordingRequestID += 1
         activityKind = .standard
         latestReviseUndoTicketID = nil
         awaitsSuppressedCancellationFinalization = false
@@ -1650,6 +1683,7 @@ final class AppState {
 
     func startReviseRecording() {
         captureRecordingMetadata()
+        recordingRequestID += 1
         activityKind = .revise
         latestReviseUndoTicketID = nil
         awaitsSuppressedCancellationFinalization = false
@@ -1682,13 +1716,6 @@ final class AppState {
         recordingStartDate = Date()
         recordingReadyGeneration = generation
         barPhase = .recording
-    }
-
-    /// The session has ended a recording. While the bar is still preparing, that
-    /// was the previous one, whose bar a cancellation can have hidden already.
-    func recordingDidComplete(reason: StopRecordingReason) {
-        guard barPhase != .preparing else { return }
-        stopRecording(reason: reason)
     }
 
     func stopRecording(reason: StopRecordingReason = .user, suppressProcessingUI: Bool = false) {
@@ -1810,8 +1837,6 @@ final class AppState {
     }
 
     func showProcessingResult(_ result: String) {
-        // As in `recordingDidComplete`, this is about the previous recording.
-        guard barPhase != .preparing else { return }
         if result.isEmpty {
             cancel()
             return
