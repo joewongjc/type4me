@@ -331,6 +331,23 @@ final class RecordingCancellationTests: XCTestCase {
         }
     }
 
+    /// An upload can take longer than a new recording waits. The app then closes
+    /// the bar instead of pretending to record.
+    func testStartWhileThePreviousRecordingIsStillFinishingIsReported() async throws {
+        let blocked = expectation(description: "start reported as blocked")
+        let session = try await makeSession(
+            client: FinishingASRStub(), retryCount: OSAllocatedUnfairLock(initialState: 0), recognitionMode: .batch
+        )
+        await session.setOnASREvent { event in
+            if case .startBlocked = event { blocked.fulfill() }
+        }
+        let stopTask = Task { await session.stopRecording() }
+        try await Task.sleep(for: .milliseconds(100))
+        await session.startRecording(mode: .direct)
+        await fulfillment(of: [blocked], timeout: 1)
+        await stopTask.value
+    }
+
     /// With these settings the bar is hidden right away. A partial result would
     /// make the hotkey busy again.
     func testHiddenCancellationKeepsTheTextAndStaysQuiet() async throws {

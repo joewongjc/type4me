@@ -937,6 +937,21 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(appState.feedbackMessage, InjectionOutcome.copiedToClipboard.completionMessage)
     }
 
+    func testEndOfAHiddenCancellationKeepsTheNextRecordingVisible() {
+        let appState = AppState()
+        appState.barPhase = .recording
+        appState.stopRecording(suppressProcessingUI: true)
+        appState.startRecording()
+
+        appState.showProcessingResult("")
+        appState.recordingDidComplete(reason: .user)
+        appState.finalize(text: "原始识别", outcome: .copiedToClipboard)
+        XCTAssertEqual(appState.barPhase, .preparing)
+
+        appState.markRecordingReady(generation: 2)
+        XCTAssertEqual(appState.barPhase, .recording)
+    }
+
     func testFinalizeWithLLMFailureShowsWarningAndFallbackMessage() {
         let appState = AppState()
         appState.barPhase = .processing

@@ -1192,6 +1192,7 @@ actor RecognitionSession {
         if state == .finishing || state == .injecting || state == .postProcessing || state == .recovering {
             NSLog("[Session] startRecording: blocked, current session still processing (state=%@)", String(describing: state))
             DebugFileLogger.log("startRecording blocked: still processing state=\(state)")
+            onASREvent?(.startBlocked)
             return
         }
         if state != .idle {
@@ -3483,7 +3484,7 @@ actor RecognitionSession {
              .selectionAskStarted, .selectionAskAnswerDelta,
              .selectionAskAnswerCompleted, .selectionAskAnswerFailed,
              .reviseProcessing, .reviseCompleted, .reviseFailed,
-             .reviseCancelled, .reviseUndone, .finishHint, .useFinishingLabel, .willInject, .enterProcessing:
+             .reviseCancelled, .reviseUndone, .startBlocked, .finishHint, .useFinishingLabel, .willInject, .enterProcessing:
             break
         }
     }

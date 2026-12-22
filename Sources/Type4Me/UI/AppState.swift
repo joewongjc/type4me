@@ -1684,6 +1684,13 @@ final class AppState {
         barPhase = .recording
     }
 
+    /// The session has ended a recording. While the bar is still preparing, that
+    /// was the previous one, whose bar a cancellation can have hidden already.
+    func recordingDidComplete(reason: StopRecordingReason) {
+        guard barPhase != .preparing else { return }
+        stopRecording(reason: reason)
+    }
+
     func stopRecording(reason: StopRecordingReason = .user, suppressProcessingUI: Bool = false) {
         if suppressProcessingUI {
             guard barPhase == .recording || barPhase == .finishing || barPhase == .processing else { return }
@@ -1803,6 +1810,8 @@ final class AppState {
     }
 
     func showProcessingResult(_ result: String) {
+        // As in `recordingDidComplete`, this is about the previous recording.
+        guard barPhase != .preparing else { return }
         if result.isEmpty {
             cancel()
             return

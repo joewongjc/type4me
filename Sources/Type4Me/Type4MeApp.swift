@@ -317,6 +317,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         }
                     case .ready:
                         break
+                    case .startBlocked:
+                        // Showing the bar would look like recording.
+                        guard appState.barPhase == .preparing else { break }
+                        self.askAnythingRecordingDidEnd(.cancel)
+                        appState.cancel()
+                        self.hotkeyManager.resetActiveState()
                     case .finishHint(let hint):
                         appState.recordingFinishHint = hint
                     case .useFinishingLabel:
@@ -329,11 +335,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         appState.setLiveTranscript(transcript)
                     case .completed:
                         self.askAnythingRecordingDidEnd(.finish)
-                        if await session.stoppedByMaxDuration {
-                            appState.stopRecording(reason: .maxDuration)
-                        } else {
-                            appState.stopRecording()
-                        }
+                        appState.recordingDidComplete(
+                            reason: await session.stoppedByMaxDuration ? .maxDuration : .user
+                        )
                         self.hotkeyManager.isProcessing = false
                         self.safeResetHotkeyState()
                     case .processingLabelOverride(let label):

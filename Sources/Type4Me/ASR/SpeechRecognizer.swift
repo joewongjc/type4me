@@ -146,6 +146,8 @@ struct RecordingFinishHint: Equatable, Sendable {
 enum RecognitionEvent: Sendable {
     case ready
     case sessionReady(generation: UInt64)
+    /// Nothing is being recorded, because the previous recording is still being finished.
+    case startBlocked
     case finishHint(RecordingFinishHint)
     case useFinishingLabel
     case willInject
