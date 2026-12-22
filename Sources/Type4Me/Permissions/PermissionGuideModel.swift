@@ -170,7 +170,7 @@ final class PermissionGuideModel {
         case .protectionOverride:
             grantGuide.show(
                 hasStaleEntry: hasStaleAccessibilityGrant,
-                removeOldEntry: { [weak self] in await self?.removeStaleAccessibilityGrant() ?? false },
+                removeOldEntry: { await AccessibilityGrantReset.removeOwnEntry() },
                 onGranted: { [weak self] in self?.accessibilityFlowDidSucceed() },
                 onDismissed: { [weak self] in self?.isDragOverlayShown = false },
                 onOldEntryRemoved: { [weak self] in self?.oldEntryWasRemoved() }
@@ -183,14 +183,6 @@ final class PermissionGuideModel {
                 onDismissed: { [weak self] in self?.isDragOverlayShown = false }
             )
         }
-    }
-
-    /// Clear the entry that no longer works, so the user only has to add the app.
-    private func removeStaleAccessibilityGrant() async -> Bool {
-        guard await AccessibilityGrantReset.removeOwnEntry() else { return false }
-        grantRecord.clear()
-        refresh()
-        return true
     }
 
     private func accessibilityFlowDidSucceed() {

@@ -31,10 +31,6 @@ struct AccessibilityGrantRecord {
         return granted != currentRequirement
     }
 
-    func clear() {
-        defaults.removeObject(forKey: Self.key)
-    }
-
     private static func designatedRequirement() -> String? {
         var code: SecCode?
         var staticCode: SecStaticCode?

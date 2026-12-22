@@ -81,11 +81,12 @@ struct AccessibilityGrantGuideView: View {
     let onStartRemoval: () -> Void
     let onRemoved: () -> Void
     /// Clears the old entry for the user; false when that did not work.
-    let onRemoveForMe: () async -> Bool
+    var onRemoveForMe: () async -> Bool = { false }
     let onClose: () -> Void
 
     @AppStorage(SettingsTheme.storageKey) private var settingsTheme = SettingsTheme.defaultValue.rawValue
     @AppStorage("tf_language") private var language = AppLanguage.systemDefault
+    @State private var isConfirmingRemoval = false
     @State private var isRemoving = false
     @State private var removalFailed = false
 
@@ -212,15 +213,33 @@ struct AccessibilityGrantGuideView: View {
 
     @ViewBuilder
     private var removalActions: some View {
-        HStack(spacing: 6) {
-            Button(L("帮我删掉", "Remove it for me"), action: removeForMe)
+        if isConfirmingRemoval {
+            Text(state.app.conflictingCopies.isEmpty
+                 ? L("删掉后不能撤回", "This can't be undone")
+                 : L("另一份也会失去授权，不能撤回", "The other copy loses access too. This can't be undone"))
+                .font(.system(size: 11))
+                .foregroundStyle(TF.settingsTextSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                Button(L("确认删掉", "Remove"), action: removeForMe)
+                    .buttonStyle(.tf(.destructive, size: .small))
+                Button(L("取消", "Cancel")) { isConfirmingRemoval = false }
+                    .buttonStyle(.tf(.secondary, size: .small))
+            }
+            .disabled(isRemoving)
+            .onDisappear { isConfirmingRemoval = false }
+        } else {
+            HStack(spacing: 6) {
+                Button(L("帮我删掉", "Remove it for me")) {
+                    removalFailed = false
+                    isConfirmingRemoval = true
+                }
                 .buttonStyle(.tf(.primary, size: .small))
-                .disabled(isRemoving)
-                .help(L("只删「\(appName)」自己这一条", "Removes only the entry for “\(appName)”"))
-            Button(L("已删掉", "Removed"), action: onRemoved)
-                .buttonStyle(.tf(.secondary, size: .small))
+                Button(L("已删掉", "Removed"), action: onRemoved)
+                    .buttonStyle(.tf(.secondary, size: .small))
+            }
+            .padding(.top, 2)
         }
-        .padding(.top, 2)
         if removalFailed {
             Text(L("没删成，请手动删", "Didn't work. Remove it by hand."))
                 .font(.system(size: 11))
@@ -233,6 +252,7 @@ struct AccessibilityGrantGuideView: View {
         Task {
             removalFailed = !(await onRemoveForMe())
             isRemoving = false
+            isConfirmingRemoval = false
         }
     }
 
@@ -313,7 +333,7 @@ final class AccessibilityGrantGuideController {
 
     func show(
         hasStaleEntry: Bool,
-        removeOldEntry: @escaping () async -> Bool,
+        removeOldEntry: @escaping () async -> Bool = { false },
         onGranted: @escaping () -> Void,
         onDismissed: @escaping () -> Void,
         onOldEntryRemoved: @escaping () -> Void
@@ -341,10 +361,8 @@ final class AccessibilityGrantGuideController {
             onReopenSettings: { PermissionManager.openAccessibilitySettings() },
             onStartRemoval: { state.progress = AccessibilityGrantProgress(removesOldEntry: true) },
             onRemoved: { state.progress.finishRemoval() },
-            onRemoveForMe: { [weak self] in
+            onRemoveForMe: {
                 guard await removeOldEntry() else { return false }
-                // Resetting also takes the app off "Recently Requested".
-                self?.lastRequestAt = .distantPast
                 state.progress.finishRemoval()
                 return true
             },

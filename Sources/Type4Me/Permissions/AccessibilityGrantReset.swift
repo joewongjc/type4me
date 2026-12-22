@@ -8,8 +8,9 @@ enum AccessibilityGrantReset {
     /// later; older versions do not know it.
     private static let services = ["Accessibility", "AccessibilityPerTarget"]
 
-    /// Returns whether the entry is gone. Does nothing while access works, so
-    /// it can never take away a grant that is in use.
+    /// Returns whether the entry is gone. Does nothing while this copy has
+    /// access. macOS keeps one entry per bundle ID, so a differently signed copy
+    /// can still depend on it; the guide says so before asking to confirm.
     static func removeOwnEntry() async -> Bool {
         guard !PermissionManager.hasAccessibilityPermission,
               let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty
