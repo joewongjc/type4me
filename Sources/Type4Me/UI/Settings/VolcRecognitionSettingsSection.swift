@@ -87,8 +87,8 @@ struct VolcRecognitionSettingsSection: View, SettingsCardHelpers {
             )
         case .fast:
             return L(
-                "不发送 end_window_size，由服务端按约 800 ms 静音判停。松手后最多等 3000 ms，超时直接使用当前文本。评测中位数约 520 ms，停顿处出现句号的情况多于「准确」。",
-                "end_window_size not sent, so the server ends sentences after about 800 ms of silence. Waits up to 3000 ms after release, then uses the current text. Benchmark median about 520 ms, with more full stops at pauses than Accurate."
+                "不发送 end_window_size，由服务端按约 800 ms 静音判停。收到最终结果就立即出字，最多等 7000 ms，超时直接使用当前文本。评测中位数约 520 ms，停顿处出现句号的情况多于「准确」。",
+                "end_window_size not sent, so the server ends sentences after about 800 ms of silence. Finishes as soon as the final result arrives, waiting up to 7000 ms before using the current text. Benchmark median about 520 ms, with more full stops at pauses than Accurate."
             )
         case .custom:
             return L("使用下方参数。", "Uses the parameters below.")

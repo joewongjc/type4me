@@ -632,6 +632,8 @@ actor RecognitionSession {
     /// Keep evidence of speech even if a provider later clears its partial text.
     /// Audio levels alone cannot distinguish speech from background noise.
     private var hasReceivedASRText = false
+    /// The server closed the stream during recording, which triggered the stop.
+    private var serverEndedStream = false
     private var eventConsumptionTask: Task<Void, Never>?
     private var maxDurationTask: Task<Void, Never>?
     private var asrCleanupTask: Task<Void, Never>?
@@ -1116,6 +1118,7 @@ actor RecognitionSession {
         let myGeneration = sessionGeneration
         state = .starting
         hasReceivedASRText = false
+        serverEndedStream = false
 
         let frontmostApplication = NSWorkspace.shared.frontmostApplication
         let isSelf = frontmostApplication?.bundleIdentifier == Bundle.main.bundleIdentifier
@@ -2081,8 +2084,14 @@ actor RecognitionSession {
                 asrTeardownClean = false
             }
 
+            // The wait ends as soon as the final arrives, so a long limit costs
+            // nothing on a healthy network. Keep it short when no complete final
+            // can come: audio was left unsent, or the server already hung up.
+            let finalWaitMs = audioUploadDrained && !serverEndedStream
+                ? tuning.finalWaitMs
+                : min(tuning.finalWaitMs, VolcTuningSettings.hopelessFinalWaitMs)
             let finalArrived = providerIsStreaming
-                ? await awaitFinalTranscript(timeout: .milliseconds(tuning.finalWaitMs)) != nil
+                ? await awaitFinalTranscript(timeout: .milliseconds(finalWaitMs)) != nil
                 : false
             let commitWithoutFinal = providerIsStreaming && !finalArrived && tuning.commitOnFinalTimeout
             if finalArrived || commitWithoutFinal {
@@ -2092,7 +2101,7 @@ actor RecognitionSession {
                 DebugFileLogger.log(
                     finalArrived
                         ? "stop: isFinal received +\(ContinuousClock.now - stopT0)"
-                        : "stop: isFinal timeout after \(tuning.finalWaitMs)ms, committing current text +\(ContinuousClock.now - stopT0)"
+                        : "stop: isFinal timeout after \(finalWaitMs)ms, committing current text +\(ContinuousClock.now - stopT0)"
                 )
                 var evtTask = eventConsumptionTask
                 if commitWithoutFinal {
@@ -3284,6 +3293,7 @@ actor RecognitionSession {
                 } else if activeProvider != .grok {
                     NSLog("[Session] Server closed ASR while recording, initiating stop")
                     DebugFileLogger.log("server-initiated stop from recording state")
+                    serverEndedStream = true
                     Task {
                         await self.stopRecording()
                     }

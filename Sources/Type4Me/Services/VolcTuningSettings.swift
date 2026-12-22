@@ -58,9 +58,10 @@ struct VolcTuningSettings: Codable, Sendable, Equatable {
     /// pause stays inside one sentence and is punctuated as a whole.
     static let accurate = VolcTuningSettings()
 
-    /// Lets the server close sentences after its default 0.8 s of silence and
-    /// commits the current text if the final result is slow, for a faster
-    /// release at the cost of extra full stops at pauses.
+    /// Lets the server close sentences after its default 0.8 s of silence, for a
+    /// faster release at the cost of extra full stops at pauses. Stop returns as
+    /// soon as the final result arrives; the 7 s limit (same total as accurate)
+    /// only matters on slow networks, where 3 s used to drop the tail (#428).
     static let fast: VolcTuningSettings = {
         var settings = VolcTuningSettings()
         settings.sendEndWindowSize = false
@@ -70,7 +71,7 @@ struct VolcTuningSettings: Codable, Sendable, Equatable {
         settings.sendVadSegmentDuration = true
         settings.vadSegmentDurationMs = 6000
         settings.contextHistoryLength = 50
-        settings.finalWaitMs = 3000
+        settings.finalWaitMs = 7000
         settings.commitOnFinalTimeout = true
         return settings
     }()
@@ -84,7 +85,9 @@ struct VolcTuningSettings: Codable, Sendable, Equatable {
     static let vadSegmentRange = 200...6000
     static let accelerateScoreRange = 0...20
     static let contextHistoryRange = 0...50
-    static let finalWaitRange = 0...5000
+    static let finalWaitRange = 0...7000
+    /// Final wait cap for stops whose final result cannot be complete any more.
+    static let hopelessFinalWaitMs = 3000
     static let shortRecordingWaitRange = 0...3000
     static let audioChunkOptions = [40, 60, 100, 160, 200]
 

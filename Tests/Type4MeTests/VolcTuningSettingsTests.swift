@@ -133,7 +133,7 @@ final class VolcTuningSettingsTests: XCTestCase {
         XCTAssertNil(request["force_to_speech_time"])
         XCTAssertEqual(request["enable_nonstream"] as? Bool, true)
         XCTAssertTrue(VolcTuningSettings.fast.cjkAwareJoin)
-        XCTAssertEqual(VolcTuningSettings.fast.finalWaitMs, 3000)
+        XCTAssertEqual(VolcTuningSettings.fast.finalWaitMs, 7000)
         XCTAssertTrue(VolcTuningSettings.fast.commitOnFinalTimeout)
     }
 
