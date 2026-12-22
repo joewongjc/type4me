@@ -4,6 +4,72 @@ import os
 import Type4MeIntelliSenseCore
 import Type4MeReviseCore
 
+/// Disconnects a whole-recording retry that has nothing more to wait for.
+private final class RetryWatchdog: Sendable {
+    struct Progress {
+        var hasFinal = false
+        fileprivate var endRequested = false
+        fileprivate var allSent = false
+        fileprivate var gaveUp = false
+        fileprivate var timer: Task<Void, Never>?
+    }
+
+    private let client: any SpeechRecognizer
+    /// Without news for this long after a final, the text is complete. Counts
+    /// only once all audio is out: a pause during the upload says nothing.
+    private let quietLimit: Duration
+    /// Without news for this long before that, the retry has failed.
+    private let noAnswerLimit: Duration?
+    private let progress = OSAllocatedUnfairLock(uncheckedState: Progress())
+
+    init(client: any SpeechRecognizer, quietLimit: Duration, noAnswerLimit: Duration?) {
+        self.client = client
+        self.quietLimit = quietLimit
+        self.noAnswerLimit = noAnswerLimit
+    }
+
+    var endRequested: Bool { progress.withLock { $0.endRequested } }
+    var gaveUp: Bool { progress.withLock { $0.gaveUp } }
+
+    func requestEnd() { progress.withLock { $0.endRequested = true } }
+
+    /// Sending is not news from the server, so a running no-answer limit stays.
+    func allAudioSent() {
+        progress.withLock { state in
+            state.allSent = true
+            if state.hasFinal { startTimer(&state) }
+        }
+    }
+
+    /// The server sent something.
+    func restart(_ update: @Sendable (inout Progress) -> Void = { _ in }) {
+        progress.withLock { state in
+            update(&state)
+            startTimer(&state)
+        }
+    }
+
+    func stop() { progress.withLock { $0.timer?.cancel() } }
+
+    private func startTimer(_ state: inout Progress) {
+        state.timer?.cancel()
+        let isComplete = state.hasFinal && state.allSent
+        guard let limit = isComplete ? quietLimit : noAnswerLimit else { return }
+        state.timer = Task { [self] in
+            // The default tolerance made 30 s about 32 s.
+            try? await Task.sleep(for: limit, tolerance: .milliseconds(100))
+            let expired = progress.withLock { state in
+                guard !Task.isCancelled else { return false }
+                if !isComplete { state.gaveUp = true }
+                return true
+            }
+            guard expired else { return }
+            if !isComplete { DebugFileLogger.log("batch fallback: no answer for \(limit), giving up") }
+            await client.disconnect()
+        }
+    }
+}
+
 /// Thread-safe flag for the detached sender to signal upload failure.
 private final class UploadFailureFlag: Sendable {
     private let _value = OSAllocatedUnfairLock(initialState: false)
@@ -4212,11 +4278,8 @@ actor RecognitionSession {
         // Other providers: fresh streaming connection, audio sent without pacing
         let resultTask = Task.detached { () -> String? in
             guard let client = ASRProviderRegistry.createClient(for: provider, config: config) else { return nil }
-            // Volcano sends text while it receives audio. Other services may
-            // stay silent until the end, so silence says nothing there.
             return await Self.recognizeWholeRecording(
-                audio, client: client, config: config,
-                noAnswerLimit: provider == .volcano ? .seconds(30) : nil
+                audio, client: client, config: config, noAnswerLimit: Self.retryNoAnswerLimit(for: provider)
             )
         }
         // Hard timeout via withCheckedContinuation (same pattern as withTimeout).
@@ -4240,6 +4303,12 @@ actor RecognitionSession {
         }
     }
 
+    /// Volcano sends text while it receives audio. Other services may stay
+    /// silent until the end, so silence says nothing there.
+    static func retryNoAnswerLimit(for provider: ASRProvider) -> Duration? {
+        provider == .volcano ? .seconds(30) : nil
+    }
+
     /// Sends a finished recording through a fresh streaming client. Returns nil
     /// unless the client delivered the complete text.
     static func recognizeWholeRecording(
@@ -4247,26 +4316,67 @@ actor RecognitionSession {
         client: any SpeechRecognizer,
         config: any ASRProviderConfig,
         quietLimit: Duration = .seconds(5),
-        noAnswerLimit: Duration? = nil
+        noAnswerLimit: Duration?
     ) async -> String? {
+        let watchdog = RetryWatchdog(client: client, quietLimit: quietLimit, noAnswerLimit: noAnswerLimit)
+        defer { watchdog.stop() }
         var result: String?
-        var quietTimer: Task<Void, Never>?
-        let gaveUp = OSAllocatedUnfairLock(initialState: false)
-        func giveUpWithoutAnswer() {
-            guard let noAnswerLimit else { return }
-            quietTimer = Task {
-                // The default tolerance made 30 s about 32 s.
-                try? await Task.sleep(for: noAnswerLimit, tolerance: .milliseconds(100))
-                guard !Task.isCancelled else { return }
-                DebugFileLogger.log("batch fallback: no answer for \(noAnswerLimit), giving up")
-                gaveUp.withLock { $0 = true }
-                await client.disconnect()
-            }
-        }
-        defer { quietTimer?.cancel() }
         do {
-            giveUpWithoutAnswer()
+            watchdog.restart()
             try await client.connect(config: config, options: ASRRequestOptions(enablePunc: true))
+            let events = await client.events
+            // Text is read while the audio is still going out: on a slow link a
+            // long recording takes longer to send than the server may stay quiet.
+            async let sending: Void = sendWholeRecording(audio, to: client, watchdog: watchdog)
+
+            var latestText = ""
+            var failed = false
+            events: for await event in events {
+                switch event {
+                case .transcript(let transcript):
+                    let text = transcript.authoritativeText.isEmpty
+                        ? transcript.composedText : transcript.authoritativeText
+                    if !text.isEmpty { latestText = text }
+                    // Bailian, Baidu, Deepgram and AssemblyAI mark every
+                    // sentence as final, so the first one is not the whole
+                    // recording. Read on until the stream completes or the
+                    // watchdog finds that nothing more is coming.
+                    if transcript.isFinal { result = text }
+                    watchdog.restart { $0.hasFinal = $0.hasFinal || transcript.isFinal }
+                case .error(let error):
+                    DebugFileLogger.log("batch fallback error: \(error)")
+                    failed = true
+                    break events
+                case .completed:
+                    break events
+                default:
+                    continue
+                }
+            }
+            // A stream that ended before the end packet went out misses the rest.
+            if failed || Task.isCancelled || !watchdog.endRequested {
+                result = nil
+                // Also releases a send that is stuck on a dead connection.
+                await client.disconnect()
+            } else {
+                try await sending
+                // Without a final marker the text is only complete when the client
+                // says that a stream ending without an error means so.
+                if result == nil, client.finishesWithoutFinalTranscript { result = latestText }
+                if watchdog.gaveUp { result = nil }
+            }
+        } catch {
+            DebugFileLogger.log("batch fallback error: \(error)")
+            result = nil
+        }
+        await client.disconnect()
+        return result?.isEmpty == false ? result : nil
+    }
+
+    private static func sendWholeRecording(
+        _ audio: Data, to client: any SpeechRecognizer, watchdog: RetryWatchdog
+    ) async throws {
+        do {
             // Packets of the size used while recording. On a slow link one packet
             // with everything takes longer than Volcano waits for the next one
             // (about 8 s, error 45000081).
@@ -4275,48 +4385,15 @@ actor RecognitionSession {
                 try Task.checkCancellation()
                 try await client.sendAudio(Data(audio.dropFirst(offset).prefix(packetSize)))
             }
+            try Task.checkCancellation()
+            watchdog.requestEnd()
             try await client.endAudio()
-
-            var latestText = ""
-            events: for await event in await client.events {
-                switch event {
-                case .transcript(let transcript):
-                    let text = transcript.authoritativeText.isEmpty
-                        ? transcript.composedText : transcript.authoritativeText
-                    if !text.isEmpty { latestText = text }
-                    quietTimer?.cancel()
-                    if transcript.isFinal { result = text }
-                    if result != nil {
-                        // Bailian, Baidu, Deepgram and AssemblyAI mark every
-                        // sentence as final, so the first one is not the whole
-                        // recording. Read on until the stream completes; if it
-                        // stays quiet instead, disconnecting ends the loop.
-                        quietTimer = Task {
-                            try? await Task.sleep(for: quietLimit)
-                            if !Task.isCancelled { await client.disconnect() }
-                        }
-                    } else {
-                        giveUpWithoutAnswer()
-                    }
-                case .error(let error):
-                    DebugFileLogger.log("batch fallback error: \(error)")
-                    latestText = ""
-                    result = nil
-                    break events
-                case .completed:
-                    break events
-                default:
-                    continue
-                }
-            }
-            // Without a final marker the text is only complete when the client
-            // says that a stream ending without an error means so.
-            if result == nil, client.finishesWithoutFinalTranscript, !gaveUp.withLock({ $0 }) { result = latestText }
+            watchdog.allAudioSent()
         } catch {
-            DebugFileLogger.log("batch fallback error: \(error)")
+            // Ends the event stream, which the caller is reading.
+            await client.disconnect()
+            throw error
         }
-        await client.disconnect()
-        return result?.isEmpty == false ? result : nil
     }
 
     // MARK: - Force Reset
