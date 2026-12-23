@@ -39,6 +39,9 @@ protocol SyncSource: Sendable {
     /// leaves it as it is.
     func joining(kept: Data, other: Data, id: String) -> Data?
 
+    /// Whether a record only says that nothing has been chosen.
+    func isUnset(_ data: Data) -> Bool
+
     func load(full: Bool) async throws -> SyncLoad
     func loadItems(_ ids: Set<String>) async throws -> [String: Data]
     /// Records that cannot be applied are skipped, not thrown, so that one bad
@@ -52,6 +55,7 @@ extension SyncSource {
     var isSecret: Bool { false }
     var mergesOnJoin: Bool { false }
     func joining(kept: Data, other: Data, id: String) -> Data? { nil }
+    func isUnset(_ data: Data) -> Bool { false }
     func didSync(_ load: SyncLoad) async {}
     func loadItems(_ ids: Set<String>) async throws -> [String: Data] {
         try await load(full: true).items.filter { ids.contains($0.key) }
