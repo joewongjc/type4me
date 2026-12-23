@@ -1191,6 +1191,143 @@ final class RecordingCancellationTests: XCTestCase {
         XCTAssertEqual(texts.count, 1)
     }
 
+    // MARK: - The shortcut after Escape
+
+    /// Pressed again 0.37 seconds after Escape, the shortcut requests a recording,
+    /// which starts as soon as the cancelled one is finished. What the cancelled
+    /// one still reports changes neither the bar nor the shortcut.
+    @MainActor
+    func testShortcutRecordsAgainWhileACancelledRecordingIsFinished() async throws {
+        let cases = ClipboardOutputPolicy.allCases.flatMap { policy in
+            [ProcessingMode.HotkeyStyle.toggle, .hold].map { (policy, $0) }
+        }
+        try await inParallel(cases) { @MainActor policy, style in
+            let message = "\(policy) \(style)"
+            let session = try await self.makeSession(
+                client: FinishingASRStub(), retryCount: OSAllocatedUnfairLock(initialState: 0), provider: .volcano,
+                policy: policy, audioEngine: MockAudioCaptureEngine()
+            )
+            let shortcut = ShortcutStub(session: session, style: style)
+            await shortcut.bar.follow(session)
+            shortcut.showRecording()
+            try shortcut.pressEscape()
+            try await Task.sleep(for: .milliseconds(100))
+            if style == .hold { try shortcut.release() }
+            // Volcano reports this when it sends the whole recording again.
+            await session.ingestASREventForTesting(.processingResult(text: "text so far"))
+            try await Task.sleep(for: .milliseconds(270))
+
+            await session.setInjectedASRClientForTesting(FinishingASRStub())
+            try shortcut.press()
+            XCTAssertEqual(shortcut.requests, 1, message)
+            XCTAssertEqual(shortcut.bar.app.barPhase, .preparing, message)
+
+            await shortcut.requestTask?.value
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertTrue(shortcut.bar.ignored.contains { if case .completed = $0 { true } else { false } }, message)
+            XCTAssertEqual(shortcut.bar.app.barPhase, .recording, message)
+            let state = await session.state
+            XCTAssertEqual(state, .recording, message)
+
+            if style == .hold { try shortcut.release() } else { try shortcut.press() }
+            XCTAssertEqual(shortcut.stops, 1, message)
+            XCTAssertEqual(shortcut.requests, 1, message)
+            await session.cancelRecording()
+        }
+    }
+
+    /// Escape before the session has started to record.
+    @MainActor
+    func testShortcutRecordsAgainAfterEscapeRightAfterThePress() async throws {
+        for style in [ProcessingMode.HotkeyStyle.toggle, .hold] {
+            for delay in [0, 22, 60] {
+                let message = "\(style) \(delay) ms"
+                let session = RecognitionSession(audioEngine: MockAudioCaptureEngine())
+                await session.setInjectedASRClientForTesting(FinishingASRStub())
+                let shortcut = ShortcutStub(session: session, style: style)
+                await shortcut.bar.follow(session)
+                try shortcut.press()
+                if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
+                try shortcut.pressEscape()
+                try shortcut.release()
+                try await Task.sleep(for: .milliseconds(400))
+                XCTAssertEqual(shortcut.bar.app.barPhase, .hidden, message)
+
+                await session.setInjectedASRClientForTesting(FinishingASRStub())
+                try shortcut.press()
+                XCTAssertEqual(shortcut.requests, 2, message)
+                await shortcut.requestTask?.value
+                try await Task.sleep(for: .milliseconds(100))
+                XCTAssertEqual(shortcut.bar.app.barPhase, .recording, message)
+                XCTAssertEqual(shortcut.stops, 0, message)
+                await session.cancelRecording()
+            }
+        }
+    }
+
+    /// The bar still shows the cancelled recording with this policy. If it takes
+    /// too long, the bar says why nothing is recorded, and its text is kept.
+    @MainActor
+    func testShortcutSaysThatACancelledRecordingIsStillBeingFinished() async throws {
+        let session = try await makeSession(
+            client: FinishingASRStub(finalText: "uploaded speech", endAudioTime: .milliseconds(6500)),
+            retryCount: OSAllocatedUnfairLock(initialState: 0), recognitionMode: .batch,
+            policy: .cancelProcessed, audioEngine: MockAudioCaptureEngine()
+        )
+        let shortcut = ShortcutStub(session: session, style: .toggle)
+        await shortcut.bar.follow(session)
+        shortcut.showRecording()
+        try shortcut.pressEscape()
+        try await Task.sleep(for: .milliseconds(370))
+        XCTAssertEqual(shortcut.bar.app.barPhase, .processing)
+
+        try shortcut.press()
+        await shortcut.requestTask?.value
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(shortcut.bar.app.barPhase, .error)
+
+        let ready = await session.awaitIdle()
+        XCTAssertTrue(ready)
+        let text = await session.stoppedTextForTesting()
+        XCTAssertEqual(text, "uploaded speech")
+        await session.setInjectedASRClientForTesting(FinishingASRStub())
+        try shortcut.press()
+        await shortcut.requestTask?.value
+        XCTAssertEqual(shortcut.requests, 2)
+        let state = await session.state
+        XCTAssertEqual(state, .recording)
+        await session.cancelRecording()
+    }
+
+    /// Without Escape, or if it did not cancel anything, the bar stays taken.
+    @MainActor
+    func testOnlyACancelledDictationGivesUpTheBar() async throws {
+        let app = AppState()
+        app.startRecording()
+        app.markRecordingReady()
+        XCTAssertFalse(app.canRequestRecording)
+        app.stopRecording()
+        XCTAssertEqual(app.barPhase, .processing)
+        XCTAssertFalse(app.canRequestRecording)
+
+        for (mode, isFree) in [(ProcessingMode.selectionAsk, false), (.direct, true), (.direct, true)] {
+            let session = try await makeSession(
+                client: FinishingASRStub(), retryCount: OSAllocatedUnfairLock(initialState: 0)
+            )
+            await session.setPurposeForTesting(.input(mode), mode: mode)
+            app.currentMode = mode
+            app.startRecording()
+            app.markRecordingReady()
+            XCTAssertFalse(app.outputWasCancelled, "Only counts for the recording it was pressed in")
+            Task { await app.cancelOutput(of: session) }
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertEqual(app.barPhase, .processing)
+            XCTAssertEqual(app.canRequestRecording, isFree, mode.name)
+        }
+        app.startReviseRecording()
+        XCTAssertFalse(app.outputWasCancelled)
+    }
+
     private func inParallel<Item>(
         _ items: [Item], _ body: @escaping @Sendable (Item) async throws -> Void
     ) async throws {
@@ -1273,6 +1410,8 @@ private final class BarStub {
     let app = AppState()
     private let ask: AskAnythingCoordinator?
     private(set) var ignored: [RecognitionEvent] = []
+    /// Kept up to date like in the app, if set.
+    var hotkeys: HotkeyManager?
     /// How commands ended.
     private(set) var outcomes: [String] = []
     func forgetOutcomes() { outcomes = [] }
@@ -1288,8 +1427,21 @@ private final class BarStub {
     private func handle(_ event: RecognitionEvent) {
         guard app.accepts(event) else {
             ignored.append(event)
+            hotkeys?.isProcessing = false
             return
         }
+        show(event)
+        switch event {
+        case .startBlocked: hotkeys?.resetActiveState()
+        case .processingResult: hotkeys?.isProcessing = !app.outputWasCancelled
+        case .completed, .finalized, .error:
+            hotkeys?.isProcessing = false
+            if app.barPhase != .preparing, app.barPhase != .recording { hotkeys?.resetActiveState() }
+        default: break
+        }
+    }
+
+    private func show(_ event: RecognitionEvent) {
         switch event {
         case .sessionReady(let generation): app.markRecordingReady(generation: generation)
         case .startBlocked: if app.showStartBlocked() { ask?.recordingDidEnd(.cancel) }
@@ -1318,6 +1470,86 @@ private final class BarStub {
             app.cancel()
         default: break
         }
+    }
+}
+
+/// F18 as the only shortcut, wired to the bar and the session like in `Type4MeApp`.
+@MainActor
+private final class ShortcutStub {
+    let bar = BarStub()
+    private let session: RecognitionSession
+    private let hotkeys = HotkeyManager()
+    private var gate = RecordingStartGate()
+    private var showsPreparedRecording = false
+    private(set) var requests = 0
+    private(set) var stops = 0
+    private(set) var requestTask: Task<Void, Never>?
+
+    init(session: RecognitionSession, style: ProcessingMode.HotkeyStyle) {
+        self.session = session
+        bar.app.currentMode = .direct
+        bar.hotkeys = hotkeys
+        hotkeys.registerBindings([ModeBinding(
+            bindingId: UUID(), modeId: ProcessingMode.directId, keyCode: 79, modifiers: [], style: style,
+            onStart: { [weak self] in MainActor.assumeIsolated { self?.start() } },
+            onStop: { [weak self] in MainActor.assumeIsolated { self?.stop() } }
+        )])
+        hotkeys.onESCAbort = { [weak self] in MainActor.assumeIsolated { self?.cancel() ?? false } }
+    }
+
+    /// The first press, for a session that is already recording.
+    func showRecording() {
+        showsPreparedRecording = true
+        try? press()
+        showsPreparedRecording = false
+    }
+
+    func press() throws { try send(79, down: true) }
+    func release() throws { try send(79, down: false) }
+    func pressEscape() throws { try send(53, down: true) }
+
+    private func send(_ key: CGKeyCode, down: Bool) throws {
+        let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: down))
+        event.flags = []
+        _ = hotkeys.handleKeyboardEvent(type: down ? .keyDown : .keyUp, event: event)
+    }
+
+    private func start() {
+        if showsPreparedRecording {
+            bar.app.startRecording()
+            bar.app.markRecordingReady()
+            return
+        }
+        guard bar.app.canRequestRecording else { return hotkeys.resetActiveState() }
+        requests += 1
+        let token = gate.begin()
+        bar.app.startRecording()
+        let requestID = bar.app.recordingRequestID
+        requestTask = Task {
+            _ = await session.awaitIdle()
+            guard gate.allowsStart(token: token) else { return }
+            await session.startRecording(mode: .direct, requestID: requestID)
+        }
+    }
+
+    private func stop() {
+        stops += 1
+        bar.app.stopRecording()
+        Task { await session.stopRecording() }
+    }
+
+    private func cancel() -> Bool {
+        switch bar.app.barPhase {
+        case .preparing:
+            gate.invalidate()
+            bar.app.stopRecording()
+            Task { await session.cancelRecording() }
+        case .recording, .processing:
+            Task { await bar.app.cancelOutput(of: session) }
+        default:
+            return false
+        }
+        return true
     }
 }
 

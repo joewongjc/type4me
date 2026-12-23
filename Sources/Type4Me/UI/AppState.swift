@@ -1654,11 +1654,26 @@ final class AppState {
         }
     }
 
+    /// The user cancelled the dictation that is still being finished, so it no
+    /// longer keeps a new recording waiting for the bar.
+    @ObservationIgnored private(set) var outputWasCancelled = false
+
+    /// Whether the bar is free for another recording. The session may still be
+    /// finishing the previous one; the new one then waits for it.
+    var canRequestRecording: Bool {
+        switch barPhase {
+        case .hidden, .done, .error: true
+        case .processing: outputWasCancelled
+        case .preparing, .recording, .finishing, .recovering: false
+        }
+    }
+
     // MARK: Actions
 
     func startRecording(showsPanel: Bool = true) {
         captureRecordingMetadata()
         recordingRequestID += 1
+        outputWasCancelled = false
         activityKind = .standard
         latestReviseUndoTicketID = nil
         awaitsSuppressedCancellationFinalization = false
@@ -1684,6 +1699,7 @@ final class AppState {
     func startReviseRecording() {
         captureRecordingMetadata()
         recordingRequestID += 1
+        outputWasCancelled = false
         activityKind = .revise
         latestReviseUndoTicketID = nil
         awaitsSuppressedCancellationFinalization = false
@@ -1792,7 +1808,14 @@ final class AppState {
 
     /// Escape, or the bar's cancel button, while recording or processing.
     func cancelOutput(of session: RecognitionSession) async {
+        let requestID = recordingRequestID
         let closesBar = await session.abortInjection()
+        // A question is still asked, and a command that is being carried out is
+        // still reported.
+        if recordingRequestID == requestID {
+            outputWasCancelled = closesBar
+                || (activityKind == .standard && currentMode.supportsOutputFormatting)
+        }
         stopRecording(suppressProcessingUI: closesBar)
         await session.stopRecording()
     }

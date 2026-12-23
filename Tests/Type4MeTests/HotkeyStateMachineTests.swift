@@ -366,6 +366,115 @@ final class HotkeyStateMachineTests: XCTestCase {
         }
     }
 
+    // MARK: - After Escape
+
+    private func send(
+        _ type: CGEventType, _ key: CGKeyCode, _ flags: CGEventFlags = [], repeats: Bool = false,
+        to manager: HotkeyManager
+    ) throws -> Bool {
+        let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: type != .keyUp))
+        event.flags = flags
+        event.setIntegerValueField(.keyboardEventAutorepeat, value: repeats ? 1 : 0)
+        return manager.handleKeyboardEvent(type: type, event: event) != nil
+    }
+
+    /// The app may take seconds to finish a cancelled recording. The next press
+    /// asks for a new recording all the same.
+    func testToggleShortcutStartsAgainAfterEscape() throws {
+        for wasProcessing in [false, true] {
+            let manager = makeManager()
+            let counters = BindingCounters()
+            let binding = makeToggleBinding(keyCode: 79, counters: counters)
+            manager.registerBindings([binding])
+            manager.onESCAbort = { true }
+
+            XCTAssertFalse(try send(.keyDown, 79, to: manager))
+            // Escape right after the press, with the key still down.
+            manager.isProcessing = wasProcessing
+            XCTAssertFalse(try send(.keyDown, 53, to: manager))
+            XCTAssertFalse(try send(.keyUp, 79, to: manager))
+            XCTAssertFalse(manager.isActiveRecordingBinding(binding.bindingId))
+
+            XCTAssertFalse(try send(.keyDown, 79, to: manager))
+            XCTAssertFalse(try send(.keyUp, 79, to: manager))
+            XCTAssertEqual(counters.startCount, 2)
+            XCTAssertEqual(counters.stopCount, 0)
+
+            XCTAssertFalse(try send(.keyDown, 79, to: manager))
+            XCTAssertEqual(counters.stopCount, 1, "The new recording is stopped as usual")
+        }
+    }
+
+    func testHoldShortcutAfterEscape() throws {
+        for releaseAllKeys in [false, true] {
+            let manager = makeManager()
+            let counters = BindingCounters()
+            let binding = ModeBinding(
+                bindingId: UUID(), modeId: UUID(), keyCode: 49, modifiers: .maskAlternate,
+                style: .hold, releaseAllKeys: releaseAllKeys,
+                onStart: { counters.recordStart() }, onStop: { counters.recordStop() },
+                onAbort: { counters.recordAbort() }
+            )
+            manager.registerBindings([binding])
+            manager.onESCAbort = { true }
+
+            _ = try send(.flagsChanged, 58, .maskAlternate, to: manager)
+            XCTAssertFalse(try send(.keyDown, 49, .maskAlternate, to: manager))
+            XCTAssertFalse(try send(.keyDown, 53, .maskAlternate, to: manager))
+            XCTAssertFalse(manager.hasPendingSafetyTimer(for: binding.bindingId))
+
+            // Still held: neither a repeat nor the release does anything, and
+            // no key reaches the app.
+            XCTAssertFalse(try send(.keyDown, 49, .maskAlternate, repeats: true, to: manager))
+            XCTAssertFalse(try send(.keyUp, 49, .maskAlternate, to: manager))
+            _ = try send(.flagsChanged, 58, to: manager)
+            XCTAssertEqual(counters.startCount, 1)
+            XCTAssertEqual(counters.stopCount, 0)
+
+            _ = try send(.flagsChanged, 58, .maskAlternate, to: manager)
+            XCTAssertFalse(try send(.keyDown, 49, .maskAlternate, to: manager))
+            XCTAssertEqual(counters.startCount, 2)
+            XCTAssertFalse(try send(.keyUp, 49, .maskAlternate, to: manager))
+            _ = try send(.flagsChanged, 58, to: manager)
+            XCTAssertEqual(counters.stopCount, 1)
+            XCTAssertEqual(counters.abortCount, 0)
+        }
+    }
+
+    /// Escape while the keys of the shortcut are still down: letting go of them
+    /// one by one passes through the shortcut that is only Control.
+    func testReleasingModifiersAfterEscapeStartsNothing() throws {
+        let manager = makeManager()
+        let chord = BindingCounters()
+        let controlOnly = BindingCounters()
+        manager.registerBindings([
+            makeToggleBinding(keyCode: 49, modifiers: [.maskControl, .maskShift], counters: chord),
+            makeToggleBinding(keyCode: 59, counters: controlOnly),
+        ])
+        manager.onESCAbort = { true }
+        // With the bits a real keyboard sets for the left keys.
+        let control = CGEventFlags(rawValue: CGEventFlags.maskControl.rawValue | 0x1)
+        let shift = CGEventFlags(rawValue: CGEventFlags.maskShift.rawValue | 0x2)
+
+        _ = try send(.flagsChanged, 56, shift, to: manager)
+        _ = try send(.flagsChanged, 59, control.union(shift), to: manager)
+        XCTAssertFalse(try send(.keyDown, 49, control.union(shift), to: manager))
+        XCTAssertFalse(try send(.keyDown, 53, control.union(shift), to: manager))
+        XCTAssertFalse(try send(.keyUp, 49, control.union(shift), to: manager))
+        _ = try send(.flagsChanged, 56, control, to: manager)
+        _ = try send(.flagsChanged, 59, to: manager)
+
+        XCTAssertEqual(chord.startCount, 1)
+        XCTAssertEqual(controlOnly.startCount, 0)
+    }
+
+    /// Escape that the app has no use for goes on to the front app.
+    func testUnusedEscapeIsPassedOn() throws {
+        let manager = makeManager()
+        manager.onESCAbort = { false }
+        XCTAssertTrue(try send(.keyDown, 53, to: manager))
+    }
+
     func testHoldSafetyTimerDoesNotRetainManager() {
         weak var retained: HotkeyManager?
         do {

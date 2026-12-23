@@ -161,6 +161,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let session = RecognitionSession()
     private var selectionAskFollowUpStartGate = SelectionAskFollowUpStartGate()
     private var recordingStartGate = RecordingStartGate()
+    /// The start of a Revise that is still reading the text to change. The bar
+    /// does not show it yet.
+    private var reviseStartToken: Int?
+    private var isPreparingRevise: Bool {
+        reviseStartToken.map(recordingStartGate.allowsStart(token:)) ?? false
+    }
     /// Set when the app is launched/activated by a headless URL recording command,
     /// so the first-run setup wizard is not force-presented over a background
     /// recording the user triggered via Stream Deck / Shortcuts / etc.
@@ -354,7 +360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         appState.processingLabelOverride = label
                     case .processingResult(let text):
                         appState.showProcessingResult(text)
-                        self.hotkeyManager.isProcessing = true
+                        self.hotkeyManager.isProcessing = !appState.outputWasCancelled
                     case .recoveryStarted(let text, let message):
                         appState.showRecovery(text: text, message: message)
                         self.hotkeyManager.isProcessing = false
@@ -796,10 +802,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func requestRecordingStart(mode: ProcessingMode, source: RecordingStartSource) {
         guard !isEditingManualInput else { return }
-        switch appState.barPhase {
-        case .hidden, .done, .error:
-            break
-        case .preparing, .recording, .finishing, .processing, .recovering:
+        guard appState.canRequestRecording else {
             DebugFileLogger.log("\(source.rawValue) record start blocked phase=\(appState.barPhase)")
             return
         }
@@ -857,6 +860,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let startToken = recordingStartGate.begin()
+        reviseStartToken = startToken
         DebugFileLogger.log("\(source.rawValue) revise start")
         Task {
             let prepResult = await ReviseCoordinator.shared.prepareForRecording()
@@ -873,12 +877,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             switch prepResult {
             case .success(let prepared):
                 let requestID = await MainActor.run {
+                    self.reviseStartToken = nil
                     self.appState.startReviseRecording()
                     return self.appState.recordingRequestID
                 }
                 await self.session.startReviseRecording(prepared, requestID: requestID)
             case .failure(let failure):
                 await MainActor.run {
+                    self.reviseStartToken = nil
                     SoundFeedback.playError()
                     self.appState.showReviseError(failure)
                     self.hotkeyManager.resetActiveState()
@@ -1143,7 +1149,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
                 // Block new recording while LLM/injection is still in progress.
                 // The current session must finish (paste + history save) before a new one can start.
-                if phase == .processing {
+                // A cancelled one is waited for instead, like behind a closed bar.
+                if phase == .processing, MainActor.assumeIsolated({ !self.appState.canRequestRecording }) {
                     NSLog("[Type4Me] >>> HOTKEY: onStart blocked – still processing")
                     DebugFileLogger.log("hotkey onStart blocked: still processing")
                     MainActor.assumeIsolated { self.hotkeyManager.resetActiveState() }
@@ -1418,6 +1425,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             let phase = appState.barPhase
+            if self.isPreparingRevise {
+                DebugFileLogger.log("hotkey ESC cancels revise start phase=\(phase)")
+                self.recordingStartGate.invalidate()
+                return true
+            }
             guard phase == .recording || phase == .processing || phase == .preparing else {
                 return false  // Not in an active session, let ESC pass through
             }
@@ -1467,7 +1479,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func startSelectionAskFollowUp(requestContext: SelectionAskRequestContext) -> Bool {
         let phase = appState.barPhase
-        guard phase != .processing else {
+        guard phase != .processing || appState.canRequestRecording else {
             DebugFileLogger.log("selectionAsk follow-up blocked: still processing")
             return false
         }
@@ -2137,7 +2149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// state of a recording that started after the event was emitted.
     private func safeResetHotkeyState() {
         let phase = appState.barPhase
-        if phase == .recording || phase == .preparing {
+        if phase == .recording || phase == .preparing || isPreparingRevise {
             DebugFileLogger.log("safeResetHotkeyState: skipped (barPhase=\(phase))")
             return
         }

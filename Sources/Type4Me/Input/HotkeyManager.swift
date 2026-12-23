@@ -1015,7 +1015,15 @@ final class HotkeyManager: NSObject {
         guard passesEscapeToInputMethod?() != true else { return false }
 
         // URL and menu recordings may have no active hotkey binding.
-        if onESCAbort?() == true { return true }
+        if onESCAbort?() == true {
+            // The recording is over for the user, although the app may still be
+            // finishing it. Otherwise the next press of a toggle shortcut would
+            // only stop it again. Gesture tracking stays as it is: modifiers can
+            // still be held down, and letting go of them is not a new press.
+            clearActiveRecordingState()
+            isProcessing = false
+            return true
+        }
         if activeRecordingBindingId != nil || holdState.values.contains(true) || isProcessing {
             NSLog("[HotkeyManager] ESC abort not handled, resetting stale state")
             isProcessing = false
