@@ -74,11 +74,14 @@ struct ModeStorage {
                 d.description = mode.description
                 d.shortTextExemption = mode.shortTextExemption
                 d.punctuationMode = mode.punctuationMode
-                // If user customized the prompt, keep theirs
                 if !isLegacy {
                     d.name = mode.name
                     d.processingLabel = mode.processingLabel
-                    d.prompt = mode.prompt
+                    // An unedited previous default moves to the current one;
+                    // any customized prompt stays as the user wrote it.
+                    if !ProcessingMode.uneditedFormalWritingPrompts.contains(mode.prompt) {
+                        d.prompt = mode.prompt
+                    }
                 }
                 return d
             }
