@@ -81,9 +81,14 @@ protocol SpeechRecognizer: Sendable {
     func endAudio() async throws
     func disconnect() async
     var events: AsyncStream<RecognitionEvent> { get async }
+    /// True when every recognized sentence arrives marked as final, also while
+    /// audio is still being sent. Only `.completed` means that the text is whole.
+    nonisolated var marksEverySentenceFinal: Bool { get }
 }
 
 extension SpeechRecognizer {
+    nonisolated var marksEverySentenceFinal: Bool { false }
+
     func sendAudioBuffer(_ buffer: AVAudioPCMBuffer) async throws {
         _ = buffer
     }
