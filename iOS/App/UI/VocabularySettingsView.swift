@@ -87,25 +87,37 @@ struct HotwordSettingsView: View {
 private struct HotwordBulkAddView: View {
     @ObservedObject private var store = VocabularyStore.shared
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var text = ""
+    /// Holds the count while the sheet closes, when the words are already
+    /// in the list and would otherwise read as duplicates.
+    @State private var addedCount: Int?
+    @FocusState private var editorFocused: Bool
 
     var body: some View {
-        let newCount = store.newHotwords(in: lines).count
-        Form {
-            Section {
-                // A fixed height keeps the count below in view after a long paste.
-                TextEditor(text: $text)
-                    .frame(height: 220)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .accessibilityLabel(L("热词，每行一个", "Hotwords, one per line"))
-            } header: {
+        let newCount = addedCount ?? store.newHotwords(in: lines).count
+        // In landscape the keyboard leaves room for little but the editor.
+        let showsNotes = !(verticalSizeClass == .compact && editorFocused)
+        VStack(alignment: .leading, spacing: 8) {
+            if showsNotes {
                 Text(L("每行一个热词", "One hotword per line"))
-            } footer: {
-                Text(summary(newCount: newCount))
+                    .font(.footnote.weight(.semibold))
                     .foregroundStyle(T4.secondary)
+                    .padding(.horizontal, 4)
+            }
+            editor
+            if showsNotes {
+                Text(note(newCount: newCount))
+                    .font(.footnote)
+                    .foregroundStyle(T4.secondary)
+                    .padding(.horizontal, 4)
             }
         }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+        .frame(maxWidth: ReadableWidth.page, maxHeight: .infinity, alignment: .top)
+        .frame(maxWidth: .infinity)
+        .background(DottedCanvas())
         .navigationTitle(L("批量添加", "Bulk Add"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -113,12 +125,50 @@ private struct HotwordBulkAddView: View {
                 Button(L("取消", "Cancel")) { dismiss() }
                     .accessibilityLabel(L("取消批量添加", "Cancel bulk add"))
             }
-            ToolbarItem(placement: .confirmationAction) {
-                Button(L("添加", "Add"), action: add)
-                    .disabled(newCount == 0)
-                    .accessibilityLabel(L("添加 \(newCount) 个热词", "Add hotwords: \(newCount)"))
-            }
         }
+        .safeAreaInset(edge: .bottom) {
+            Button(addTitle(newCount: newCount), action: add)
+                .buttonStyle(PrimaryButtonStyle())
+                .contentTransition(.opacity)
+                .disabled(newCount == 0)
+                .opacity(newCount == 0 ? 0.4 : 1)
+                .animation(.easeInOut(duration: 0.15), value: newCount)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 8)
+                .frame(maxWidth: ReadableWidth.page)
+        }
+        .onAppear { editorFocused = true }
+    }
+
+    /// Shrinks with the keyboard up, so the note below it stays in view.
+    private var editor: some View {
+        TextEditor(text: $text)
+            .focused($editorFocused)
+            .scrollContentBackground(.hidden)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .accessibilityLabel(L("热词，每行一个", "Hotwords, one per line"))
+            .overlay(alignment: .topLeading) {
+                if text.isEmpty {
+                    Text(L("粘贴或输入，比如：\nClaude Code\nKubernetes\n多邻国", "Paste or type, e.g.\nClaude Code\nKubernetes\nDuolingo"))
+                        .foregroundStyle(Color(.placeholderText))
+                        // TextEditor's own text insets.
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 8)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .font(.body)
+            .lineSpacing(6)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8)
+            .frame(maxHeight: 320)
+            .t4Card(padding: 0)
+            .overlay {
+                RoundedRectangle(cornerRadius: T4.cornerCard, style: .continuous)
+                    .strokeBorder(T4.ink.opacity(editorFocused ? 0.25 : 0), lineWidth: 1)
+            }
     }
 
     /// Blank lines around the text are dropped, so a trailing newline
@@ -130,18 +180,28 @@ private struct HotwordBulkAddView: View {
         return trimmed.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
     }
 
-    private func summary(newCount: Int) -> String {
-        guard !lines.isEmpty else {
-            return L("粘贴或输入多行文字，新词会加到现有列表里。", "Paste or type multiple lines. New words are added to your existing list.")
-        }
+    private func addTitle(newCount: Int) -> String {
+        guard newCount > 0 else { return L("添加", "Add") }
+        return L("添加 \(newCount) 个热词", newCount == 1 ? "Add 1 Hotword" : "Add \(newCount) Hotwords")
+    }
+
+    /// The button carries the new count; this covers what gets left out.
+    private func note(newCount: Int) -> String {
         let skipped = lines.count - newCount
-        let adding = L("将添加 \(newCount) 个热词", "Hotwords to add: \(newCount)")
-        guard skipped > 0 else { return adding + L("。", ".") }
-        return adding + L("，跳过 \(skipped) 行重复或空行。", ". Duplicate or empty lines skipped: \(skipped).")
+        guard skipped > 0 else {
+            return L("新词会加到现有列表里，重复的会跳过。", "New words are added to your list. Duplicates are skipped.")
+        }
+        guard newCount > 0 else {
+            return L("这些热词都已经在列表里了。", "These hotwords are already in the list.")
+        }
+        return L(
+            "将跳过 \(skipped) 行重复或空行。",
+            skipped == 1 ? "1 duplicate or empty line will be skipped." : "\(skipped) duplicate or empty lines will be skipped."
+        )
     }
 
     private func add() {
-        store.addHotwords(lines)
+        addedCount = store.addHotwords(lines)
         dismiss()
     }
 }
