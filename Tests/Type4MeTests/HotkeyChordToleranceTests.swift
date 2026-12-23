@@ -309,6 +309,114 @@ final class HotkeyChordToleranceTests: XCTestCase {
         XCTAssertTrue(posted.isEmpty)
     }
 
+    func testRecoveryChecksPendingSpaceBeforeCompletingChord() throws {
+        enable()
+        XCTAssertFalse(try passes(.keyDown, space))
+        manager.recoverStuckHolds(currentFlags: [], isKeyDown: { _ in false })
+        XCTAssertFalse(manager.spaceChord.isPending)
+        XCTAssertTrue(try passes(.flagsChanged, fn, .maskSecondaryFn))
+        XCTAssertTrue(try passes(.flagsChanged, fn))
+        XCTAssertEqual(counters.startCount, 0)
+        XCTAssertTrue(posted.isEmpty)
+
+        XCTAssertFalse(try passes(.keyDown, space))
+        manager.recoverStuckHolds(currentFlags: [], isKeyDown: { $0 == self.space })
+        XCTAssertFalse(try passes(.flagsChanged, fn, .maskSecondaryFn))
+        XCTAssertFalse(try passes(.keyUp, space, .maskSecondaryFn))
+        XCTAssertFalse(try passes(.flagsChanged, fn))
+        XCTAssertEqual(counters.startCount, 1)
+    }
+
+    func testRecoveryAfterMissedReverseModifierReleaseAllowsNextShortcut() throws {
+        enable()
+        for wait in [false, true] {
+            for spaceDown in [false, true] {
+                let hold = binding(.maskAlternate, style: .hold, waitForAll: wait)
+                let standalone = binding([], key: fn)
+                manager.registerBindings([hold, standalone])
+                counters.reset()
+                XCTAssertFalse(try passes(.keyDown, space))
+                XCTAssertFalse(try passes(.flagsChanged, option, .maskAlternate))
+                if !spaceDown { XCTAssertFalse(try passes(.keyUp, space, .maskAlternate)) }
+
+                manager.recoverStuckHolds(currentFlags: [], isKeyDown: { spaceDown && $0 == self.space })
+                XCTAssertEqual(counters.stopCount, wait && spaceDown ? 0 : 1)
+                if spaceDown {
+                    XCTAssertFalse(try passes(.keyDown, space, repeating: true))
+                    XCTAssertFalse(try passes(.keyUp, space))
+                }
+                XCTAssertEqual(counters.stopCount, 1)
+                XCTAssertFalse(manager.hasPendingSafetyTimer(for: hold.bindingId))
+                try passes(.flagsChanged, fn, .maskSecondaryFn)
+                try passes(.flagsChanged, fn)
+                XCTAssertTrue(manager.isActiveRecordingBinding(standalone.bindingId))
+                XCTAssertEqual(counters.startCount, 2)
+            }
+        }
+    }
+
+    func testReverseReleaseAllForwardsExposedModifierWhenStopping() throws {
+        enable()
+        let hold = binding(.maskAlternate, style: .hold, waitForAll: true)
+        manager.registerBindings([hold])
+        XCTAssertFalse(try passes(.keyDown, space))
+        XCTAssertFalse(try passes(.flagsChanged, option, .maskAlternate))
+        XCTAssertFalse(try passes(.keyUp, space, .maskAlternate))
+        XCTAssertTrue(try passes(.keyDown, 0, .maskAlternate))
+        XCTAssertTrue(try passes(.keyUp, 0, .maskAlternate))
+        XCTAssertEqual(counters.stopCount, 0)
+        XCTAssertTrue(try passes(.flagsChanged, option))
+        XCTAssertEqual(counters.stopCount, 1)
+        XCTAssertFalse(manager.hasPendingSafetyTimer(for: hold.bindingId))
+        XCTAssertTrue(posted.isEmpty)
+    }
+
+    func testReverseReleaseAllForwardsInitialModifierWhenStopping() throws {
+        enable()
+        let hold = binding([.maskControl, .maskAlternate], style: .hold, waitForAll: true)
+        manager.registerBindings([hold])
+        XCTAssertTrue(try passes(.flagsChanged, control, .maskControl))
+        XCTAssertFalse(try passes(.keyDown, space, .maskControl))
+        XCTAssertFalse(try passes(.flagsChanged, option, [.maskControl, .maskAlternate]))
+        XCTAssertFalse(try passes(.flagsChanged, option, .maskControl))
+        XCTAssertFalse(try passes(.keyUp, space, .maskControl))
+        XCTAssertEqual(counters.stopCount, 0)
+        XCTAssertTrue(try passes(.flagsChanged, control))
+        XCTAssertEqual(counters.stopCount, 1)
+    }
+
+    func testRecoveryOfExposedModifierAfterSpaceUp() throws {
+        enable()
+        let hold = binding(.maskAlternate, style: .hold, waitForAll: true)
+        let standalone = binding([], key: fn)
+        manager.registerBindings([hold, standalone])
+        XCTAssertTrue(try passes(.keyDown, 0))
+        XCTAssertFalse(try passes(.keyDown, space))
+        XCTAssertFalse(try passes(.flagsChanged, option, .maskAlternate))
+        XCTAssertFalse(try passes(.keyUp, space, .maskAlternate))
+        XCTAssertTrue(try passes(.keyUp, 0, .maskAlternate))
+        manager.recoverStuckHolds(currentFlags: [], isKeyDown: { _ in false })
+        XCTAssertEqual(counters.stopCount, 1)
+        try passes(.flagsChanged, fn, .maskSecondaryFn)
+        try passes(.flagsChanged, fn)
+        XCTAssertTrue(manager.isActiveRecordingBinding(standalone.bindingId))
+    }
+
+    func testSuppressionEndsBeforeReverseHoldReleases() throws {
+        enable()
+        let hold = binding(.maskAlternate, style: .hold)
+        manager.registerBindings([hold])
+        XCTAssertFalse(try passes(.keyDown, space))
+        XCTAssertFalse(try passes(.flagsChanged, option, .maskAlternate))
+        manager.isSuppressed = true
+        manager.isSuppressed = false
+        XCTAssertFalse(try passes(.flagsChanged, option))
+        XCTAssertEqual(counters.stopCount, 1)
+        XCTAssertFalse(try passes(.keyDown, space, repeating: true))
+        XCTAssertFalse(try passes(.keyUp, space))
+        XCTAssertFalse(manager.hasPendingSafetyTimer(for: hold.bindingId))
+    }
+
     func testForwardingAnotherKeyExposesModifierSoReleasePassesThrough() throws {
         enable()
         XCTAssertFalse(try passes(.keyDown, space))
