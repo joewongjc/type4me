@@ -227,7 +227,7 @@ actor SyncEngine {
         report.exported = try await exportChanges(loads)
         try writeDeviceInfoIfNeeded()
         if needsReread {
-            // Something went missing here without being deleted. Read the folder
+            // Something is missing here that the folder may still have. Read it
             // again next round to bring it back.
             try state.forgetAllFiles()
         } else if full, report.failedCollections.isEmpty, report.pendingDownloads == 0,
@@ -239,19 +239,32 @@ actor SyncEngine {
 
     // MARK: - Local changes
 
-    /// Returns true when records disappeared without having been deleted.
+    /// Returns true when the folder has to be read again: records disappeared without
+    /// having been deleted, or a value that had to be skipped earlier can be used now.
     private func recordLocalChanges(_ load: SyncLoad, from source: any SyncSource) throws -> Bool {
         let name = source.collection
         let known = try state.records(in: name)
         let isFirst = state.meta(MetaKey.seeded(name)) == nil
         let usesFloor = isFirst && defersToVault(source)
-        var lostRecords = false
+        var needsReread = false
 
         try state.transaction {
             for (id, data) in load.items {
                 let hash = SyncJSON.hash(data)
                 if let entry = known[id], entry.status != .deleted, entry.hash == hash { continue }
-                let stamp = usesFloor ? SyncStamp.floor(device: device) : clock.next(now: now())
+                // A setting added by an update shows up here without a value. That is
+                // not a choice, and must not undo one made on a Mac updated earlier.
+                let isNew = !isFirst && (known[id]?.hash.isEmpty ?? true)
+                // Another Mac's choice came in before this one could store it. Only for
+                // those: after a deletion the folder would be read again every round.
+                if isNew, source.isUnset(data), known[id]?.status == .diverged { needsReread = true }
+                let stamp = if usesFloor {
+                    SyncStamp.floor(device: device)
+                } else if isNew, source.isUnset(data) {
+                    SyncStamp.neverChosen(device: device)
+                } else {
+                    clock.next(now: now())
+                }
                 try state.set(
                     .init(hash: hash, stamp: stamp, status: .live, exported: false), id: id, in: name
                 )
@@ -268,7 +281,7 @@ actor SyncEngine {
                     )
                 } else {
                     try state.remove(id: id, in: name)
-                    lostRecords = true
+                    needsReread = true
                 }
             }
             if isFirst, source.mergesOnJoin, role != .creator {
@@ -279,7 +292,7 @@ actor SyncEngine {
             try state.setMeta(MetaKey.seeded(name), "1")
             try state.setMeta(MetaKey.clock, clock.last?.encoded)
         }
-        return lostRecords
+        return needsReread
     }
 
     private var role: Role {

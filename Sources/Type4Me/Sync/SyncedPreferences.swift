@@ -83,6 +83,11 @@ struct SyncPreferencesSource: SyncSource, @unchecked Sendable {
         return other
     }
 
+    func isUnset(_ data: Data) -> Bool {
+        guard let decoded = Self.decode(data) else { return false }
+        return decoded.value == nil
+    }
+
     func load(full: Bool) async throws -> SyncLoad {
         var items: [String: Data] = [:]
         for key in keys { items[key] = try Self.encode(defaults.object(forKey: key)) }

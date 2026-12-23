@@ -76,7 +76,7 @@ final class SyncEngineTests: XCTestCase {
     private func makeMac(
         _ name: String, role: SyncEngine.Role? = .creator, compactionThreshold: Int = 60,
         appVersion: String = "1", keepingData: Mac? = nil, credentials: Bool = true, hasSecretKey: Bool = true,
-        runsV342: Bool = false
+        newPreferences: Set<String> = [], runsV342: Bool = false
     ) throws -> Mac {
         let directory = root.appendingPathComponent(name)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -101,7 +101,8 @@ final class SyncEngineTests: XCTestCase {
                 excluded: ["app-snippets/registry.json"]
             ),
             SyncPreferencesSource(
-                defaults: defaults, keys: ["tf_startSound", "tf_language", "tf_selectedASRProvider", "tf_pasteLastResultHotkey"],
+                defaults: defaults,
+                keys: newPreferences.union(["tf_startSound", "tf_language", "tf_selectedASRProvider", "tf_pasteLastResultHotkey"]),
                 accepts: { key, value in !(key == "tf_selectedASRProvider" && value as? String == "unavailable") }
             ),
         ]
@@ -750,6 +751,201 @@ final class SyncEngineTests: XCTestCase {
             .compactMap { $0 as? URL }.filter { !$0.hasDirectoryPath }
             .map { String(decoding: try SyncFile.unpack(Data(contentsOf: $0), vaultID: vault.vaultID), as: UTF8.self) }
             .joined()
+    }
+
+    // MARK: - Preferences added by an update
+
+    private static let newPreference = "tf_addedLater"
+
+    /// Version 2 syncs a preference that version 1 does not know.
+    private func updated(_ mac: Mac, to version: String = "2") throws -> Mac {
+        try makeMac(mac.name, appVersion: version, keepingData: mac, newPreferences: [Self.newPreference])
+    }
+
+    /// Two Macs on version 1 that are in sync.
+    private func syncedPair() async throws -> (Mac, Mac) {
+        let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings)
+        try await settle([a, b])
+        return (a, b)
+    }
+
+    private func settle(_ macs: [Mac], rounds: Int = 3) async throws {
+        for _ in 0..<rounds {
+            for mac in macs { try await mac.sync(); time.advance(60) }
+        }
+    }
+
+    private func choose(_ value: String?, on mac: Mac) async throws {
+        mac.defaults.set(value, forKey: Self.newPreference)
+        try await mac.sync(); time.advance(60)
+    }
+
+    private func newPreferenceValues(_ macs: Mac...) -> [String?] {
+        macs.map { $0.defaults.string(forKey: Self.newPreference) }
+    }
+
+    func testANewPreferenceSurvivesTheOtherMacUpdatingLater() async throws {
+        let (oldA, oldB) = try await syncedPair()
+        try await checkChoice(on: oldA, survivesUpdating: oldB)
+    }
+
+    /// The device ID breaks ties between stamps, so the other way round differs.
+    func testANewPreferenceSurvivesTheVaultsCreatorUpdatingLater() async throws {
+        let (oldA, oldB) = try await syncedPair()
+        try await checkChoice(on: oldB, survivesUpdating: oldA)
+    }
+
+    private func checkChoice(on first: Mac, survivesUpdating second: Mac) async throws {
+        let chooser = try updated(first)
+        try await chooser.sync(); time.advance(60)
+        try await choose("3m", on: chooser)
+        try await second.sync(); time.advance(86_400)
+        let other = try updated(second)
+        try await settle([other, chooser])
+        XCTAssertEqual(newPreferenceValues(chooser, other), ["3m", "3m"])
+    }
+
+    /// iCloud can deliver the choice after the other Mac has updated and synced.
+    func testANewPreferenceSurvivesArrivingLate() async throws {
+        let (oldA, oldB) = try await syncedPair()
+        let files = FileManager.default, sent = folder.deviceURL("dev-a")
+        let known = Set(try files.contentsOfDirectory(atPath: sent.path))
+        let a = try updated(oldA)
+        try await choose("3m", on: a)
+        let late = Set(try files.contentsOfDirectory(atPath: sent.path)).subtracting(known)
+        XCTAssertFalse(late.isEmpty)
+        for name in late { try files.moveItem(at: sent.appendingPathComponent(name), to: root.appendingPathComponent(name)) }
+
+        let b = try updated(oldB)
+        try await b.sync(); time.advance(60)
+        for name in late { try files.moveItem(at: root.appendingPathComponent(name), to: sent.appendingPathComponent(name)) }
+        try await settle([b, a])
+        XCTAssertEqual(newPreferenceValues(a, b), ["3m", "3m"])
+    }
+
+    /// A local build can have the version of the app it replaces. The folder is
+    /// not read again then, unless the engine notices what it had to skip.
+    func testANewPreferenceArrivesWhenTheVersionStaysTheSame() async throws {
+        let (oldA, oldB) = try await syncedPair()
+        let a = try updated(oldA, to: "1")
+        try await choose("3m", on: a)
+        try await oldB.sync(); time.advance(60)
+        let b = try updated(oldB, to: "1")
+        try await settle([b, a])
+        XCTAssertEqual(newPreferenceValues(a, b), ["3m", "3m"])
+        try await assertFoldersStayRead([a, b])
+    }
+
+    /// The previous version records a preference it does not know as deleted.
+    func testANewPreferenceDeletedByAnOlderVersionIsNotReadOverAndOver() async throws {
+        let (oldA, oldB) = try await syncedPair()
+        let a = try updated(oldA), attempt = try updated(oldB)
+        try await settle([a, attempt])
+        let back = try makeMac("b", keepingData: attempt)
+        try await back.sync(); time.advance(60)
+        try await settle([a, back])
+        try await assertFoldersStayRead([a, back])
+    }
+
+    private func assertFoldersStayRead(_ macs: [Mac], line: UInt = #line) async throws {
+        for mac in macs {
+            try await mac.sync(); time.advance(60)
+            let unread = try await mac.engine.unreadFiles()
+            XCTAssertTrue(unread.isEmpty, "\(mac.name) reads the folder again", line: line)
+        }
+    }
+
+    func testAChoiceMadeAfterUpdatingWins() async throws {
+        let (oldA, oldB) = try await syncedPair()
+        let a = try updated(oldA)
+        try await a.sync(); time.advance(60)
+        try await choose("3m", on: a)
+        try await oldB.sync(); time.advance(86_400)
+        let b = try updated(oldB)
+        b.defaults.set("6m", forKey: Self.newPreference) // Before its first sync.
+        try await settle([b, a])
+        XCTAssertEqual(newPreferenceValues(a, b), ["6m", "6m"])
+    }
+
+    func testANewPreferenceCanBeUnsetAgain() async throws {
+        let (oldA, oldB) = try await syncedPair()
+        let a = try updated(oldA), b = try updated(oldB)
+        try await settle([a, b])
+        try await choose("3m", on: a)
+        try await settle([b, a])
+        XCTAssertEqual(newPreferenceValues(a, b), ["3m", "3m"])
+        try await choose(nil, on: b)
+        try await settle([a, b])
+        XCTAssertEqual(newPreferenceValues(a, b), [nil, nil])
+    }
+
+    /// "Not set" is part of the settings a Mac takes over or brings along.
+    func testNewPreferencesFollowTheChoiceMadeWhenJoining() async throws {
+        let (oldA, oldB) = try await syncedPair()
+        let a = try updated(oldA), b = try updated(oldB)
+        try await settle([a, b])
+        let c = try makeMac("c", role: .adoptsVaultSettings, appVersion: "2", newPreferences: [Self.newPreference])
+        c.defaults.set("6m", forKey: Self.newPreference)
+        try await settle([c, a, b])
+        XCTAssertEqual(newPreferenceValues(a, b, c), [nil, nil, nil], "takes over the vault's")
+
+        try await choose("3m", on: a)
+        let d = try makeMac("d", role: .keepsOwnSettings, appVersion: "2", newPreferences: [Self.newPreference])
+        try await settle([d, a, b, c])
+        XCTAssertEqual(newPreferenceValues(a, b, c, d), [nil, nil, nil, nil], "brings its own along")
+    }
+
+    /// The updater puts the previous version back when the new one does not
+    /// start. That version drops the preference it no longer knows.
+    func testANewPreferenceSurvivesAFailedUpdateOnTheOtherMac() async throws {
+        try await checkFailedUpdate(syncsBeforeTheNextUpdate: true)
+    }
+
+    func testANewPreferenceSurvivesAFailedUpdateThatIsRetriedAtOnce() async throws {
+        try await checkFailedUpdate(syncsBeforeTheNextUpdate: false)
+    }
+
+    private func checkFailedUpdate(syncsBeforeTheNextUpdate: Bool) async throws {
+        let (oldA, oldB) = try await syncedPair()
+        let a = try updated(oldA), attempt = try updated(oldB)
+        try await settle([a, attempt])
+        let back = try makeMac("b", keepingData: attempt)
+        try await back.sync(); time.advance(60)
+        try await choose("3m", on: a)
+        if syncsBeforeTheNextUpdate { try await back.sync(); time.advance(60) }
+        let b = try updated(back, to: "3")
+        try await settle([b, a])
+        XCTAssertEqual(newPreferenceValues(a, b), ["3m", "3m"])
+    }
+
+    /// A Mac that joined with the shared settings gives up its own value, also
+    /// when the others only learn about the preference later.
+    func testAJoiningMacsOwnValueIsNotAChoice() async throws {
+        let (oldA, oldB) = try await syncedPair()
+        let c = try makeMac("c", role: .adoptsVaultSettings, appVersion: "2", newPreferences: [Self.newPreference])
+        c.defaults.set("6m", forKey: Self.newPreference)
+        try await settle([c, oldA, oldB])
+        let a = try updated(oldA)
+        try await settle([a, c])
+        XCTAssertEqual(newPreferenceValues(a, c), [nil, nil])
+
+        try await choose("3m", on: c)
+        let b = try updated(oldB)
+        try await settle([b, a, c])
+        XCTAssertEqual(newPreferenceValues(a, b, c), ["3m", "3m", "3m"])
+    }
+
+    func testANewPreferenceSettlesWithoutFurtherWrites() async throws {
+        let (oldA, oldB) = try await syncedPair()
+        let a = try updated(oldA)
+        try await choose("3m", on: a)
+        let b = try updated(oldB)
+        try await settle([b, a])
+        for mac in [a, b, a, b] {
+            time.advance(60)
+            let exported = try await mac.sync().exported
+            XCTAssertEqual(exported, 0)
+        }
     }
 
     func testIdleRoundsWriteNothing() async throws {
