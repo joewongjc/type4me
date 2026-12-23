@@ -428,10 +428,7 @@ final class SyncController {
         }
         var sources: [any SyncSource] = databaseSources()
         sources += [
-            list(
-                "mode", "modes.json", id: "id",
-                normalize: SyncModeHotkeys.removingDuplicates, join: SyncModeHotkeys.joining
-            ) { Self.reloadModes(appState) },
+            SyncListFileSource.modes(directory.appendingPathComponent("modes.json")) { Self.reloadModes(appState) },
             list("snippet", "snippets.json", id: "trigger", onApplied: reloadSnippets),
             list("app-snippet-registry", "app-snippets/registry.json", id: "bundleId", onApplied: reloadSnippets),
             list("hotword", "hotwords.json", id: nil) {
@@ -562,6 +559,37 @@ final class SyncController {
 extension Notification.Name {
     /// Modes were replaced by a sync, as opposed to an edit made in this app.
     static let modesDidSync = Notification.Name("Type4MeModesDidSync")
+}
+
+extension SyncListFileSource {
+    static func modes(
+        _ fileURL: URL, onApplied: @escaping @Sendable @MainActor () -> Void = {}
+    ) -> SyncListFileSource {
+        SyncListFileSource(
+            collection: "mode", fileURL: fileURL, idField: "id",
+            represent: SyncModePrompts.representing,
+            normalize: SyncModeHotkeys.removingDuplicates, join: SyncModeHotkeys.joining,
+            onApplied: onApplied
+        )
+    }
+}
+
+/// An update can bring a new default prompt, and `ModeStorage` moves an unedited
+/// one along. That is not an edit made on this Mac, so it must not get a new stamp
+/// and win over a prompt the user has just written on another Mac.
+enum SyncModePrompts {
+    /// Every unedited default goes into the folder as the text v3.4.2 shipped:
+    /// releases that sync all know it, and `ModeStorage` replaces it on reading.
+    /// Do not switch to a later text; that would look like an edit on every Mac.
+    @Sendable static func representing(_ mode: Any) -> Any {
+        guard var mode = mode as? [String: Any],
+              mode["id"] as? String == ProcessingMode.formalWritingId.uuidString,
+              let prompt = mode["prompt"] as? String,
+              ProcessingMode.uneditedFormalWritingPrompts.contains(prompt)
+        else { return mode }
+        mode["prompt"] = ProcessingMode.formalWritingPromptTemplateV342
+        return mode
+    }
 }
 
 /// Two Macs can each give the same shortcut to a different mode. After merging,

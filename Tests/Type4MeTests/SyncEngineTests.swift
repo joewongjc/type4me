@@ -76,7 +76,7 @@ final class SyncEngineTests: XCTestCase {
     private func makeMac(
         _ name: String, role: SyncEngine.Role? = .creator, compactionThreshold: Int = 60,
         appVersion: String = "1", keepingData: Mac? = nil, credentials: Bool = true, hasSecretKey: Bool = true,
-        newPreferences: Set<String> = []
+        newPreferences: Set<String> = [], runsV342: Bool = false
     ) throws -> Mac {
         let directory = root.appendingPathComponent(name)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -86,14 +86,13 @@ final class SyncEngineTests: XCTestCase {
         let history = keepingData?.history ?? HistoryStore(path: directory.appendingPathComponent("history.db").path)
         let ask = keepingData?.ask ?? AskAnythingStore(path: directory.appendingPathComponent("ask.db").path)
         let box = keepingData?.credentials ?? CredentialBox()
+        var modes = SyncListFileSource.modes(directory.appendingPathComponent("modes.json"))
+        if runsV342 { modes.represent = { $0 } }
         var sources: [any SyncSource] = [
             SyncDatabaseSource(schema: .history, host: history),
             SyncDatabaseSource(schema: .llmUsage, host: history),
             SyncDatabaseSource(schema: .askAnything, host: ask),
-            SyncListFileSource(
-                collection: "mode", fileURL: directory.appendingPathComponent("modes.json"), idField: "id",
-                normalize: SyncModeHotkeys.removingDuplicates, join: SyncModeHotkeys.joining
-            ),
+            modes,
             SyncListFileSource(
                 collection: "hotword", fileURL: directory.appendingPathComponent("hotwords.json"), idField: nil
             ),
@@ -516,6 +515,176 @@ final class SyncEngineTests: XCTestCase {
 
         XCTAssertEqual(try shortcuts(a), ["one [1]", "two [5]"])
         XCTAssertEqual(try shortcuts(b), try shortcuts(a))
+    }
+
+    // MARK: - Default prompt updates
+
+    private static let oldDefault = ProcessingMode.formalWritingPromptTemplateV342
+    private static let newDefault = ProcessingMode.formalWritingPromptTemplate
+
+    /// Both modes files as v3.4.2 left them: Voice Polish was never edited. A is
+    /// on the new release; B can still be on v3.4.2.
+    private func makeMacsWithOldDefaultPrompt(bRunsV342: Bool = false) async throws -> (a: Mac, b: Mac) {
+        let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings, runsV342: bRunsV342)
+        for mac in [a, b] { try saveModesWithOldDefaultPrompt(on: mac) }
+        try await settle(a, b)
+        return (a, b)
+    }
+
+    private func saveModesWithOldDefaultPrompt(on mac: Mac) throws {
+        var modes = ProcessingMode.defaults
+        modes[try XCTUnwrap(modes.firstIndex { $0.id == ProcessingMode.formalWritingId })].prompt = Self.oldDefault
+        try modeStorage(mac).save(modes)
+    }
+
+    private func modeStorage(_ mac: Mac) -> ModeStorage {
+        mac.defaults.set(true, forKey: "tf_agentModeSeeded")
+        mac.defaults.set(true, forKey: "tf_shortTextExemptionMigrated")
+        return ModeStorage(
+            fileURL: mac.directory.appendingPathComponent("modes.json"), userDefaults: mac.defaults
+        )
+    }
+
+    /// What the settings page does: read every mode, change one, save them all.
+    private func editMode(_ id: UUID, on mac: Mac, _ change: (inout ProcessingMode) -> Void) throws {
+        let storage = modeStorage(mac)
+        var modes = storage.load()
+        change(&modes[try XCTUnwrap(modes.firstIndex { $0.id == id })])
+        try storage.save(modes)
+    }
+
+    private func loadedMode(_ id: UUID, on mac: Mac) throws -> ProcessingMode {
+        try XCTUnwrap(modeStorage(mac).load().first { $0.id == id })
+    }
+
+    private func storedPolishPrompt(_ mac: Mac) throws -> String? {
+        let data = try Data(contentsOf: mac.directory.appendingPathComponent("modes.json"))
+        let modes = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
+        return modes.first { $0["id"] as? String == ProcessingMode.formalWritingId.uuidString }?["prompt"] as? String
+    }
+
+    private func settle(_ a: Mac, _ b: Mac) async throws {
+        for _ in 0..<2 {
+            try await a.sync(); time.advance(1)
+            try await b.sync(); time.advance(1)
+        }
+    }
+
+    /// The prompt edited on one Mac has not arrived yet when the other one, already
+    /// on the new default, saves something unrelated.
+    func testMovingToTheNewDefaultPromptDoesNotUndoAnEditOnAnotherMac() async throws {
+        let (a, b) = try await makeMacsWithOldDefaultPrompt()
+        try editMode(ProcessingMode.formalWritingId, on: b) { $0.prompt = "mine: {text}" }
+        try await b.sync(); time.advance(60)
+        try editMode(ProcessingMode.directId, on: a) { $0.punctuationMode = .removeAll }
+        try await a.sync(); time.advance(1)
+        try await settle(b, a)
+
+        for mac in [a, b] {
+            XCTAssertEqual(try loadedMode(ProcessingMode.formalWritingId, on: mac).prompt, "mine: {text}", mac.name)
+            XCTAssertEqual(try loadedMode(ProcessingMode.directId, on: mac).punctuationMode, .removeAll, mac.name)
+        }
+    }
+
+    func testBothMacsMoveToTheNewDefaultPromptWhenNeitherEditedIt() async throws {
+        let (a, b) = try await makeMacsWithOldDefaultPrompt()
+        try editMode(ProcessingMode.directId, on: a) { $0.punctuationMode = .removeAll }
+        try await settle(a, b)
+        try editMode(ProcessingMode.formalWritingId, on: b) { $0.shortTextExemption = 7 }
+        try await settle(b, a)
+
+        for mac in [a, b] {
+            let polish = try loadedMode(ProcessingMode.formalWritingId, on: mac)
+            XCTAssertEqual(polish.prompt, Self.newDefault, mac.name)
+            XCTAssertEqual(polish.shortTextExemption, 7, mac.name)
+            // The QR code for the iPhone leaves an unedited prompt out.
+            XCTAssertNil(MobileConfigExporter.transferMode(for: polish)?.prompt, mac.name)
+        }
+    }
+
+    /// The usual update: v3.4.2 has already synced, and the new release goes on with
+    /// its sync state and files.
+    func testUpdatingAMacInPlaceDoesNotSendTheNewDefaultPrompt() async throws {
+        let before = try makeMac("a", appVersion: "3.4.2", runsV342: true)
+        try saveModesWithOldDefaultPrompt(on: before)
+        let first = try await before.sync()
+        XCTAssertGreaterThan(first.exported, 0)
+        time.advance(60)
+
+        let updated = try makeMac("a", role: nil, appVersion: "3.4.3", keepingData: before)
+        let report = try await updated.sync()
+        XCTAssertEqual(report.exported, 0)
+        XCTAssertEqual(try loadedMode(ProcessingMode.formalWritingId, on: updated).prompt, Self.newDefault)
+
+        // Saving another mode writes the new default to the file, but sends only that mode.
+        time.advance(60)
+        try editMode(ProcessingMode.directId, on: updated) { $0.punctuationMode = .removeAll }
+        XCTAssertEqual(try storedPolishPrompt(updated), Self.newDefault)
+        let next = try await updated.sync()
+        XCTAssertEqual(next.exported, 1)
+    }
+
+    /// Whichever default the file holds, such as after restoring an older backup,
+    /// there is nothing to send. An edit and going back to the default still are.
+    func testOnlyRealPromptEditsAreSent() async throws {
+        let (a, b) = try await makeMacsWithOldDefaultPrompt()
+        for prompt in [Self.newDefault, Self.oldDefault, Self.newDefault] {
+            var modes = modeStorage(a).load()
+            modes[try XCTUnwrap(modes.firstIndex { $0.id == ProcessingMode.formalWritingId })].prompt = prompt
+            try modeStorage(a).save(modes)
+            XCTAssertEqual(try storedPolishPrompt(a), prompt)
+            let report = try await a.sync()
+            XCTAssertEqual(report.exported, 0)
+        }
+
+        for prompt in ["mine: {text}", Self.newDefault + "\n", Self.newDefault] {
+            time.advance(60)
+            try editMode(ProcessingMode.formalWritingId, on: a) { $0.prompt = prompt }
+            let report = try await a.sync()
+            XCTAssertEqual(report.exported, 1)
+            try await b.sync()
+            XCTAssertEqual(try loadedMode(ProcessingMode.formalWritingId, on: b).prompt, prompt)
+        }
+    }
+
+    /// A Mac still on v3.4.2 only ever sees its own default, so it goes on treating
+    /// the prompt as unedited, and edits travel both ways.
+    func testAMacOnTheOldReleaseKeepsItsOwnDefaultPrompt() async throws {
+        let (a, b) = try await makeMacsWithOldDefaultPrompt(bRunsV342: true)
+        // v3.4.2 reads and writes the prompt as it is in the file.
+        func editOnB(_ prompt: String) throws {
+            var modes = try JSONDecoder().decode(
+                [ProcessingMode].self, from: Data(contentsOf: b.directory.appendingPathComponent("modes.json"))
+            )
+            modes[try XCTUnwrap(modes.firstIndex { $0.id == ProcessingMode.formalWritingId })].prompt = prompt
+            try modeStorage(b).save(modes)
+        }
+
+        try editMode(ProcessingMode.formalWritingId, on: a) { $0.shortTextExemption = 7 }
+        try await settle(a, b)
+        XCTAssertEqual(try storedPolishPrompt(b), Self.oldDefault)
+        XCTAssertEqual(try loadedMode(ProcessingMode.formalWritingId, on: b).shortTextExemption, 7)
+
+        time.advance(60)
+        try editOnB("mine: {text}")
+        try await settle(b, a)
+        XCTAssertEqual(try loadedMode(ProcessingMode.formalWritingId, on: a).prompt, "mine: {text}")
+
+        time.advance(60)
+        try editOnB(Self.oldDefault) // "Restore official version" there
+        try await settle(b, a)
+        XCTAssertEqual(try loadedMode(ProcessingMode.formalWritingId, on: a).prompt, Self.newDefault)
+
+        time.advance(60)
+        try editMode(ProcessingMode.formalWritingId, on: a) { $0.prompt = "from a: {text}" }
+        try await settle(a, b)
+        XCTAssertEqual(try storedPolishPrompt(b), "from a: {text}")
+
+        time.advance(60)
+        try editMode(ProcessingMode.formalWritingId, on: a) { $0.prompt = Self.newDefault }
+        try await settle(a, b)
+        XCTAssertEqual(try storedPolishPrompt(b), Self.oldDefault)
+        XCTAssertEqual(try loadedMode(ProcessingMode.formalWritingId, on: a).prompt, Self.newDefault)
     }
 
     // MARK: - Credentials

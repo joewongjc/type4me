@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 @testable import Type4Me
 
@@ -374,6 +375,75 @@ final class ModeStorageTests: XCTestCase {
         XCTAssertEqual(translate?.prompt, ProcessingMode.legacyTranslatePromptTemplate)
         XCTAssertEqual(translate?.processingLabel, "我的翻译中")
         XCTAssertEqual(translate?.hotkeyBindings.first?.keyCode, 31)
+    }
+
+    func testUneditedPreviousVoicePolishDefaultMovesToTheCurrentPrompt() throws {
+        let storage = ModeStorage(fileURL: testURL)
+        var stored = ProcessingMode.formalWriting
+        stored.prompt = ProcessingMode.formalWritingPromptTemplateV342
+        stored.name = "我的润色"
+        stored.description = "发消息用"
+        stored.processingLabel = "我的润色中"
+        stored.shortTextExemption = 20
+        stored.hotkeyBindings = [HotkeyBinding(keyCode: 30, modifiers: 0, style: .toggle)]
+
+        try storage.save([ProcessingMode.direct, stored])
+        let loaded = try XCTUnwrap(storage.load().first { $0.id == ProcessingMode.formalWritingId })
+
+        // Only the prompt changes; everything else the user set stays.
+        var expected = stored
+        expected.prompt = ProcessingMode.formalWritingPromptTemplate
+        XCTAssertEqual(loaded, expected)
+        XCTAssertNil(MobileConfigExporter.transferMode(for: loaded)?.prompt,
+                     "The iPhone must keep using its own default")
+    }
+
+    func testEditedPreviousVoicePolishDefaultIsPreserved() throws {
+        let storage = ModeStorage(fileURL: testURL)
+        let previous = ProcessingMode.formalWritingPromptTemplateV342
+        for edited in [
+            previous + "\n不要使用感叹号",
+            previous.replacingOccurrences(of: "{text}", with: "<source_text>\n{text}\n</source_text>"),
+        ] {
+            XCTAssertNotEqual(edited, previous)
+            var stored = ProcessingMode.formalWriting
+            stored.prompt = edited
+            try storage.save([ProcessingMode.direct, stored])
+            XCTAssertEqual(
+                storage.load().first { $0.id == ProcessingMode.formalWritingId }?.prompt,
+                edited
+            )
+        }
+    }
+
+    func testPreviousVoicePolishDefaultIsTheTextThatShipped() {
+        // SHA-256 of the default in v3.4.2. An edit here would leave everyone
+        // who never changed the prompt on the old one.
+        let digest = SHA256.hash(data: Data(ProcessingMode.formalWritingPromptTemplateV342.utf8))
+        XCTAssertEqual(
+            digest.map { String(format: "%02x", $0) }.joined(),
+            "baae96014a474cf27e3e8bcba66c4af4bce2c869a93f31ed159fc1fe7c6479a1"
+        )
+        XCTAssertNotEqual(
+            ProcessingMode.formalWritingPromptTemplateV342,
+            ProcessingMode.formalWritingPromptTemplate
+        )
+    }
+
+    func testChangingTheVoicePolishDefaultRegistersTheOutgoingText() {
+        let digest = SHA256.hash(data: Data(ProcessingMode.formalWritingPromptTemplate.utf8))
+        XCTAssertEqual(
+            digest.map { String(format: "%02x", $0) }.joined(),
+            "0dd98959eef9727009805895b96f41719a73e2b4153d3f069c1d4927da506a4d",
+            """
+            The default Voice Polish prompt changed. First add the outgoing text to \
+            `uneditedFormalWritingPrompts`, then update this hash. Otherwise everyone who \
+            never edited the prompt stays on the old one.
+            """
+        )
+        XCTAssertTrue(
+            ProcessingMode.uneditedFormalWritingPrompts.contains(ProcessingMode.formalWritingPromptTemplate)
+        )
     }
 
     func testCustomizedSeededDefaultPromptsArePreserved() throws {

@@ -9,6 +9,9 @@ struct SyncListFileSource: SyncSource {
     let fileURL: URL
     /// The field that identifies an element; nil for arrays of plain strings.
     let idField: String?
+    /// How an element is written to the folder and compared, when that differs
+    /// from what the file holds.
+    var represent: @Sendable (Any) -> Any = { $0 }
     /// Runs on the merged list before it is saved.
     var normalize: @Sendable ([Any]) -> [Any] = { $0 }
     /// What an element keeps of the other Mac's version when this Mac joins.
@@ -33,7 +36,7 @@ struct SyncListFileSource: SyncSource {
         }
         let elements = try read()
         var items: [String: Data] = [:]
-        for (id, element) in elements { items[id] = try SyncJSON.canonical(element) }
+        for (id, element) in elements { items[id] = try SyncJSON.canonical(represent(element)) }
         if !elements.isEmpty { items[Self.orderID] = try SyncJSON.canonical(elements.map(\.id)) }
         return SyncLoad(items: items)
     }
