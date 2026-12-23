@@ -250,6 +250,10 @@ final class VolcProtocolTests: XCTestCase {
         let payload = VolcProtocol.buildClientRequest(
             uid: "test-user-123", options: ASRRequestOptions(hotwords: hotwords), tuning: tuning
         )
+        return try Self.hotwords(inRequest: payload)
+    }
+
+    private static func hotwords(inRequest payload: Data) throws -> [String] {
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: payload) as? [String: Any])
         let request = try XCTUnwrap(json["request"] as? [String: Any])
         let corpus = try XCTUnwrap(request["corpus"] as? [String: Any])
@@ -482,6 +486,64 @@ final class VolcProtocolTests: XCTestCase {
         XCTAssertEqual(compressed, Data())
         let decompressed = try VolcProtocol.gzipDecompress(empty)
         XCTAssertEqual(decompressed, Data())
+    }
+
+    /// Made with the `gzip` command. The service sends and expects this format,
+    /// not the bare deflate stream inside it.
+    private static let gzipFile = Data(base64Encoded:
+        "H4sIAAAAAAAAA6tWKkotLs0pUbKqVipJrQDSSs+6ul5O3vesb+nT/onPd8981jFRqbYWALfATNgoAAAA")!
+
+    func testGzipDecompress_readsAFileFromTheGzipCommand() throws {
+        XCTAssertEqual(
+            String(decoding: try VolcProtocol.gzipDecompress(Self.gzipFile), as: UTF8.self),
+            #"{"result":{"text":"把链接发给我"}}"#
+        )
+    }
+
+    func testGzipCompress_writesHeaderChecksumAndLength() throws {
+        let original = Data("把链接发给我".utf8)
+        let compressed = try VolcProtocol.gzipCompress(original)
+        XCTAssertEqual(Array(compressed.prefix(3)), [0x1F, 0x8B, 0x08])
+        let length = compressed.suffix(4).reversed().reduce(0) { $0 << 8 | Int($1) }
+        XCTAssertEqual(length, original.count)
+    }
+
+    func testGzipDecompress_rejectsDamagedData() throws {
+        var wrongChecksum = Self.gzipFile
+        wrongChecksum[wrongChecksum.count - 8] ^= 0xFF
+        for damaged in [wrongChecksum, Self.gzipFile.dropLast(), Self.gzipFile.prefix(12), Data("{}".utf8)] {
+            XCTAssertThrowsError(try VolcProtocol.gzipDecompress(Data(damaged)))
+        }
+    }
+
+    // MARK: - Full Client Request
+
+    /// Issue #465: a full hotword list delayed the audio queued up behind it.
+    func testFullClientRequest_isGzippedAndKeepsEveryHotword() throws {
+        let hotwords = (0..<VolcProtocol.inlineHotwordWordLimit).map { "热词" + Self.han($0) }
+        let payload = VolcProtocol.buildClientRequest(
+            uid: "test-user-123", options: ASRRequestOptions(hotwords: hotwords), tuning: VolcTuningSettings()
+        )
+        let message = VolcProtocol.encodeFullClientRequest(payload: payload)
+
+        // Version 1, 4-byte header; full client request without a sequence
+        // number; JSON, gzip; reserved.
+        XCTAssertEqual(Array(message.prefix(4)), [0x11, 0x10, 0x11, 0x00])
+        let size = message.dropFirst(4).prefix(4).reduce(0) { $0 << 8 | Int($1) }
+        let body = Data(message.dropFirst(8))
+        XCTAssertEqual(size, body.count, "The size field counts the compressed bytes")
+        XCTAssertLessThan(message.count, payload.count / 3)
+
+        let unzipped = try VolcProtocol.gzipDecompress(body)
+        XCTAssertEqual(unzipped, payload)
+        XCTAssertEqual(try Self.hotwords(inRequest: unzipped), hotwords)
+    }
+
+    func testAudioPackets_stayUncompressed() throws {
+        let audio = Data((0..<6400).map { UInt8(truncatingIfNeeded: $0) })
+        let packet = VolcProtocol.encodeAudioPacket(audioData: audio, isLast: false)
+        XCTAssertEqual(try VolcHeader.decode(from: packet).compression, .none)
+        XCTAssertEqual(Data(packet.dropFirst(8)), audio)
     }
 
     func testGzipCompress_producesSmaller() throws {

@@ -1,5 +1,5 @@
 import Foundation
-import Compression
+import zlib
 
 // MARK: - Result Types
 
@@ -246,6 +246,25 @@ enum VolcProtocol: Sendable {
         return message
     }
 
+    // MARK: - Encode Full Client Request
+
+    /// The session's first message. It is gzipped because it carries the hotword
+    /// list: 5000 words are about 117 KB, and the audio queues up behind them.
+    /// The service then gzips its responses as well.
+    ///
+    /// The audio packets stay uncompressed. Every message states its own
+    /// compression, and speech samples hardly shrink.
+    static func encodeFullClientRequest(payload: Data) -> Data {
+        let compressed = try? gzipCompress(payload)
+        let header = VolcHeader(
+            messageType: .fullClientRequest,
+            flags: .noSequence,
+            serialization: .json,
+            compression: compressed == nil ? .none : .gzip
+        )
+        return encodeMessage(header: header, payload: compressed ?? payload)
+    }
+
     // MARK: - Encode Audio Packet
 
     static func encodeAudioPacket(
@@ -425,65 +444,75 @@ enum VolcProtocol: Sendable {
 
     // MARK: - Gzip
 
-    private static func processStream(
-        operation: compression_stream_operation,
-        source: Data
-    ) -> Data? {
-        let pageSize = 16384
-        let dstBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: pageSize)
-        defer { dstBuffer.deallocate() }
-
-        let streamPtr = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
-        defer { streamPtr.deallocate() }
-
-        let initStatus = compression_stream_init(streamPtr, operation, COMPRESSION_ZLIB)
-        guard initStatus == COMPRESSION_STATUS_OK else { return nil }
-        defer { compression_stream_destroy(streamPtr) }
-
-        return source.withUnsafeBytes { (srcPointer: UnsafeRawBufferPointer) -> Data? in
-            guard let srcBase = srcPointer.baseAddress else { return nil }
-
-            streamPtr.pointee.src_ptr = srcBase.assumingMemoryBound(to: UInt8.self)
-            streamPtr.pointee.src_size = source.count
-
-            var output = Data()
-
-            repeat {
-                streamPtr.pointee.dst_ptr = dstBuffer
-                streamPtr.pointee.dst_size = pageSize
-
-                let status = compression_stream_process(streamPtr, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
-
-                let produced = pageSize - streamPtr.pointee.dst_size
-                if produced > 0 {
-                    output.append(dstBuffer, count: produced)
-                }
-
-                if status == COMPRESSION_STATUS_END {
-                    break
-                }
-                if status == COMPRESSION_STATUS_ERROR {
-                    return nil
-                }
-            } while true
-
-            return output
-        }
-    }
+    /// The service expects the gzip file format (RFC 1952), header and checksum
+    /// included. The Compression framework only offers the bare deflate stream
+    /// inside it, so this goes through zlib.
+    private static let gzipWindowBits = MAX_WBITS + 16
 
     static func gzipCompress(_ data: Data) throws -> Data {
         guard !data.isEmpty else { return Data() }
-        guard let result = processStream(operation: COMPRESSION_STREAM_ENCODE, source: data) else {
-            throw VolcProtocolError.compressionFailed
-        }
+        let result = runZlib(
+            over: data,
+            start: {
+                deflateInit2_(
+                    $0, Z_DEFAULT_COMPRESSION, Z_DEFLATED, gzipWindowBits, MAX_MEM_LEVEL, Z_DEFAULT_STRATEGY,
+                    ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)
+                )
+            },
+            step: { deflate($0, Z_FINISH) },
+            end: { deflateEnd($0) }
+        )
+        guard let result else { throw VolcProtocolError.compressionFailed }
         return result
     }
 
+    /// Throws unless the data starts with a complete gzip stream whose checksum
+    /// is right.
     static func gzipDecompress(_ data: Data) throws -> Data {
         guard !data.isEmpty else { return Data() }
-        guard let result = processStream(operation: COMPRESSION_STREAM_DECODE, source: data) else {
-            throw VolcProtocolError.decompressionFailed
-        }
+        let result = runZlib(
+            over: data,
+            start: { inflateInit2_($0, gzipWindowBits, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) },
+            step: { inflate($0, Z_NO_FLUSH) },
+            end: { inflateEnd($0) }
+        )
+        guard let result else { throw VolcProtocolError.decompressionFailed }
         return result
+    }
+
+    /// Repeats `step` until zlib reports the end of the stream. Returns nil on an
+    /// error, which includes input that stops too early.
+    private static func runZlib(
+        over source: Data,
+        start: (UnsafeMutablePointer<z_stream>) -> Int32,
+        step: (UnsafeMutablePointer<z_stream>) -> Int32,
+        end: (UnsafeMutablePointer<z_stream>) -> Int32
+    ) -> Data? {
+        // zlib remembers the address of the stream, so it must not move.
+        let stream = UnsafeMutablePointer<z_stream>.allocate(capacity: 1)
+        stream.initialize(to: z_stream())
+        defer { stream.deallocate() }
+        guard start(stream) == Z_OK else { return nil }
+        defer { _ = end(stream) }
+
+        let chunkSize = 16384
+        let chunk = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+        defer { chunk.deallocate() }
+
+        var input = [UInt8](source)
+        return input.withUnsafeMutableBufferPointer { input in
+            stream.pointee.next_in = input.baseAddress
+            stream.pointee.avail_in = uInt(input.count)
+            var output = Data()
+            while true {
+                stream.pointee.next_out = chunk
+                stream.pointee.avail_out = uInt(chunkSize)
+                let status = step(stream)
+                output.append(chunk, count: chunkSize - Int(stream.pointee.avail_out))
+                if status == Z_STREAM_END { return output }
+                // Without any progress left to make, zlib answers Z_BUF_ERROR.
+                guard status == Z_OK else { return nil }
+            }
+        }
     }
 }

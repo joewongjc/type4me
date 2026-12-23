@@ -194,10 +194,7 @@ enum VolcReplaySweep {
         var options = options
         options.contextHistoryLength = variant.tuning.contextHistoryLength
         let payload = VolcProtocol.buildClientRequest(uid: config.uid, options: options, tuning: variant.tuning)
-        let initMessage = VolcProtocol.encodeMessage(
-            header: VolcHeader(messageType: .fullClientRequest, flags: .noSequence, serialization: .json, compression: .none),
-            payload: payload
-        )
+        let initMessage = VolcProtocol.encodeFullClientRequest(payload: payload)
 
         let session = URLSession(configuration: options.urlSessionConfiguration)
         let task = session.webSocketTask(with: request)
