@@ -20,9 +20,8 @@ final class MockAudioCaptureEngine: NSObject, AudioCapturing, @unchecked Sendabl
         stopCallCount += 1
     }
 
-    func getRecordedAudio() -> Data {
-        Data()
-    }
+    var recordedAudio = Data()
+    func getRecordedAudio() -> Data { recordedAudio }
 }
 
 private actor MockSpeechRecognizer: SpeechRecognizer {

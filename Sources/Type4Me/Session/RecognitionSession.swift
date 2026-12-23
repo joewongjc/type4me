@@ -510,7 +510,7 @@ actor RecognitionSession {
     private var recordingStartTime: Date?
     private var currentConfig: (any ASRProviderConfig)?
     /// What the live recognizer was asked for, hotwords included. A retry of the
-    /// whole recording asks for the same. Set together with `currentConfig`.
+    /// whole recording asks for the same.
     private var currentRequestOptions = ASRRequestOptions()
     /// The ASR provider for the current session, captured at start time.
     /// stopRecording reads this, not the global setting.
@@ -1461,6 +1461,15 @@ actor RecognitionSession {
             return
         }
 
+        // Read once per session: the live connection and a retry of the whole
+        // recording ask for the same.
+        currentRequestOptions = ASRRequestOptions(
+            enablePunc: true,
+            hotwords: HotwordStorage.loadEffective(),
+            boostingTableID: ASRBiasSettingsStorage.boostingTableID(for: provider),
+            bypassProxy: ProxyBypassMode.current.bypassASR
+        )
+
         #if DEBUG
         if let mockClient = injectedASRClient {
             self.asrClient = mockClient
@@ -1542,16 +1551,7 @@ actor RecognitionSession {
         }
         self.asrClient = client
 
-        let hotwords = HotwordStorage.loadEffective()
-        let biasSettings = ASRBiasSettingsStorage.load()
-        let requestOptions = ASRRequestOptions(
-            enablePunc: true,
-            hotwords: hotwords,
-            boostingTableID: biasSettings.boostingTableID,
-            bypassProxy: ProxyBypassMode.current.bypassASR
-        )
-        currentRequestOptions = requestOptions
-
+        let requestOptions = currentRequestOptions
         currentTranscript = .empty
         await finishAudioChunkPipeline(timeout: .milliseconds(100))
         guard sessionGeneration == myGeneration else {
@@ -1572,7 +1572,7 @@ actor RecognitionSession {
             try await client.connect(config: config, options: requestOptions)
             NSLog(
                 "[Session] ASR connected OK (streaming, hotwords=%d, history=%d)",
-                hotwords.count,
+                requestOptions.hotwords.count,
                 requestOptions.contextHistoryLength
             )
             DebugFileLogger.log("ASR connected OK provider=\(provider.rawValue)")
