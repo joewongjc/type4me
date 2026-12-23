@@ -11,9 +11,10 @@ struct HomeDashboardView: View {
     @Environment(AppNavigationModel.self) private var navigationModel
     @AppStorage("tf_language") private var language = AppLanguage.systemDefault
     @AppStorage("tf_homeModesExpanded") private var modesExpanded = false
+    @AppStorage("tf_homeGrowthRange") private var growthRange = HomeGrowthRange.all
 
     @State private var statistics: HistoryStore.Statistics?
-    @State private var activityDays: [HistoryStore.ActivityDay] = []
+    @State private var history = HomeActivityHistory.empty
     @State private var recentRecords: [HistoryRecord] = []
     @State private var modeCounts: [UUID: Int] = [:]
     @State private var apps: [HistoryStore.AppUsage] = []
@@ -95,6 +96,9 @@ struct HomeDashboardView: View {
         .onReceive(NotificationCenter.default.publisher(for: .historyStoreDidChange)) { _ in
             if isActive { refreshDashboard() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: RunLoop.main)) { _ in
+            if isActive { refreshDashboard() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .selectMode)) { _ in
             syncModes()
             refreshDashboard()
@@ -117,8 +121,9 @@ struct HomeDashboardView: View {
     private var sideColumn: some View {
         VStack(alignment: .leading, spacing: 16) {
             HomeGrowthCard(
-                summary: HomeGrowthSummary(activityDays: activityDays),
-                activity: HomeActivitySummary(activityDays: activityDays),
+                summary: HomeGrowthSummary(history: history, range: growthRange),
+                range: $growthRange,
+                activity: history.activity,
                 totalCharacters: statistics?.totalCharacters ?? 0,
                 totalDuration: statistics?.totalDuration ?? 0,
                 savedDuration: estimatedSavedTime(statistics),
@@ -425,7 +430,7 @@ struct HomeDashboardView: View {
             async let newApps = historyStore.appUsage(from: .distantPast, to: tomorrow, limit: 4)
 
             statistics = await newStatistics
-            activityDays = await newActivityDays
+            history = HomeActivityHistory(activityDays: await newActivityDays, today: now, calendar: calendar)
             recentRecords = await newRecentRecords
             modeCounts = HomeModeUsage.counts(rows: await newModeRows, modes: appState.availableModes)
             apps = await newApps
@@ -477,22 +482,8 @@ struct HomeActivitySummary: Equatable {
     let currentStreak: Int
     let longestStreak: Int
 
-    init(
-        activityDays: [HistoryStore.ActivityDay],
-        today: Date = Date(),
-        calendar inputCalendar: Calendar = .current
-    ) {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = inputCalendar.timeZone
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd"
-
-        let activeDates = Set(activityDays.lazy.filter { $0.recordCount > 0 }.compactMap {
-            formatter.date(from: $0.dayIdentifier).map(calendar.startOfDay(for:))
-        })
+    /// `activeDates` are first moments of days in `calendar`.
+    init(activeDates: Set<Date>, today: Date, calendar: Calendar) {
         activeDays = activeDates.count
 
         let sortedDates = activeDates.sorted()
@@ -500,8 +491,7 @@ struct HomeActivitySummary: Equatable {
         var running = 0
         var previous: Date?
         for date in sortedDates {
-            if let previous,
-               calendar.dateComponents([.day], from: previous, to: date).day == 1 {
+            if let previous, calendar.startOfDay(byAdding: 1, to: previous) == date {
                 running += 1
             } else {
                 running = 1
@@ -512,7 +502,7 @@ struct HomeActivitySummary: Equatable {
         longestStreak = longest
 
         let localToday = calendar.startOfDay(for: today)
-        let yesterday = calendar.date(byAdding: .day, value: -1, to: localToday) ?? localToday
+        let yesterday = calendar.startOfDay(byAdding: -1, to: localToday) ?? localToday
         var cursor: Date?
         if activeDates.contains(localToday) {
             cursor = localToday
@@ -525,7 +515,7 @@ struct HomeActivitySummary: Equatable {
         var current = 0
         while let day = cursor, activeDates.contains(day) {
             current += 1
-            cursor = calendar.date(byAdding: .day, value: -1, to: day)
+            cursor = calendar.startOfDay(byAdding: -1, to: day)
         }
         currentStreak = current
     }

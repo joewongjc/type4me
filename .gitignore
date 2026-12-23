@@ -71,9 +71,13 @@ windows/
 # Test & Benchmark artifacts
 test-audio/
 test*.txt
-scripts/benchmark_results.json
+scripts/benchmark*_results.json
 scripts/llm_quality_report.html
 scripts/llm_quality_results*.json
+scripts/llm_quality_report.md
+docs/archive/experiments/prompt-eval-tests/*_results.json
+docs/archive/experiments/prompt-eval-tests/*_log.txt
+docs/archive/experiments/prompt-eval-tests/*_report.html
 Tests/IntelliSenseEval/.build/
 Tests/IntelliSenseEval/.swiftpm/
 Tests/IntelliSenseEval/eval-config.json

@@ -49,7 +49,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
     @AppStorage("tf_selectedSpeakerUID") private var selectedSpeakerUID = ""
 
     @State private var hasMic = false
-    @State private var hasAccessibility = false
+    @Environment(PermissionGuideModel.self) private var permissionGuide: PermissionGuideModel?
     @State private var availableMicrophones: [AudioInputDevice] = []
     @State private var availableSpeakers: [(uid: String, name: String)] = []
     @State private var showMicrophonePrioritySheet = false
@@ -198,10 +198,10 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                 SettingsDivider()
 
                 permissionRow(
-                    name: L("辅助功能", "Accessibility"), granted: hasAccessibility
+                    name: L("辅助功能", "Accessibility"), granted: permissionGuide?.accessibilityGranted ?? PermissionManager.hasAccessibilityPermission
                 ) {
-                    let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-                    hasAccessibility = AXIsProcessTrustedWithOptions(options)
+                    // Asking macOS directly shows nothing on 27.3 and later.
+                    permissionGuide?.beginAccessibilityFlow { AppDelegate.presentSettings() }
                 }
             }
 
@@ -817,7 +817,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
 
     private func checkPermissions() {
         hasMic = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-        hasAccessibility = AXIsProcessTrusted()
+        permissionGuide?.refresh()
     }
 
     // MARK: - Login Item

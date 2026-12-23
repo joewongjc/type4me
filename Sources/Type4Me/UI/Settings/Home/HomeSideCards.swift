@@ -18,12 +18,16 @@ enum HomeFormat {
     }
 }
 
+private func homeCardTitle(_ title: String) -> some View {
+    Text(title)
+        .font(.system(size: 16, weight: .bold))
+        .foregroundStyle(TF.settingsText)
+        .lineLimit(1)
+}
+
 private func homeCardTitle(_ title: String, subtitle: String) -> some View {
     HStack(alignment: .firstTextBaseline) {
-        Text(title)
-            .font(.system(size: 16, weight: .bold))
-            .foregroundStyle(TF.settingsText)
-            .lineLimit(1)
+        homeCardTitle(title)
         Spacer(minLength: 8)
         Text(subtitle)
             .font(.system(size: 10, weight: .medium))
@@ -34,24 +38,25 @@ private func homeCardTitle(_ title: String, subtitle: String) -> some View {
 
 // MARK: - Growth
 
-/// Cumulative characters since the first day of use, with recent milestones on
-/// the curve, above the lifetime totals that used to be the overview tiles.
+/// Cumulative characters over the chosen range, with milestones on the curve,
+/// above the lifetime totals, which do not follow the range.
 struct HomeGrowthCard: View {
     let summary: HomeGrowthSummary
+    @Binding var range: HomeGrowthRange
     let activity: HomeActivitySummary
     let totalCharacters: Int
     let totalDuration: Double
     let savedDuration: Double
     let averageSpeed: Double
 
-    private let labelSpace: CGFloat = 16
+    private let labelSpace: CGFloat = 17
     private let axisSpace: CGFloat = 18
     /// The plot grows with the card when the window is taller than the minimum.
-    private let minPlotHeight: CGFloat = 64
+    private let minPlotHeight: CGFloat = 63
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            homeCardTitle(L("累计字数", "Total characters"), subtitle: L("使用以来", "Since you started"))
+            header
             curve
             Grid(horizontalSpacing: 8, verticalSpacing: 8) {
                 GridRow {
@@ -73,39 +78,88 @@ struct HomeGrowthCard: View {
         .dashboardCard()
     }
 
+    /// The English title leaves less room for the ranges.
+    private static var rangePadding: CGFloat { AppLanguage.current == .zh ? 6 : 4 }
+
+    @ViewBuilder
+    var header: some View {
+        let title = L("累计字数", "Total characters")
+        if summary.availableRanges.count > 1 {
+            HStack(spacing: 0) {
+                homeCardTitle(title)
+                Spacer(minLength: 8)
+                LiquidGlassTabPicker(
+                    items: summary.availableRanges,
+                    selection: summary.range,
+                    spacing: 0,
+                    onSelectionChange: { range = $0 }
+                ) { item, isSelected, _ in
+                    Text(item.title)
+                        .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? TF.settingsText : TF.settingsTextSecondary)
+                        .padding(.horizontal, Self.rangePadding)
+                        .frame(height: 18)
+                        .accessibilityLabel(item.longTitle)
+                }
+                .fixedSize()
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel(L("时间段", "Time range"))
+            }
+            // The picker is taller than the title; the card keeps its height.
+            .frame(height: 19)
+        } else {
+            homeCardTitle(title, subtitle: L("使用以来", "Since you started"))
+        }
+    }
+
     @ViewBuilder
     private var curve: some View {
         if let startDate = summary.startDate {
             GeometryReader { proxy in
                 let geometry = CurveGeometry(
+                    baseline: summary.baseline,
                     cumulative: summary.cumulative,
                     width: proxy.size.width,
                     top: labelSpace,
                     bottom: proxy.size.height - axisSpace
                 )
+                // Only a chart that starts at zero gets the solid fill and
+                // baseline. Otherwise both fade out, and the start is labeled.
+                let startsAtZero = summary.baseline == 0
                 ZStack(alignment: .topLeading) {
                     geometry.area()
-                        .fill(TF.settingsAccentBlue.opacity(0.12))
+                        .fill(LinearGradient(
+                            colors: [
+                                TF.settingsAccentBlue.opacity(0.12),
+                                TF.settingsAccentBlue.opacity(startsAtZero ? 0.12 : 0),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ))
                     geometry.line()
                         .stroke(TF.settingsAccentBlue, style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
                     Path { path in
                         path.move(to: CGPoint(x: 0, y: geometry.bottom + 0.5))
                         path.addLine(to: CGPoint(x: geometry.width, y: geometry.bottom + 0.5))
                     }
-                    .stroke(TF.settingsCardAlt, lineWidth: 1)
+                    .stroke(
+                        startsAtZero ? TF.settingsCardAlt : TF.settingsTextTertiary.opacity(0.5),
+                        style: StrokeStyle(lineWidth: 1, dash: startsAtZero ? [] : [3, 3])
+                    )
 
-                    ForEach(summary.shownMilestones, id: \.value) { milestone in
-                        milestoneMark(milestone, geometry: geometry)
-                    }
+                    milestoneMarks(geometry: geometry)
 
-                    axisLabel(L("\(Self.shortDate(startDate)) 开始", "Since \(Self.shortDate(startDate))"))
+                    axisLabel(startLabel(startDate))
                         .offset(y: geometry.bottom + 5)
-                    axisLabel(L("今天", "Today"))
+                    axisLabel(endLabel)
                         .frame(width: geometry.width, alignment: .trailing)
                         .offset(y: geometry.bottom + 5)
                 }
             }
             .frame(minHeight: labelSpace + minPlotHeight + axisSpace, maxHeight: .infinity)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(L("累计字数图，\(summary.range.longTitle)", "Total characters chart, \(summary.range.longTitle)"))
+            .accessibilityValue(chartDescription(from: startDate))
         } else {
             Text(L("说出第一句话后，这里会画出你的累计字数。", "Your running total appears here after your first dictation."))
                 .font(.system(size: 12))
@@ -115,26 +169,69 @@ struct HomeGrowthCard: View {
         }
     }
 
-    private func milestoneMark(_ milestone: HomeGrowthSummary.Milestone, geometry: CurveGeometry) -> some View {
-        let point = geometry.point(reaching: milestone.value, at: milestone.position)
-        let text = "\(Self.compactNumber(milestone.value)) · \(Self.shortDate(milestone.date))"
-        return ZStack(alignment: .topLeading) {
-            Circle()
-                .fill(TF.settingsAccentBlue)
-                .overlay(Circle().stroke(TF.settingsCard, lineWidth: 1.5))
-                .frame(width: 7, height: 7)
-                .offset(x: point.x - 3.5, y: point.y - 3.5)
-            // Ends just left of the dot, but never past either card edge.
-            Text(text)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(TF.settingsAccentBlue)
-                .fixedSize()
-                .alignmentGuide(.leading) { d in
-                    -min(max(0, point.x - d.width - 6), geometry.width - d.width)
-                }
-                .offset(y: max(0, point.y - 17))
+    func startLabel(_ date: Date) -> String {
+        let day = summary.shortDate(date)
+        return summary.range == .all
+            ? L("\(day) 开始", "Since \(day)")
+            : "\(day) · \(Self.compactNumber(summary.baseline, maxFractionDigits: 1))"
+    }
+
+    /// Names the range, because "Today +109k" reads as one day's count.
+    var endLabel: String {
+        summary.range == .all
+            ? L("今天", "Today")
+            : "\(summary.range.longTitle) +\(Self.compactNumber(summary.added, maxFractionDigits: 1))"
+    }
+
+    func chartDescription(from startDate: Date) -> String {
+        let start = summary.shortDate(startDate)
+        let from = HomeFormat.number(summary.baseline)
+        let to = HomeFormat.number(summary.total)
+        let milestones = summary.milestones.map(milestoneText)
+        return ([L("\(start) 到今天，从 \(from) 字到 \(to) 字", "\(start) to today, from \(from) to \(to)")] + milestones)
+            .joined(separator: L("；", "; "))
+    }
+
+    private func milestoneText(_ milestone: HomeGrowthSummary.Milestone) -> String {
+        "\(Self.compactNumber(milestone.value)) · \(summary.shortDate(milestone.date))"
+    }
+
+    private func milestoneMarks(geometry: CurveGeometry) -> some View {
+        let marks = summary.milestones.map { milestone in
+            (milestone: milestone, short: Self.compactNumber(milestone.value), full: milestoneText(milestone))
         }
-        .frame(width: geometry.width, alignment: .topLeading)
+        let labels = HomeMilestoneLayout.labels(
+            for: marks.map {
+                .init(
+                    point: geometry.point(reaching: $0.milestone.value, onDay: $0.milestone.dayIndex),
+                    fullSize: Self.milestoneTextSize($0.full),
+                    shortSize: Self.milestoneTextSize($0.short)
+                )
+            },
+            in: CGRect(x: 0, y: 0, width: geometry.width, height: geometry.bottom)
+        )
+        return ZStack(alignment: .topLeading) {
+            ForEach(Array(marks.enumerated()), id: \.element.milestone.value) { index, mark in
+                let point = geometry.point(reaching: mark.milestone.value, onDay: mark.milestone.dayIndex)
+                Circle()
+                    .fill(TF.settingsAccentBlue)
+                    .overlay(Circle().stroke(TF.settingsCard, lineWidth: 1.5))
+                    .frame(width: 7, height: 7)
+                    .offset(x: point.x - 3.5, y: point.y - 3.5)
+                if let label = labels[index] {
+                    Text(label.isShort ? mark.short : mark.full)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(TF.settingsAccentBlue)
+                        .fixedSize()
+                        .offset(x: label.frame.minX, y: label.frame.minY)
+                }
+            }
+        }
+    }
+
+    static func milestoneTextSize(_ text: String) -> CGSize {
+        let size = (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 10, weight: .semibold)])
+        return CGSize(width: ceil(size.width), height: ceil(size.height))
     }
 
     private func axisLabel(_ text: String) -> some View {
@@ -144,33 +241,34 @@ struct HomeGrowthCard: View {
             .fixedSize()
     }
 
-    static func shortDate(_ date: Date) -> String {
-        let calendar = Calendar.current
-        return "\(calendar.component(.month, from: date))/\(calendar.component(.day, from: date))"
-    }
-
-    static func compactNumber(_ value: Int) -> String {
-        if value >= 10_000, value % 10_000 == 0 {
-            return L("\(value / 10_000) 万", "\(value / 1_000)k")
+    /// "36.5 万" / "365k". Milestones are round, so three digits show them exactly.
+    static func compactNumber(_ value: Int, maxFractionDigits: Int = 3) -> String {
+        func scaled(_ unit: Int) -> String {
+            (Double(value) / Double(unit)).formatted(.number.precision(.fractionLength(0...maxFractionDigits)))
         }
-        if value >= 1_000, value % 1_000 == 0 {
-            return L(HomeFormat.number(value), "\(value / 1_000)k")
+        let english: String
+        switch value {
+        case 1_000_000...: english = "\(scaled(1_000_000))M"
+        case 1_000...: english = "\(scaled(1_000))k"
+        default: english = HomeFormat.number(value)
         }
-        return HomeFormat.number(value)
+        return L(value >= 10_000 ? "\(scaled(10_000)) 万" : HomeFormat.number(value), english)
     }
 
     /// Maps day totals to points: day `i` ends at `position(ofDay: i)` across
-    /// the width, and the curve starts from zero at the left edge.
+    /// the width, and the curve starts from the baseline at the left edge.
     struct CurveGeometry {
+        let baseline: Int
         let cumulative: [Int]
         let width: CGFloat
         let top: CGFloat
         let bottom: CGFloat
 
-        private var peak: Double { Double(max(cumulative.last ?? 0, 1)) }
-
-        private func y(_ value: Double) -> CGFloat {
-            bottom - (bottom - top) * CGFloat(value / peak)
+        private func y(_ value: Int) -> CGFloat {
+            let total = cumulative.last ?? baseline
+            // A few hundred characters on a large total must not fill the chart.
+            let span = max(total - baseline, total / 100, 1)
+            return bottom - (bottom - top) * CGFloat(value - baseline) / CGFloat(span)
         }
 
         private func x(ofDay index: Int) -> CGFloat {
@@ -181,7 +279,7 @@ struct HomeGrowthCard: View {
             Path { path in
                 path.move(to: CGPoint(x: 0, y: bottom))
                 for (index, value) in cumulative.enumerated() {
-                    path.addLine(to: CGPoint(x: x(ofDay: index), y: y(Double(value))))
+                    path.addLine(to: CGPoint(x: x(ofDay: index), y: y(value)))
                 }
             }
         }
@@ -193,14 +291,13 @@ struct HomeGrowthCard: View {
             return path
         }
 
-        /// Where the curve crosses `value` within the day ending at `position`.
-        func point(reaching value: Int, at position: Double) -> CGPoint {
-            let day = max(0, min(cumulative.count - 1, Int((position * Double(cumulative.count)).rounded()) - 1))
-            let before = day > 0 ? cumulative[day - 1] : 0
+        /// Where the curve crosses `value` within `day`.
+        func point(reaching value: Int, onDay day: Int) -> CGPoint {
+            let before = day > 0 ? cumulative[day - 1] : baseline
             let after = cumulative[day]
             let startX = day > 0 ? x(ofDay: day - 1) : 0
             let fraction = after > before ? CGFloat(value - before) / CGFloat(after - before) : 1
-            return CGPoint(x: startX + (x(ofDay: day) - startX) * fraction, y: y(Double(value)))
+            return CGPoint(x: startX + (x(ofDay: day) - startX) * fraction, y: y(value))
         }
     }
 

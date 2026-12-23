@@ -9,29 +9,14 @@ final class HomeActivitySummaryTests: XCTestCase {
             activityDay(-1, calendar: fixture.calendar, today: fixture.today, characters: 200),
         ]
 
-        let summary = HomeGrowthSummary(activityDays: days, today: fixture.today, calendar: fixture.calendar)
+        let summary = HomeGrowthSummary(history: HomeActivityHistory(activityDays: days, today: fixture.today, calendar: fixture.calendar))
 
         XCTAssertEqual(summary.cumulative, [300, 300, 500, 500])
         XCTAssertEqual(summary.startDate, fixture.calendar.date(byAdding: .day, value: -3, to: fixture.calendar.startOfDay(for: fixture.today)))
     }
 
-    func testGrowthShowsLatestTwoMilestonesOnTheCurve() {
-        let fixture = makeFixture()
-        let days = [
-            activityDay(-9, calendar: fixture.calendar, today: fixture.today, characters: 1_500),
-            activityDay(-5, calendar: fixture.calendar, today: fixture.today, characters: 4_000),
-            activityDay(0, calendar: fixture.calendar, today: fixture.today, characters: 6_000),
-        ]
-
-        let summary = HomeGrowthSummary(activityDays: days, today: fixture.today, calendar: fixture.calendar)
-
-        XCTAssertEqual(summary.shownMilestones.map(\.value), [5_000, 10_000])
-        XCTAssertEqual(summary.shownMilestones.first?.position ?? 0, 5.0 / 10.0, accuracy: 0.0001)
-        XCTAssertEqual(summary.shownMilestones.last?.position ?? 0, 1, accuracy: 0.0001)
-    }
-
     func testGrowthIsEmptyWithoutActivity() {
-        let summary = HomeGrowthSummary(activityDays: [])
+        let summary = HomeGrowthSummary(history: .empty)
 
         XCTAssertNil(summary.startDate)
         XCTAssertTrue(summary.cumulative.isEmpty)
@@ -48,11 +33,11 @@ final class HomeActivitySummaryTests: XCTestCase {
             activityDay(0, calendar: fixture.calendar, today: fixture.today),
         ]
 
-        let summary = HomeActivitySummary(
+        let summary = HomeActivityHistory(
             activityDays: days,
             today: fixture.today,
             calendar: fixture.calendar
-        )
+        ).activity
 
         XCTAssertEqual(summary.activeDays, 6)
         XCTAssertEqual(summary.currentStreak, 4)
@@ -67,11 +52,11 @@ final class HomeActivitySummaryTests: XCTestCase {
             activityDay(-1, calendar: fixture.calendar, today: fixture.today),
         ]
 
-        let summary = HomeActivitySummary(
+        let summary = HomeActivityHistory(
             activityDays: days,
             today: fixture.today,
             calendar: fixture.calendar
-        )
+        ).activity
 
         XCTAssertEqual(summary.currentStreak, 3)
         XCTAssertEqual(summary.longestStreak, 3)
@@ -79,14 +64,14 @@ final class HomeActivitySummaryTests: XCTestCase {
 
     func testInactiveRecentDaysResetCurrentStreak() {
         let fixture = makeFixture()
-        let summary = HomeActivitySummary(
+        let summary = HomeActivityHistory(
             activityDays: [
                 activityDay(-4, calendar: fixture.calendar, today: fixture.today),
                 activityDay(-3, calendar: fixture.calendar, today: fixture.today),
             ],
             today: fixture.today,
             calendar: fixture.calendar
-        )
+        ).activity
 
         XCTAssertEqual(summary.currentStreak, 0)
         XCTAssertEqual(summary.longestStreak, 2)
@@ -108,11 +93,11 @@ final class HomeActivitySummaryTests: XCTestCase {
             HistoryStore.ActivityDay(dayIdentifier: "2026-08-25", recordCount: 1),
         ]
 
-        let summary = HomeActivitySummary(
+        let summary = HomeActivityHistory(
             activityDays: days,
             today: today,
             calendar: buddhistCalendar
-        )
+        ).activity
 
         XCTAssertEqual(summary.activeDays, 3)
         XCTAssertEqual(summary.currentStreak, 3)

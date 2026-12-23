@@ -22,6 +22,7 @@ struct Type4MeApp: App {
                 .environment(appDelegate.appUpdater)
                 .environment(appDelegate.navigationModel)
                 .environment(appDelegate.askAnythingCoordinator)
+                .environment(appDelegate.permissionGuideModel)
         }
         .defaultSize(width: 1200, height: 800)
         .defaultPosition(.center)

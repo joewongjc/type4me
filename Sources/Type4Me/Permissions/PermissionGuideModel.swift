@@ -17,11 +17,12 @@ final class PermissionGuideModel {
     /// time grant; a denied state sends the user to Settings.
     var micGranted: Bool = false
 
-    /// Whether the app has Accessibility (`AXIsProcessTrusted`). The
-    /// drag-to-authorize flow always offers the same CTA regardless of
-    /// whether the user has a stale entry from a previous install —
-    /// macOS accepts a fresh drop even when a conflicting entry exists.
+    /// Whether the app has Accessibility for all apps.
     var accessibilityGranted: Bool = false
+
+    /// System Settings still lists the app as allowed, but for an older
+    /// signature, so macOS refuses it until the entry is removed.
+    var hasStaleAccessibilityGrant: Bool = false
 
     /// Speech recognition authorization (optional, used when Apple Speech ASR is selected).
     var speechGranted: Bool = false
@@ -52,11 +53,21 @@ final class PermissionGuideModel {
     // MARK: - Dependencies
 
     private let dragOverlay = PermissionDragOverlayController()
+    private let grantGuide = AccessibilityGrantGuideController()
+    private let grantRecord: AccessibilityGrantRecord
+    private let hasAccess: () -> Bool
+    /// Replaced in tests, which must not take the focus.
+    @ObservationIgnored var activateApp: () -> Void = { NSApp.activate(ignoringOtherApps: true) }
     private var appActiveObserver: NSObjectProtocol?
 
     // MARK: - Lifecycle
 
-    init() {
+    init(
+        grantRecord: AccessibilityGrantRecord = AccessibilityGrantRecord(),
+        hasAccess: @escaping () -> Bool = { PermissionManager.hasAccessibilityPermission }
+    ) {
+        self.grantRecord = grantRecord
+        self.hasAccess = hasAccess
         refresh()
         observeAppActivation()
     }
@@ -65,13 +76,20 @@ final class PermissionGuideModel {
 
     func refresh() {
         micGranted = PermissionManager.hasMicrophonePermission
-        accessibilityGranted = PermissionManager.hasAccessibilityPermission
+        accessibilityGranted = hasAccess()
         speechGranted = PermissionManager.hasSpeechRecognitionPermission
         isAppleASRSelected = (KeychainService.selectedASRProvider == .apple)
 
+        hasStaleAccessibilityGrant = !accessibilityGranted && grantRecord.isStale
+
         if accessibilityGranted {
+            grantRecord.noteGranted()
             if isDragOverlayShown {
+                // Whichever notices first, this or the guide's own check, the
+                // flow has to end the same way.
                 dismissDragOverlay()
+                accessibilityFlowDidSucceed()
+                return
             }
             if let probe = hotkeyProbe {
                 let tapOk = probe()
@@ -130,37 +148,62 @@ final class PermissionGuideModel {
         }
     }
 
-    /// Open System Settings to Accessibility and surface the drag overlay
-    /// pinned under its window.
+    /// Open the Accessibility page of System Settings and guide the user
+    /// through it: a checklist beside the window on macOS 27.3 and later, the
+    /// drag overlay below it on earlier versions.
     ///
-    /// When the overlay's poll detects `AXIsProcessTrusted()` flipping to
-    /// true, we dismiss the overlay, refresh state, and bring the host
-    /// window back to the front.
+    /// Once access arrives the guide closes, `refresh()` starts the hotkey
+    /// listener and the host window returns to the front.
     func beginAccessibilityFlow(hostRaiseCallback: (() -> Void)? = nil) {
         if let hostRaiseCallback {
             self.onFlowCompleteOrRaise = hostRaiseCallback
         }
+        // The button may be older than the grant.
+        refresh()
+        guard !accessibilityGranted else { return }
+        dismissDragOverlay()
         PermissionManager.openAccessibilitySettings()
         isDragOverlayShown = true
-        dragOverlay.show(
-            appName: "Type4Me"
-        ) { [weak self] in
-            Task { @MainActor in
-                guard let self else { return }
-                self.isDragOverlayShown = false
-                self.refresh()
-                NSApp.activate(ignoringOtherApps: true)
-                if let raise = self.onFlowCompleteOrRaise {
-                    raise()
-                } else {
-                    AppDelegate.openPermissionGuideAction?()
-                }
-            }
+
+        let pane = AccessibilitySettingsPane.current
+        switch pane.layout {
+        case .protectionOverride:
+            grantGuide.show(
+                hasStaleEntry: hasStaleAccessibilityGrant,
+                removeOldEntry: { await AccessibilityGrantReset.removeOwnEntry() },
+                onGranted: { [weak self] in self?.accessibilityFlowDidSucceed() },
+                onDismissed: { [weak self] in self?.isDragOverlayShown = false },
+                onOldEntryRemoved: { [weak self] in self?.oldEntryWasRemoved() }
+            )
+        case .switchList:
+            dragOverlay.show(
+                appName: InstalledAppIdentity.current().name,
+                permissionName: pane.title,
+                onGranted: { [weak self] in self?.accessibilityFlowDidSucceed() },
+                onDismissed: { [weak self] in self?.isDragOverlayShown = false }
+            )
         }
+    }
+
+    private func accessibilityFlowDidSucceed() {
+        isDragOverlayShown = false
+        refresh()
+        activateApp()
+        if let raise = onFlowCompleteOrRaise {
+            raise()
+        } else {
+            AppDelegate.openPermissionGuideAction?()
+        }
+    }
+
+    func oldEntryWasRemoved() {
+        grantRecord.forget()
+        refresh()
     }
 
     func dismissDragOverlay() {
         dragOverlay.dismiss()
+        grantGuide.dismiss()
         isDragOverlayShown = false
     }
 

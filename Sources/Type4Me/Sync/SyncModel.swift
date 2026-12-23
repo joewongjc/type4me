@@ -18,6 +18,12 @@ struct SyncStamp: Comparable, Hashable, Sendable {
         SyncStamp(millis: 0, counter: 0, device: device)
     }
 
+    /// For a setting nobody has chosen here yet: also older than any real
+    /// change, but newer than what a joining Mac brings along.
+    static func neverChosen(device: String) -> SyncStamp {
+        SyncStamp(millis: 0, counter: 1, device: device)
+    }
+
     static func < (lhs: SyncStamp, rhs: SyncStamp) -> Bool {
         (lhs.millis, lhs.counter, lhs.device) < (rhs.millis, rhs.counter, rhs.device)
     }

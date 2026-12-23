@@ -26,6 +26,7 @@ enum SyncedPreferences {
         "tf_floatingBarPlacement", "tf_showLiveTranscript", "tf_showRecordingModeName",
         "tf_showRecordingModelName", "tf_showRecordingProviderName", "tf_showCancelButton",
         "tf_showFinishButton", "tf_showTooltips", "tf_hoverTranscriptPreview", "tf_homeHideContent",
+        "tf_homeGrowthRange",
         "tf_homeModesExpanded",
     ]
 
@@ -39,6 +40,7 @@ enum SyncedPreferences {
         "tf_microphonePriorityEntries", "tf_microphonePriorityOrder", "tf_microphoneSelectionMode",
         "tf_selectedSpeakerUID", "tf_audioPreparedCaptureSession", "tf_savedSystemVolume",
         "tf_savedSystemVolumeTransaction", "tf_launchAtLogin", "tf_didInitialLoginItemSetup",
+        "tf_accessibilityGrantRequirement",
         // Local models installed on this Mac
         "tf_sensevoiceEnabled", "tf_qwen3FinalEnabled", "tf_qwen3SpeculativeEnabled", "tf_selectedStreamingModel",
         // State, counters and one-time migrations
@@ -79,6 +81,11 @@ struct SyncPreferencesSource: SyncSource, @unchecked Sendable {
         guard SyncedPreferences.shortcuts.contains(id), let kept = Self.decode(kept), kept.value == nil
         else { return nil }
         return other
+    }
+
+    func isUnset(_ data: Data) -> Bool {
+        guard let decoded = Self.decode(data) else { return false }
+        return decoded.value == nil
     }
 
     func load(full: Bool) async throws -> SyncLoad {

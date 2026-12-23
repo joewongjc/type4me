@@ -9,7 +9,9 @@ import sys
 import os
 
 # --- Config ---
-API_KEY = "1a3754d5-5aa3-4e74-a366-ef252d32bfea"
+API_KEY = os.environ.get("ARK_API_KEY")
+if not API_KEY:
+    sys.exit("Error: please set ARK_API_KEY environment variable")
 BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
 MODEL = "doubao-seed-2-0-lite-260215"
 DB_PATH = os.path.expanduser("~/Library/Application Support/Type4Me/history.db")
