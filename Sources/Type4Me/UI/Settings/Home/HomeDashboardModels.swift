@@ -30,6 +30,66 @@ enum HomeModeUsage {
     }
 }
 
+/// Days of use, parsed once when the data is loaded. Reading the day
+/// identifiers is the slow part; switching the chart's range only slices this.
+struct HomeActivityHistory: Equatable {
+    static let empty = HomeActivityHistory(activityDays: [])
+
+    /// Every day from the first day of use through today, each at its first
+    /// moment. That is not always midnight: some time zones skip it when
+    /// daylight saving time starts.
+    let dates: [Date]
+    /// Running total of characters at the end of each day in `dates`.
+    let totals: [Int]
+    let activity: HomeActivitySummary
+    let calendar: Calendar
+
+    init(
+        activityDays: [HistoryStore.ActivityDay],
+        today: Date = Date(),
+        calendar inputCalendar: Calendar = .current
+    ) {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = inputCalendar.timeZone
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+
+        var perDay: [Date: Int] = [:]
+        for day in activityDays where day.recordCount > 0 {
+            guard let date = formatter.date(from: day.dayIdentifier).map(calendar.startOfDay(for:)) else { continue }
+            perDay[date, default: 0] += day.characterCount
+        }
+
+        let localToday = calendar.startOfDay(for: today)
+        var dates: [Date] = []
+        var totals: [Int] = []
+        var running = 0
+        var cursor = perDay.keys.min()
+        while let date = cursor, date <= localToday {
+            running += perDay[date] ?? 0
+            dates.append(date)
+            totals.append(running)
+            cursor = calendar.startOfDay(byAdding: 1, to: date)
+        }
+
+        self.dates = dates
+        self.totals = totals
+        self.calendar = calendar
+        activity = HomeActivitySummary(activeDates: Set(perDay.keys), today: today, calendar: calendar)
+    }
+}
+
+extension Calendar {
+    /// The first moment of the day `days` away. Adding days alone keeps the time
+    /// of day, so after a day without midnight every later day would be off.
+    func startOfDay(byAdding days: Int, to date: Date) -> Date? {
+        self.date(byAdding: .day, value: days, to: date).map(startOfDay(for:))
+    }
+}
+
 /// How much of the running total Home's chart shows.
 enum HomeGrowthRange: String, CaseIterable, Identifiable {
     case oneMonth = "1m"
@@ -50,7 +110,13 @@ enum HomeGrowthRange: String, CaseIterable, Identifiable {
 
     var title: String {
         guard let months else { return L("全部", "All") }
-        return L("\(months) 个月", "\(months)M")
+        return L("\(months) 个月", "\(months) mo")
+    }
+
+    /// For the characters added during the range, and for VoiceOver.
+    var longTitle: String {
+        guard let months else { return L("全部", "All time") }
+        return L("近 \(months) 个月", months == 1 ? "Past month" : "Past \(months) months")
     }
 }
 
@@ -73,73 +139,54 @@ struct HomeGrowthSummary: Equatable {
     /// Ranges shorter than the time used, then `.all`.
     let availableRanges: [HomeGrowthRange]
     let startDate: Date?
+    let today: Date?
     /// Total before `startDate`, where the curve begins.
     let baseline: Int
     /// Lifetime running total at the end of each shown day.
     let cumulative: [Int]
     let milestones: [Milestone]
+    let calendar: Calendar
 
     /// Characters added during the range.
-    var added: Int { (cumulative.last ?? baseline) - baseline }
+    var added: Int { total - baseline }
+    var total: Int { cumulative.last ?? baseline }
 
-    init(
-        activityDays: [HistoryStore.ActivityDay],
-        range requestedRange: HomeGrowthRange = .all,
-        today: Date = Date(),
-        calendar inputCalendar: Calendar = .current
-    ) {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = inputCalendar.timeZone
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd"
+    init(history: HomeActivityHistory, range requestedRange: HomeGrowthRange = .all) {
+        let dates = history.dates
+        calendar = history.calendar
+        today = dates.last
 
-        let localToday = calendar.startOfDay(for: today)
-        var perDay: [Date: Int] = [:]
-        for day in activityDays where day.recordCount > 0 {
-            guard let date = formatter.date(from: day.dayIdentifier).map(calendar.startOfDay(for:)),
-                  date <= localToday else { continue }
-            perDay[date, default: 0] += day.characterCount
+        // Where each range starts in `dates`, if that leaves something out.
+        func startIndex(_ range: HomeGrowthRange) -> Int? {
+            guard let months = range.months, let first = dates.first, let last = dates.last,
+                  let start = history.calendar.date(byAdding: .month, value: -months, to: last)
+                      .map(history.calendar.startOfDay(for:)),
+                  start > first else { return nil }
+            return dates.firstIndex { $0 >= start }
         }
-        guard let firstUse = perDay.keys.min() else {
-            range = .all
-            availableRanges = [.all]
-            startDate = nil
-            baseline = 0
-            cumulative = []
-            milestones = []
-            return
-        }
-
-        func rangeStart(_ range: HomeGrowthRange) -> Date {
-            guard let months = range.months,
-                  let date = calendar.date(byAdding: .month, value: -months, to: localToday) else { return firstUse }
-            return calendar.startOfDay(for: date)
-        }
-        let available = HomeGrowthRange.allCases.filter { $0 == .all || rangeStart($0) > firstUse }
-        let shownRange = available.contains(requestedRange) ? requestedRange : .all
-        let start = rangeStart(shownRange)
-        let before = perDay.reduce(0) { $1.key < start ? $0 + $1.value : $0 }
-
-        let dayCount = (calendar.dateComponents([.day], from: start, to: localToday).day ?? 0) + 1
-        let dates = (0..<dayCount).compactMap { calendar.date(byAdding: .day, value: $0, to: start) }
-        var running = before
-        let totals = dates.map { date in
-            running += perDay[date] ?? 0
-            return running
-        }
-
-        range = shownRange
-        availableRanges = available
-        startDate = start
+        let start = startIndex(requestedRange) ?? 0
+        range = start > 0 ? requestedRange : .all
+        availableRanges = HomeGrowthRange.allCases.filter { $0 == .all || startIndex($0) != nil }
+        startDate = dates.isEmpty ? nil : dates[start]
+        let before = start > 0 ? history.totals[start - 1] : 0
+        let totals = Array(history.totals[start...])
         baseline = before
         cumulative = totals
-        milestones = Self.milestoneValues(after: before, through: running).compactMap { value in
+        milestones = Self.milestoneValues(after: before, through: totals.last ?? before).compactMap { value in
             guard let index = totals.firstIndex(where: { $0 >= value }) else { return nil }
-            return Milestone(value: value, date: dates[index], dayIndex: index)
+            return Milestone(value: value, date: dates[start + index], dayIndex: index)
         }
+    }
+
+    /// "4/15", with the year when it is not this year's: "25/4/15" or "4/15/25".
+    func shortDate(_ date: Date) -> String {
+        let day = calendar.dateComponents([.year, .month, .day], from: date)
+        guard let year = day.year, let month = day.month, let dayOfMonth = day.day else { return "" }
+        if let today, calendar.component(.year, from: today) != year {
+            let shortYear = String(format: "%02d", year % 100)
+            return L("\(shortYear)/\(month)/\(dayOfMonth)", "\(month)/\(dayOfMonth)/\(shortYear)")
+        }
+        return "\(month)/\(dayOfMonth)"
     }
 
     /// Round totals passed on the way from `start` to `end`: multiples of the

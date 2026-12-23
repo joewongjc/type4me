@@ -78,13 +78,16 @@ struct HomeGrowthCard: View {
         .dashboardCard()
     }
 
+    /// The English title leaves less room for the ranges.
+    private static var rangePadding: CGFloat { AppLanguage.current == .zh ? 6 : 4 }
+
     @ViewBuilder
-    private var header: some View {
+    var header: some View {
         let title = L("累计字数", "Total characters")
         if summary.availableRanges.count > 1 {
-            HStack(spacing: 8) {
+            HStack(spacing: 0) {
                 homeCardTitle(title)
-                Spacer(minLength: 0)
+                Spacer(minLength: 8)
                 LiquidGlassTabPicker(
                     items: summary.availableRanges,
                     selection: summary.range,
@@ -94,10 +97,13 @@ struct HomeGrowthCard: View {
                     Text(item.title)
                         .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
                         .foregroundStyle(isSelected ? TF.settingsText : TF.settingsTextSecondary)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, Self.rangePadding)
                         .frame(height: 18)
+                        .accessibilityLabel(item.longTitle)
                 }
                 .fixedSize()
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel(L("时间段", "Time range"))
             }
             // The picker is taller than the title; the card keeps its height.
             .frame(height: 19)
@@ -151,6 +157,9 @@ struct HomeGrowthCard: View {
                 }
             }
             .frame(minHeight: labelSpace + minPlotHeight + axisSpace, maxHeight: .infinity)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(L("累计字数图，\(summary.range.longTitle)", "Total characters chart, \(summary.range.longTitle)"))
+            .accessibilityValue(chartDescription(from: startDate))
         } else {
             Text(L("说出第一句话后，这里会画出你的累计字数。", "Your running total appears here after your first dictation."))
                 .font(.system(size: 12))
@@ -160,24 +169,36 @@ struct HomeGrowthCard: View {
         }
     }
 
-    private func startLabel(_ date: Date) -> String {
-        let day = Self.shortDate(date)
+    func startLabel(_ date: Date) -> String {
+        let day = summary.shortDate(date)
         return summary.range == .all
             ? L("\(day) 开始", "Since \(day)")
             : "\(day) · \(Self.compactNumber(summary.baseline, maxFractionDigits: 1))"
     }
 
-    private var endLabel: String {
-        let today = L("今天", "Today")
-        return summary.range == .all
-            ? today
-            : "\(today) +\(Self.compactNumber(summary.added, maxFractionDigits: 1))"
+    /// Names the range, because "Today +109k" reads as one day's count.
+    var endLabel: String {
+        summary.range == .all
+            ? L("今天", "Today")
+            : "\(summary.range.longTitle) +\(Self.compactNumber(summary.added, maxFractionDigits: 1))"
+    }
+
+    func chartDescription(from startDate: Date) -> String {
+        let start = summary.shortDate(startDate)
+        let from = HomeFormat.number(summary.baseline)
+        let to = HomeFormat.number(summary.total)
+        let milestones = summary.milestones.map(milestoneText)
+        return ([L("\(start) 到今天，从 \(from) 字到 \(to) 字", "\(start) to today, from \(from) to \(to)")] + milestones)
+            .joined(separator: L("；", "; "))
+    }
+
+    private func milestoneText(_ milestone: HomeGrowthSummary.Milestone) -> String {
+        "\(Self.compactNumber(milestone.value)) · \(summary.shortDate(milestone.date))"
     }
 
     private func milestoneMarks(geometry: CurveGeometry) -> some View {
         let marks = summary.milestones.map { milestone in
-            let short = Self.compactNumber(milestone.value)
-            return (milestone: milestone, short: short, full: "\(short) · \(Self.shortDate(milestone.date))")
+            (milestone: milestone, short: Self.compactNumber(milestone.value), full: milestoneText(milestone))
         }
         let labels = HomeMilestoneLayout.labels(
             for: marks.map {
@@ -197,20 +218,18 @@ struct HomeGrowthCard: View {
                     .overlay(Circle().stroke(TF.settingsCard, lineWidth: 1.5))
                     .frame(width: 7, height: 7)
                     .offset(x: point.x - 3.5, y: point.y - 3.5)
-                    .accessibilityLabel(mark.full)
                 if let label = labels[index] {
                     Text(label.isShort ? mark.short : mark.full)
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(TF.settingsAccentBlue)
                         .fixedSize()
                         .offset(x: label.frame.minX, y: label.frame.minY)
-                        .accessibilityHidden(true)
                 }
             }
         }
     }
 
-    private static func milestoneTextSize(_ text: String) -> CGSize {
+    static func milestoneTextSize(_ text: String) -> CGSize {
         let size = (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 10, weight: .semibold)])
         return CGSize(width: ceil(size.width), height: ceil(size.height))
     }
@@ -220,11 +239,6 @@ struct HomeGrowthCard: View {
             .font(.system(size: 9.5, weight: .medium))
             .foregroundStyle(TF.settingsTextTertiary)
             .fixedSize()
-    }
-
-    static func shortDate(_ date: Date) -> String {
-        let calendar = Calendar.current
-        return "\(calendar.component(.month, from: date))/\(calendar.component(.day, from: date))"
     }
 
     /// "36.5 万" / "365k". Milestones are round, so three digits show them exactly.

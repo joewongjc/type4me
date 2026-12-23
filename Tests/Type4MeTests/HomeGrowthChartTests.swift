@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import XCTest
 @testable import Type4Me
 
@@ -16,8 +18,31 @@ final class HomeGrowthChartTests: XCTestCase {
         _ days: [String: Int], range: HomeGrowthRange = .all, today: Date
     ) -> HomeGrowthSummary {
         HomeGrowthSummary(
-            activityDays: days.map { .init(dayIdentifier: $0.key, recordCount: 1, characterCount: $0.value) },
-            range: range, today: today, calendar: calendar)
+            history: HomeActivityHistory(
+                activityDays: days.map { .init(dayIdentifier: $0.key, recordCount: 1, characterCount: $0.value) },
+                today: today, calendar: calendar),
+            range: range)
+    }
+
+    private func identifier(_ date: Date, in calendar: Calendar) -> String {
+        let day = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", day.year!, day.month!, day.day!)
+    }
+
+    private func inBothLanguages(_ body: (String) throws -> Void) rethrows {
+        let saved = UserDefaults.standard.string(forKey: "tf_language")
+        defer { UserDefaults.standard.set(saved, forKey: "tf_language") }
+        for language in ["zh", "en"] {
+            UserDefaults.standard.set(language, forKey: "tf_language")
+            try body(language)
+        }
+    }
+
+    @MainActor
+    private func card(_ summary: HomeGrowthSummary) -> HomeGrowthCard {
+        HomeGrowthCard(
+            summary: summary, range: .constant(summary.range), activity: HomeActivityHistory.empty.activity,
+            totalCharacters: 0, totalDuration: 0, savedDuration: 0, averageSpeed: 0)
     }
 
     // MARK: - Ranges
@@ -66,6 +91,44 @@ final class HomeGrowthChartTests: XCTestCase {
         XCTAssertEqual(remembered.range, .all)
         XCTAssertEqual(remembered.baseline, 0)
         XCTAssertEqual(remembered.startDate, date(2026, 6, 22))
+    }
+
+    /// In these zones daylight saving time starts at midnight, so that day has
+    /// none. Every start must still find all days after it, and streaks must
+    /// run through it.
+    func testDaysWithoutMidnight() throws {
+        let cases: [(zone: String, day: (Int, Int, Int))] = [
+            ("Africa/Cairo", (2026, 4, 24)), ("Asia/Beirut", (2026, 3, 29)),
+            ("America/Santiago", (2026, 9, 6)), ("America/Havana", (2026, 3, 8)),
+        ]
+        for (zone, day) in cases {
+            var local = Calendar(identifier: .gregorian)
+            local.timeZone = try XCTUnwrap(TimeZone(identifier: zone))
+            let skipped = local.date(from: DateComponents(year: day.0, month: day.1, day: day.2, hour: 12))!
+            XCTAssertNotEqual(local.component(.hour, from: local.startOfDay(for: skipped)), 0, "\(zone) still has no midnight")
+
+            for range in HomeGrowthRange.allCases {
+                // For .all the first day of use is the one without midnight.
+                let first = range == .all ? skipped : local.date(byAdding: .day, value: -40, to: skipped)!
+                let today = local.date(byAdding: .month, value: range.months ?? 2, to: skipped)!
+                var days: [HistoryStore.ActivityDay] = []
+                var date = first
+                while date <= today {
+                    days.append(.init(dayIdentifier: identifier(date, in: local), recordCount: 1, characterCount: 100))
+                    date = local.date(byAdding: .day, value: 1, to: date)!
+                }
+                let history = HomeActivityHistory(activityDays: days, today: today, calendar: local)
+                let result = HomeGrowthSummary(history: history, range: range)
+                let context = "\(zone) \(range)"
+                XCTAssertEqual(result.range, range, context)
+                XCTAssertEqual(result.startDate.map { identifier($0, in: local) }, identifier(skipped, in: local), context)
+                XCTAssertEqual(result.baseline, range == .all ? 0 : 4_000, context)
+                XCTAssertEqual(result.total, days.count * 100, context)
+                XCTAssertEqual(result.today.map { identifier($0, in: local) }, identifier(today, in: local), context)
+                XCTAssertEqual(history.activity.currentStreak, days.count, context)
+                XCTAssertEqual(history.activity.longestStreak, days.count, context)
+            }
+        }
     }
 
     func testRangeWithoutDictationStaysFlat() {
@@ -144,8 +207,56 @@ final class HomeGrowthChartTests: XCTestCase {
 
     // MARK: - Labels
 
-    /// Labels stay inside the plot and clear of each other and of the curve,
-    /// for early, late, steady and one-day growth at small and large sizes.
+    @MainActor
+    func testDatesShowTheYearWhenItIsNotThisYears() {
+        let days = ["2024-11-03": 60_000, "2025-04-15": 60_000, "2026-01-01": 60_000, "2026-02-10": 60_000]
+        let today = date(2026, 2, 22)
+        inBothLanguages { language in
+            let all = summary(days, today: today)
+            XCTAssertEqual(all.milestones.map { all.shortDate($0.date) }, language == "zh"
+                ? ["24/11/3", "25/4/15", "1/1", "2/10"] : ["11/3/24", "4/15/25", "1/1", "2/10"])
+            XCTAssertEqual(card(all).startLabel(all.startDate!), language == "zh" ? "24/11/3 开始" : "Since 11/3/24")
+
+            let threeMonths = summary(days, range: .threeMonths, today: today)
+            XCTAssertEqual(card(threeMonths).startLabel(threeMonths.startDate!),
+                           language == "zh" ? "25/11/22 · 12 万" : "11/22/25 · 120k")
+        }
+    }
+
+    /// The number is for the whole range, so the label must not say "Today".
+    @MainActor
+    func testAddedCharactersNameTheRange() {
+        let days = ["2025-01-01": 200_000, "2026-08-22": 109_400]
+        inBothLanguages { language in
+            let labels = HomeGrowthRange.allCases.map { card(summary(days, range: $0, today: date(2026, 8, 22))).endLabel }
+            XCTAssertEqual(labels, language == "zh"
+                ? ["近 1 个月 +10.9 万", "近 3 个月 +10.9 万", "近 6 个月 +10.9 万", "今天"]
+                : ["Past month +109.4k", "Past 3 months +109.4k", "Past 6 months +109.4k", "Today"])
+        }
+    }
+
+    @MainActor
+    func testHeaderAndAxisLabelsFitTheCard() {
+        // 300 pt side column minus the card's padding.
+        let width: CGFloat = 268
+        func textWidth(_ text: String) -> CGFloat {
+            (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 9.5, weight: .medium)]).width
+        }
+        inBothLanguages { language in
+            let days = ["2020-01-01": 98_765_432, "2025-12-22": 12_345_678]
+            for range in HomeGrowthRange.allCases {
+                let result = card(summary(days, range: range, today: date(2026, 1, 21)))
+                let header = NSHostingView(rootView: result.header.fixedSize()).fittingSize.width
+                XCTAssertLessThanOrEqual(header, width, "\(language) \(range)")
+                let axis = textWidth(result.startLabel(result.summary.startDate!)) + textWidth(result.endLabel)
+                XCTAssertLessThanOrEqual(axis + 8, width, "\(language) \(range)")
+            }
+        }
+    }
+
+    /// Labels stay inside the plot and clear of each other, of the dots and of
+    /// the curve: for early, late, steady and one-day growth, from zero and
+    /// within a range, in both languages, with and without years.
     func testMilestoneLabelsNeverCollide() {
         let shapes: [String: (Double) -> Double] = [
             "steady": { $0 },
@@ -154,43 +265,65 @@ final class HomeGrowthChartTests: XCTestCase {
             "plateau": { $0 < 0.1 ? $0 * 5 : ($0 < 0.8 ? 0.5 : 0.5 + ($0 - 0.8) * 2.5) },
             "one day": { $0 < 0.5 ? 0 : 1 },
         ]
-        for (name, shape) in shapes {
-            for total in [3_000, 50_000, 372_000, 699_999, 1_200_000] {
-                for height in stride(from: CGFloat(64), through: 260, by: 28) {
-                    let cumulative = (1...200).map { Int((shape(Double($0) / 200) * Double(total)).rounded()) }
-                    let bottom = 17 + height
-                    let geometry = HomeGrowthCard.CurveGeometry(
-                        baseline: 0, cumulative: cumulative, width: 268, top: 17, bottom: bottom)
-                    let points = HomeGrowthSummary.milestoneValues(after: 0, through: total).map { value in
-                        geometry.point(reaching: value, onDay: cumulative.firstIndex { $0 >= value }!)
-                    }
-                    let labels = HomeMilestoneLayout.labels(
-                        for: points.map { .init(point: $0, fullSize: CGSize(width: 74, height: 13), shortSize: CGSize(width: 34, height: 13)) },
-                        in: CGRect(x: 0, y: 0, width: 268, height: bottom))
-                    let frames = labels.compactMap { $0?.frame }
-                    let curve = Self.samples(along: cumulative, geometry: geometry)
-                    let context = "\(name) \(total) \(height)"
-
-                    XCTAssertEqual(labels.count, points.count)
-                    XCTAssertNotNil(labels.last ?? nil, "the newest milestone keeps its label: \(context)")
-                    for (index, frame) in frames.enumerated() {
-                        XCTAssertTrue(CGRect(x: 0, y: 0, width: 268, height: bottom).contains(frame), context)
-                        XCTAssertFalse(frames[(index + 1)...].contains(where: frame.intersects), context)
-                        XCTAssertFalse(points.contains(where: frame.contains), context)
-                        XCTAssertFalse(curve.contains(where: frame.contains), context)
+        let spans = [
+            (0, 3_000), (0, 50_000), (0, 372_000), (0, 699_999), (0, 1_200_000), (0, 12_345_678),
+            (262_300, 371_610), (180_000, 371_610), (365_000, 371_610), (9_500_000, 10_400_000),
+        ]
+        inBothLanguages { language in
+            for (name, shape) in shapes {
+                for (baseline, total) in spans {
+                    for dayCount in [31, 200] {
+                        let cumulative = (1...dayCount).map {
+                            baseline + Int((shape(Double($0) / Double(dayCount)) * Double(total - baseline)).rounded())
+                        }
+                        let values = HomeGrowthSummary.milestoneValues(after: baseline, through: total)
+                        for height in stride(from: CGFloat(63), through: 260, by: 28) {
+                            for day in ["12/28", "25/12/28"] {
+                                checkLabels(
+                                    cumulative: cumulative, baseline: baseline, values: values, day: day, height: height,
+                                    context: "\(language) \(name) \(baseline)-\(total) \(dayCount)d \(height) \(day)")
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    /// Points on the curve, about one per half point of height.
-    private static func samples(along cumulative: [Int], geometry: HomeGrowthCard.CurveGeometry) -> [CGPoint] {
-        cumulative.indices.flatMap { day -> [CGPoint] in
-            let before = day > 0 ? cumulative[day - 1] : 0
-            let rise = cumulative[day] - before
-            let steps = max(1, rise * 500 / max(cumulative.last ?? 1, 1))
-            return (0...steps).map { geometry.point(reaching: before + rise * $0 / steps, onDay: day) }
+    private func checkLabels(
+        cumulative: [Int], baseline: Int, values: [Int], day: String, height: CGFloat, context: String
+    ) {
+        let bounds = CGRect(x: 0, y: 0, width: 268, height: 17 + height)
+        let geometry = HomeGrowthCard.CurveGeometry(
+            baseline: baseline, cumulative: cumulative, width: bounds.width, top: 17, bottom: bounds.height)
+        let points = values.map { value in geometry.point(reaching: value, onDay: cumulative.firstIndex { $0 >= value }!) }
+        let labels = HomeMilestoneLayout.labels(for: zip(values, points).map { value, point in
+            let short = HomeGrowthCard.compactNumber(value)
+            return .init(point: point, fullSize: HomeGrowthCard.milestoneTextSize("\(short) · \(day)"),
+                         shortSize: HomeGrowthCard.milestoneTextSize(short))
+        }, in: bounds)
+        XCTAssertEqual(labels.count, points.count, context)
+        if !points.isEmpty { XCTAssertNotNil(labels.last ?? nil, "the newest milestone keeps its label: \(context)") }
+
+        let frames = labels.compactMap { $0?.frame }
+        let curve = geometry.line().cgPath.copy(strokingWithWidth: 1.6, lineCap: .round, lineJoin: .round, miterLimit: 10)
+        for (index, frame) in frames.enumerated() {
+            XCTAssertTrue(bounds.contains(frame), context)
+            XCTAssertFalse(frames[(index + 1)...].contains(where: frame.intersects), context)
+            XCTAssertFalse(points.contains { frame.intersects(CGRect(x: $0.x - 3.5, y: $0.y - 3.5, width: 7, height: 7)) }, context)
+            XCTAssertFalse(curve.intersects(CGPath(rect: frame, transform: nil)), context)
+        }
+    }
+
+    // MARK: - Accessibility
+
+    @MainActor
+    func testChartDescribesItself() {
+        let result = summary(["2026-01-01": 90_000, "2026-08-01": 25_000], range: .oneMonth, today: date(2026, 8, 22))
+        inBothLanguages { language in
+            XCTAssertEqual(card(result).chartDescription(from: result.startDate!), language == "zh"
+                ? "7/22 到今天，从 90,000 字到 115,000 字；9.5 万 · 8/1；10 万 · 8/1；10.5 万 · 8/1；11 万 · 8/1；11.5 万 · 8/1"
+                : "7/22 to today, from 90,000 to 115,000; 95k · 8/1; 100k · 8/1; 105k · 8/1; 110k · 8/1; 115k · 8/1")
         }
     }
 
@@ -204,7 +337,7 @@ final class HomeGrowthChartTests: XCTestCase {
         XCTAssertEqual(HomeGrowthCard.compactNumber(365_000), "36.5 万")
         XCTAssertEqual(HomeGrowthCard.compactNumber(284_321, maxFractionDigits: 1), "28.4 万")
         UserDefaults.standard.set("en", forKey: "tf_language")
-        XCTAssertEqual(HomeGrowthRange.allCases.map(\.title), ["1M", "3M", "6M", "All"])
+        XCTAssertEqual(HomeGrowthRange.allCases.map(\.title), ["1 mo", "3 mo", "6 mo", "All"])
         XCTAssertEqual(HomeGrowthCard.compactNumber(300_000), "300k")
         XCTAssertEqual(HomeGrowthCard.compactNumber(1_025_000), "1.025M")
         XCTAssertEqual(HomeGrowthCard.compactNumber(284_321, maxFractionDigits: 1), "284.3k")
