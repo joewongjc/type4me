@@ -564,4 +564,32 @@ final class DoubaoChatClientTests: XCTestCase {
         XCTAssertEqual(detail?.count, 201)
         XCTAssertEqual(detail?.hasSuffix("…"), true)
     }
+
+    func testCustomBaseURLTrailingSlashesAreStripped() throws {
+        for raw in [
+            "https://example.openai.azure.com/openai/v1/",
+            "https://example.openai.azure.com/openai/v1//",
+            "  https://example.openai.azure.com/openai/v1/  ",
+        ] {
+            let config = try XCTUnwrap(OpenAICompatibleLLMConfig<CustomLLMTag>(credentials: [
+                "apiKey": "test",
+                "model": "gpt-5-mini",
+                "baseURL": raw,
+            ]))
+            XCTAssertEqual(config.baseURL, "https://example.openai.azure.com/openai/v1")
+            XCTAssertEqual(
+                config.toLLMConfig().baseURL + "/chat/completions",
+                "https://example.openai.azure.com/openai/v1/chat/completions"
+            )
+        }
+    }
+
+    func testCustomBaseURLWithoutTrailingSlashIsUnchanged() throws {
+        let config = try XCTUnwrap(OpenAICompatibleLLMConfig<CustomLLMTag>(credentials: [
+            "apiKey": "test",
+            "model": "gpt-5-mini",
+            "baseURL": "https://gateway.example.com/v1",
+        ]))
+        XCTAssertEqual(config.baseURL, "https://gateway.example.com/v1")
+    }
 }
