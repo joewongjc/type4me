@@ -175,8 +175,10 @@ enum VolcProtocol: Sendable {
             + "limit=\(inline.limit) dropped=\(inline.dropped)"
     }
 
-    /// Conservative estimate: one token per CJK character, and one token per
-    /// three characters of each Latin/digit run.
+    /// Low estimate: one token per CJK character, and one token per three
+    /// characters of each Latin/digit run. Volcano documents one to two tokens
+    /// per Chinese character, so it may still cut the end of what is sent; a
+    /// higher estimate would hold back words that fit.
     static func estimatedTokenCount(_ word: String) -> Int {
         var tokens = 0
         var latinRun = 0

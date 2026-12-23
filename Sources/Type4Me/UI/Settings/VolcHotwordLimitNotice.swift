@@ -47,8 +47,8 @@ struct VolcHotwordLimitNotice: View {
             )
         case .tokens:
             return L(
-                "二遍识别已关闭，仅 \(inline.words.count) 条生效",
-                "Two-pass is off; only \(inline.words.count) in use"
+                "二遍识别已关闭，仅发送 \(inline.words.count) 条",
+                "Two-pass is off; only \(inline.words.count) sent"
             )
         }
     }

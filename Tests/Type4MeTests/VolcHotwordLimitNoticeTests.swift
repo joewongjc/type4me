@@ -41,11 +41,11 @@ final class VolcHotwordLimitNoticeTests: XCTestCase {
         XCTAssertEqual(message(5012, twoPass: true), "Volcengine uses the first 5,000; 12 not used")
     }
 
-    func testShowsUsedCountWithTwoPassOff() {
+    func testShowsSentCountWithTwoPassOff() {
         UserDefaults.standard.set("zh", forKey: "tf_language")
-        XCTAssertEqual(message(17, twoPass: false), "二遍识别已关闭，仅 16 条生效")
+        XCTAssertEqual(message(17, twoPass: false), "二遍识别已关闭，仅发送 16 条")
         UserDefaults.standard.set("en", forKey: "tf_language")
-        XCTAssertEqual(message(17, twoPass: false), "Two-pass is off; only 16 in use")
+        XCTAssertEqual(message(17, twoPass: false), "Two-pass is off; only 16 sent")
     }
 
     func testHiddenWhenEveryHotwordIsUsed() {
