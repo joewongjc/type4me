@@ -173,8 +173,8 @@ struct SettingsView: View {
                 Text(L("实验功能", "Experimental"))
             } footer: {
                 Text(L(
-                    "录音、识别和润色都在键盘里完成，不用跳转，也不用开启语音会话或让 Type4Me 在后台待命。识别服务和处理模型的密钥会存一份到钥匙串里给键盘用，关闭后删除。录音时会暂停其他 App 的视频（包括画中画）和声音，结束后不一定自动恢复，可能要手动继续播放。整段上传的识别服务一次最长录 5 分钟。重新打开键盘后生效。",
-                    "Recording, recognition and polishing all happen in the keyboard, with no switching apps, no voice session and no Type4Me in the background. The keyboard gets its own copy of your service keys in the Keychain, deleted when you turn this off. Recording pauses video (including Picture in Picture) and audio in other apps. They may not resume on their own afterwards, so you may have to press play. Services that upload the whole recording are limited to 5 minutes at a time. Takes effect the next time the keyboard opens."
+                    "直接在键盘里听写，不用跳转，也不用开启语音会话。录音时会暂停其他 App 的视频和声音。",
+                    "Dictate right in the keyboard, with no app switching or voice session. Recording pauses video and audio in other apps."
                 ))
             }
 
