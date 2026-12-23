@@ -31,23 +31,25 @@ enum AppDataLocation {
     static let devBundleID = "com.type4me.dev"
 
     #if DEBUG
-    private static let runningUnderXCTest: Bool = {
+    /// Swift Testing runs in a helper process of its own.
+    static let isRunningTests: Bool = {
         let process = ProcessInfo.processInfo
         let processName = process.processName.lowercased()
         return process.environment["XCTestConfigurationFilePath"] != nil
             || processName == "xctest"
+            || processName == "swiftpm-testing-helper"
             || processName.hasSuffix("packagetests")
             || (CommandLine.arguments.first?.contains(".xctest") == true)
     }()
     #else
-    private static let runningUnderXCTest = false
+    static let isRunningTests = false
     #endif
 
     // MARK: - Profile
 
     /// Deliberately independent of the bundle identifier: every non-test build
     /// shares one profile.
-    static func profileDirectoryName(isTesting: Bool = runningUnderXCTest) -> String {
+    static func profileDirectoryName(isTesting: Bool = isRunningTests) -> String {
         isTesting ? testName : sharedProfileName
     }
 
@@ -71,7 +73,7 @@ enum AppDataLocation {
     /// silently starting over in an empty directory.
     static func runtimeDirectoryName(
         bundleID: String? = Bundle.main.bundleIdentifier,
-        isTesting: Bool = runningUnderXCTest
+        isTesting: Bool = isRunningTests
     ) -> String {
         if isTesting { return testName }
         if bundleID == devBundleID { return devRuntimeName }

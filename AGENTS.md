@@ -92,7 +92,7 @@ The built binary is at `.build/release/Type4Me`.
 - Use `$type4me-deploy` and the current production packaging flow; default to `pure` + universal. Explicit Dev-only requests use `scripts/dev-run.sh`.
 - Build a local install from `main` or an integration branch that contains every feature the user is keeping, never from a single feature branch (that silently drops unmerged work). Tell the user which features the installed build includes.
 - Notarize, staple, and verify both the app and the DMG. Do not reset TCC permissions or modify Keychain ACLs.
-- Outside local UI iteration, run the tests relevant to the change. Before running the full test suite, isolate the Keychain-touching tests; they have affected `login.keychain-db` and the notarization profile.
+- Outside local UI iteration, run the tests relevant to the change. `swift test` runs unattended: tests keep keychain items in memory (`SecItemStore`), and `TestBootstrap` turns keychain windows off for the test process. Every new test target must depend on `TestBootstrap`. Reach the keychain only through `SecItemStore.current`. `TYPE4ME_SYSTEM_KEYCHAIN_TESTS=1 swift test --filter SystemKeychainTests` checks the in-memory store against the login keychain.
 - Local deployment does not authorize GitHub publication or the archived `official` subscription variant.
 
 ## Build Variants
@@ -246,6 +246,19 @@ Serverless sync through Type4Me's own iCloud Drive folder (container `iCloud.com
 - Adding a `tf_` preference: list it in `SyncedPreferences.synced` or `.localOnly` (a test enforces this). Adding a data file: add a source in `SyncController.sources()`.
 - A settings page that keeps its own copy of a store must reload when sync replaces it (see `.modesDidSync`), or its next save undoes the other Mac's change.
 - The Dev app does not sync: it shares the release app's data but not its preferences.
+
+## In-App Updates
+
+`UpdateChecker` reads `updates.json`, `AppUpdater` downloads the DMG, and `UpdateInstallScript` checks and installs it.
+
+- An update must be signed by Developer ID Team `T98LK79X2K` as `com.type4me.app`, be notarized, and have exactly the announced version, newer than the installed one. The values are compiled into the app (`UpdatePolicy.official`): releasing under another team or bundle ID would strand every installed copy.
+- `cloud_dmg_sha256` / `local_dmg_sha256` are required; a release without them cannot be installed from the app. Versions must look like `3.4.2`, downloads must start with `UpdatePolicy.downloadPrefix`, and the DMG itself must be signed by the team (`build-dmg.sh` does this).
+- Dev and self-built apps do not meet the requirement themselves, so they only get a link to the releases page.
+- All checks run on a copy next to the installed app before the app is asked to quit, and again on the installed copy before it is opened. The app quits only when no dictation or answer is in progress and no settings are unsaved (`AppUpdater.isBusy`).
+- The app and the script talk through files in the state directory, listed at the top of `UpdateInstallScript`. The previous version is deleted once the new one creates `launched`, or if it is still running after 3 minutes. The previous release waits for that file, so keep writing it.
+- Identify running versions by file (`lsof`), never by path text: paths can contain Chinese and spaces, and a process keeps its old path after its bundle was renamed. Other programs that read the file show up too, so the process must also have the executable's name. Never put the previous version back while the new one runs.
+- If the new version does not start, the previous one runs on the same data again. A release that changes a data format must keep it readable for the previous version, or back it up first.
+- After changing any of this, run `bash scripts/updater-drill/run.sh <new directory>`, and once more with `SLOW_START=200`. It uses throwaway apps with their own bundle IDs.
 
 ## Permissions Required
 

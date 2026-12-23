@@ -120,7 +120,7 @@ struct SettingsView: View {
     @Environment(AppState.self) private var appState
     @Environment(AppNavigationModel.self) private var navigationModel
     @State private var hoveredTab: SettingsTab?
-    @State private var draftCoordinator = SettingsDraftCoordinator()
+    private let draftCoordinator = SettingsDraftCoordinator.shared
     @State private var windowBox = WeakSettingsWindowBox()
     @State private var isContentMounted = false
     @State private var bypassNextCloseGuard = false

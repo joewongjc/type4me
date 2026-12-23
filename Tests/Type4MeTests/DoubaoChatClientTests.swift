@@ -1,4 +1,5 @@
 import XCTest
+import os
 @testable import Type4Me
 
 final class DoubaoChatClientTests: XCTestCase {
@@ -144,6 +145,39 @@ final class DoubaoChatClientTests: XCTestCase {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [MockStreamProtocol.self]
         return URLSession(configuration: config)
+    }
+
+    func testWarmUpReplacesSessionOnlyOnTransportFailure() async {
+        let creations = OSAllocatedUnfairLock(initialState: 0)
+        let client = DoubaoChatClient(provider: .deepseek, sessionFactory: {
+            creations.withLock { $0 += 1 }
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [MockStreamProtocol.self]
+            return URLSession(configuration: config)
+        })
+        defer { MockStreamProtocol.clearHandler() }
+
+        let baseURL = "https://example.invalid"
+        MockStreamProtocol.setHandler { request in
+            (HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        await client.warmUp(baseURL: baseURL)
+        XCTAssertEqual(creations.withLock { $0 }, 1)
+
+        MockStreamProtocol.setHandler { _ in throw URLError(.timedOut) }
+        await client.warmUp(baseURL: baseURL)
+        XCTAssertEqual(creations.withLock { $0 }, 2)
+
+        MockStreamProtocol.setHandler { _ in throw URLError(.cancelled) }
+        await client.warmUp(baseURL: baseURL)
+        XCTAssertEqual(creations.withLock { $0 }, 2)
+
+        MockStreamProtocol.setHandler { _ in throw URLError(.networkConnectionLost) }
+        await client.warmUp(baseURL: baseURL)
+        XCTAssertEqual(creations.withLock { $0 }, 3)
+        await client.invalidate()
+        await client.warmUp(baseURL: baseURL)
+        XCTAssertEqual(creations.withLock { $0 }, 3)
     }
 
     func testDoubaoStreamIncompleteWhenEOFWithoutDoneMarker() async throws {
@@ -508,5 +542,33 @@ final class DoubaoChatClientTests: XCTestCase {
         let detail = DoubaoChatClient.serverErrorDetail(from: #"{"error":{"message":"\#(long)"}}"#)
         XCTAssertEqual(detail?.count, 201)
         XCTAssertEqual(detail?.hasSuffix("…"), true)
+    }
+
+    func testCustomBaseURLTrailingSlashesAreStripped() throws {
+        for raw in [
+            "https://example.openai.azure.com/openai/v1/",
+            "https://example.openai.azure.com/openai/v1//",
+            "  https://example.openai.azure.com/openai/v1/  ",
+        ] {
+            let config = try XCTUnwrap(OpenAICompatibleLLMConfig<CustomLLMTag>(credentials: [
+                "apiKey": "test",
+                "model": "gpt-5-mini",
+                "baseURL": raw,
+            ]))
+            XCTAssertEqual(config.baseURL, "https://example.openai.azure.com/openai/v1")
+            XCTAssertEqual(
+                config.toLLMConfig().baseURL + "/chat/completions",
+                "https://example.openai.azure.com/openai/v1/chat/completions"
+            )
+        }
+    }
+
+    func testCustomBaseURLWithoutTrailingSlashIsUnchanged() throws {
+        let config = try XCTUnwrap(OpenAICompatibleLLMConfig<CustomLLMTag>(credentials: [
+            "apiKey": "test",
+            "model": "gpt-5-mini",
+            "baseURL": "https://gateway.example.com/v1",
+        ]))
+        XCTAssertEqual(config.baseURL, "https://gateway.example.com/v1")
     }
 }

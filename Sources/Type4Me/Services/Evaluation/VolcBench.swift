@@ -306,7 +306,7 @@ enum VolcBench {
                 break
             }
             guard let response = try? VolcProtocol.decodeServerResponse(data) else { continue }
-            let isFinal = response.header.flags == .asyncFinal
+            let isFinal = response.header.flags.marksLastMessage
             let transcript = accumulator.apply(result: response.result, isFinal: isFinal).transcript
             let text = transcript.displayText
             if text != lastText || isFinal {

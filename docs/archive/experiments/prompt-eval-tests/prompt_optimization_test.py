@@ -15,7 +15,9 @@ import os
 from datetime import datetime
 
 # --- Config ---
-API_KEY = "1a3754d5-5aa3-4e74-a366-ef252d32bfea"
+API_KEY = os.environ.get("ARK_API_KEY")
+if not API_KEY:
+    sys.exit("Error: please set ARK_API_KEY environment variable")
 BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
 MODEL = "doubao-seed-2-0-lite-260215"
 DB_PATH = os.path.expanduser("~/Library/Application Support/Type4Me/history.db")
@@ -182,7 +184,7 @@ PROMPT_NEW = r'''# Role
 PROBLEM_CASE = {
     "id": "PROBLEM",
     "label": "触发问题：单独的 1. 编号",
-    "raw_text": "我们之前做过一个公寓租金监控的项目请基于该项目已有的房源获取每个房源允许的最短租期获取租6个月的租金并保留与当前租金的对比具体要求如下1爬取说明6个月的租金通常在平台较深的入口或申请环节才能查到需要针对不同平台分别研究获取方式",
+    "raw_text": "我们想给社区图书角做一个借书登记表请根据现有的书目整理每本书的借出日期和归还日期并标出已经超期的书具体要求如下1登记说明有些书没有编号需要先按照书名和作者核对清楚再补上编号然后才能登记",
     "issue": "输出中出现了单独的 1. 编号，违反结构化规则：只有1个要点时禁止使用编号",
 }
 

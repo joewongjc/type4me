@@ -27,6 +27,7 @@ struct ModesSettingsTab: View, SettingsCardHelpers {
 
     var showsHeader = true
     let draftCoordinator: SettingsDraftCoordinator
+    @State private var draftRegistration: SettingsDraftCoordinator.Registration?
 
     @Environment(AppState.self) private var appState
     @Environment(AskAnythingCoordinator.self) private var askAnythingCoordinator
@@ -208,7 +209,7 @@ struct ModesSettingsTab: View, SettingsCardHelpers {
             Text(askAnythingSettingsError ?? "")
         }
         .onAppear {
-            draftCoordinator.register(
+            draftRegistration = draftCoordinator.register(
                 .modes,
                 isDirty: { draftDirty },
                 save: saveDraftBeforeLeaving,
@@ -216,7 +217,7 @@ struct ModesSettingsTab: View, SettingsCardHelpers {
             )
         }
         .onDisappear {
-            draftCoordinator.unregister(.modes)
+            draftCoordinator.unregister(draftRegistration)
         }
     }
 

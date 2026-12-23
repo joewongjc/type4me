@@ -56,6 +56,7 @@ struct LiquidGlassTabPicker<Item: Hashable, Label: View>: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(LiquidGlassTabItemButtonStyle())
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .background {
             ZStack {
                 if isSelected {

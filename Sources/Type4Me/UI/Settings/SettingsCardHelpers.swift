@@ -387,6 +387,24 @@ private struct SettingsOptionRowLayout: Layout {
         subviews: Subviews,
         cache: inout ()
     ) -> CGSize {
+        if subviews.count == 1 {
+            let availableWidth: CGFloat
+            if let proposedWidth = proposal.width, proposedWidth.isFinite {
+                availableWidth = proposedWidth
+            } else {
+                availableWidth = max(
+                    minimumLabelWidth,
+                    subviews[0].sizeThatFits(.unspecified).width
+                )
+            }
+            let labelSize = subviews[0].sizeThatFits(
+                ProposedViewSize(width: availableWidth, height: nil)
+            )
+            return CGSize(
+                width: availableWidth,
+                height: max(minimumRowHeight, labelSize.height + 20)
+            )
+        }
         guard subviews.count == 2 else { return .zero }
         let availableWidth = proposal.width
             ?? (minimumLabelWidth + horizontalSpacing + controlWidth)
@@ -423,6 +441,17 @@ private struct SettingsOptionRowLayout: Layout {
         subviews: Subviews,
         cache: inout ()
     ) {
+        if subviews.count == 1 {
+            let labelSize = subviews[0].sizeThatFits(
+                ProposedViewSize(width: bounds.width, height: nil)
+            )
+            subviews[0].place(
+                at: CGPoint(x: bounds.minX, y: bounds.midY),
+                anchor: .leading,
+                proposal: ProposedViewSize(width: bounds.width, height: labelSize.height)
+            )
+            return
+        }
         guard subviews.count == 2 else { return }
 
         if usesHorizontalLayout(availableWidth: bounds.width) {

@@ -26,6 +26,7 @@ enum SyncedPreferences {
         "tf_floatingBarPlacement", "tf_showLiveTranscript", "tf_showRecordingModeName",
         "tf_showRecordingModelName", "tf_showRecordingProviderName", "tf_showCancelButton",
         "tf_showFinishButton", "tf_showTooltips", "tf_hoverTranscriptPreview", "tf_homeHideContent",
+        "tf_homeGrowthRange",
         "tf_homeModesExpanded",
     ]
 
@@ -39,11 +40,12 @@ enum SyncedPreferences {
         "tf_microphonePriorityEntries", "tf_microphonePriorityOrder", "tf_microphoneSelectionMode",
         "tf_selectedSpeakerUID", "tf_audioPreparedCaptureSession", "tf_savedSystemVolume",
         "tf_savedSystemVolumeTransaction", "tf_launchAtLogin", "tf_didInitialLoginItemSetup",
+        "tf_accessibilityGrantRequirement",
         // Local models installed on this Mac
         "tf_sensevoiceEnabled", "tf_qwen3FinalEnabled", "tf_qwen3SpeculativeEnabled", "tf_selectedStreamingModel",
         // State, counters and one-time migrations
         "tf_hasCompletedSetup", "tf_lastSelectedModeID", "tf_lastDataBackupAt", "tf_lastPricingSync",
-        "tf_lastSeenVersion", "tf_lastUpdateCheck", "tf_asrUsageSeconds", "tf_asrUID",
+        "tf_lastSeenVersion", "tf_lastUpdateCheck", "tf_availableUpdates", "tf_asrUsageSeconds", "tf_asrUID",
         "tf_appearancePreviewBackdrop", "tf_recordingVisualStyleSchemaVersion", "tf_agentModeSeeded",
         "tf_snippetExampleSeeded", "tf_hotwords_migrated_to_file_v2", "tf_snippets_migrated_to_file_v2",
         "tf_intelliSenseSettingsMigratedV1", "tf_reviseSettingsMigratedV1", "tf_shortTextExemptionMigrated",

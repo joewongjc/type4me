@@ -218,7 +218,10 @@ enum ASRProviderRegistry {
             .soniox: ProviderEntry(
                 configType: SonioxASRConfig.self,
                 createClient: { SonioxASRClient() },
-                capabilities: .streaming()
+                capabilities: .streaming(),
+                validateCredentials: { config, options in
+                    try await SonioxASRClient.validateCredentials(config: config, options: options)
+                }
             ),
             .metaMuse: ProviderEntry(
                 configType: MetaMuseASRConfig.self,
