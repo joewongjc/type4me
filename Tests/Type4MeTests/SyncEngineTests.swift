@@ -680,6 +680,38 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertEqual(newPreferenceValues(a, b), ["3m", "3m"])
     }
 
+    /// A local build can have the version of the app it replaces. The folder is
+    /// not read again then, unless the engine notices what it had to skip.
+    func testANewPreferenceArrivesWhenTheVersionStaysTheSame() async throws {
+        let (oldA, oldB) = try await syncedPair()
+        let a = try updated(oldA, to: "1")
+        try await choose("3m", on: a)
+        try await oldB.sync(); time.advance(60)
+        let b = try updated(oldB, to: "1")
+        try await settle([b, a])
+        XCTAssertEqual(newPreferenceValues(a, b), ["3m", "3m"])
+        try await assertFoldersStayRead([a, b])
+    }
+
+    /// The previous version records a preference it does not know as deleted.
+    func testANewPreferenceDeletedByAnOlderVersionIsNotReadOverAndOver() async throws {
+        let (oldA, oldB) = try await syncedPair()
+        let a = try updated(oldA), attempt = try updated(oldB)
+        try await settle([a, attempt])
+        let back = try makeMac("b", keepingData: attempt)
+        try await back.sync(); time.advance(60)
+        try await settle([a, back])
+        try await assertFoldersStayRead([a, back])
+    }
+
+    private func assertFoldersStayRead(_ macs: [Mac], line: UInt = #line) async throws {
+        for mac in macs {
+            try await mac.sync(); time.advance(60)
+            let unread = try await mac.engine.unreadFiles()
+            XCTAssertTrue(unread.isEmpty, "\(mac.name) reads the folder again", line: line)
+        }
+    }
+
     func testAChoiceMadeAfterUpdatingWins() async throws {
         let (oldA, oldB) = try await syncedPair()
         let a = try updated(oldA)
