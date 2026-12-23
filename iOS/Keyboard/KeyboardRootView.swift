@@ -233,6 +233,7 @@ struct KeyboardRootView: View {
 
     private var micCaption: String {
         switch model.phase {
+        case .recording where model.captureNotice != nil && model.holdZone == .none: return model.captureNotice ?? ""
         case .recording(locked: true): return L("已锁定 · 点光球或完成结束", "Locked · Tap the orb or Done")
         case .recording:
             switch model.holdZone {

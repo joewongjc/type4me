@@ -62,6 +62,10 @@ final class KeyboardModel: ObservableObject {
 
     enum HoldZone { case none, cancel, lock }
 
+    /// The experimental in-keyboard recording broke off and the app's
+    /// microphone took over; shown under the orb for the rest of the run.
+    @Published private(set) var captureNotice: String?
+
     /// What holding the mic corrects instead of dictating.
     enum Correction: Equatable {
         case none
@@ -143,6 +147,12 @@ final class KeyboardModel: ObservableObject {
     private var loggedAppInstance: UUID?
     /// The field changed under a run in flight; logged once per run.
     private var loggedFieldChange = false
+    /// In-keyboard recording. nil while the switch is off, and after a
+    /// failure until the keyboard next appears.
+    private var webCapture: WebAudioCapture?
+    private var webCaptureFailed = false
+    /// Set while a run's audio comes from `webCapture`.
+    private var webAudio: KeyboardAudio.Writer?
 
     init(controller: KeyboardViewController) {
         self.controller = controller
@@ -214,6 +224,7 @@ final class KeyboardModel: ObservableObject {
         refreshSelection()
         refreshClipboard()
         onScreen = true
+        prepareWebCapture()
     }
 
     func disappeared() {
@@ -224,6 +235,8 @@ final class KeyboardModel: ObservableObject {
             DictationChannel.send(KeyboardCommand(kind: .cancel, requestID: requestID))
         }
         resetToIdle()
+        webCapture?.tearDown()
+        webCapture = nil
         correction = .none
         // Not handled: the same copy is offered again while it is recent.
         clipboardSuggestion = nil
@@ -455,10 +468,12 @@ final class KeyboardModel: ObservableObject {
         )
         phase = .recording(locked: false)
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        let recordsHere = startWebCapture(for: id)
         DictationChannel.send(KeyboardCommand(
             kind: .start, requestID: id, mode: mode,
             field: correctionInFlight == nil ? fieldContext() : nil,
-            correction: correctionInFlight?.request
+            correction: correctionInFlight?.request,
+            audioFromKeyboard: recordsHere ? true : nil
         ))
         // If the app does not acknowledge, it is gone: fall back to opening it.
         watchdog?.cancel()
@@ -484,7 +499,18 @@ final class KeyboardModel: ObservableObject {
         phase = .processing
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         // Read again on release, as the Mac refreshes before processing.
-        DictationChannel.send(KeyboardCommand(kind: .stop, requestID: requestID, field: fieldContext()))
+        let stop = KeyboardCommand(kind: .stop, requestID: requestID, field: fieldContext())
+        if webAudio != nil, let webCapture {
+            // The app stops listening on this command, so the last audio
+            // has to be there first.
+            webCapture.stop {
+                var stop = stop
+                stop.sentAt = Date()
+                DictationChannel.send(stop)
+            }
+        } else {
+            DictationChannel.send(stop)
+        }
         watchdog?.cancel()
         watchdog = Task {
             try? await Task.sleep(for: .seconds(30))
@@ -503,8 +529,90 @@ final class KeyboardModel: ObservableObject {
         resetToIdle()
     }
 
+    // MARK: - In-keyboard recording (experimental)
+
+    /// Loads the hidden page ahead of the first press. The microphone stays
+    /// closed until then.
+    private func prepareWebCapture() {
+        guard webCapture == nil, SharedSettings.keyboardRecording, let view = controller?.view else { return }
+        #if DEBUG
+        if SharedSettings.keyboardDemo { return }
+        #endif
+        webCaptureFailed = false
+        let capture = WebAudioCapture(in: view)
+        capture.onStarted = { [weak self] rate in
+            self?.diag("键盘内录音已开麦（\(Int(rate)) Hz，\(SharedLog.memorySummary)）", "In-keyboard mic open (\(Int(rate)) Hz, \(SharedLog.memorySummary))")
+        }
+        capture.onAudio = { [weak self] pcm in self?.sendWebAudio(pcm) }
+        capture.onFailure = { [weak self] reason in self?.webCaptureDidFail(reason) }
+        webCapture = capture
+        diag("键盘内录音已准备（\(SharedLog.memorySummary)）", "In-keyboard recording prepared (\(SharedLog.memorySummary))")
+    }
+
+    /// False when the app's microphone should record this run.
+    private func startWebCapture(for id: UUID) -> Bool {
+        guard let webCapture,
+              KeyboardCapturePolicy.recordsInKeyboard(enabled: SharedSettings.keyboardRecording, failed: webCaptureFailed)
+        else { return false }
+        KeyboardAudio.removeAll()
+        guard let writer = KeyboardAudio.Writer(requestID: id) else {
+            diag("键盘内录音建不了音频目录，改用 App 录音", "Couldn't create the folder for in-keyboard audio; using the app's mic")
+            captureNotice = Self.captureNotice(midway: false)
+            return false
+        }
+        webAudio = writer
+        webCapture.start()
+        diag("键盘内录音启动 \(KeyboardDiagnostics.short(id))", "Starting in-keyboard recording \(KeyboardDiagnostics.short(id))")
+        return true
+    }
+
+    private func sendWebAudio(_ pcm: Data) {
+        guard webAudio != nil else { return }
+        do {
+            try webAudio?.append(pcm)
+            DarwinNotifier.post(DarwinName.audio)
+        } catch {
+            webCaptureDidFail("write-failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// The app carries the same run on with its own microphone, so what was
+    /// already said is kept.
+    private func webCaptureDidFail(_ reason: String) {
+        let chunks = webAudio?.count ?? 0
+        webCaptureFailed = true
+        webAudio = nil
+        // Whatever went wrong, no web view means no open microphone.
+        webCapture?.tearDown()
+        webCapture = nil
+        diag(
+            "键盘内录音失败：\(reason)（\(phaseDescription)，已发 \(chunks) 段）",
+            "In-keyboard recording failed: \(reason) (\(phaseDescription), \(chunks) chunks sent)"
+        )
+        guard case .recording = phase, let requestID else { return }
+        captureNotice = Self.captureNotice(midway: chunks > 0)
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        DictationChannel.send(KeyboardCommand(kind: .takeOver, requestID: requestID))
+    }
+
+    private static func captureNotice(midway: Bool) -> String {
+        midway
+            ? L("键盘录音中断，已改用 App 录音", "Keyboard mic cut out; using the app's")
+            : L("键盘录音没启动，已改用 App 录音", "Keyboard mic didn't start; using the app's")
+    }
+
+    /// Closes the microphone and drops audio the app no longer wants.
+    private func endWebCapture() {
+        captureNotice = nil
+        guard webAudio != nil else { return }
+        webAudio = nil
+        webCapture?.stop()
+        KeyboardAudio.removeAll()
+    }
+
     private func resetToIdle() {
         watchdog?.cancel()
+        endWebCapture()
         requestID = nil
         correctionInFlight = nil
         phase = .idle
@@ -562,7 +670,11 @@ final class KeyboardModel: ObservableObject {
             meter.current = state.level
         case .processing:
             liveText = state.liveText
-            if phase != .processing { phase = .processing }
+            if phase != .processing {
+                // The app ended it by itself, at a service's length limit.
+                if webAudio != nil { webCapture?.stop() }
+                phase = .processing
+            }
         case .done:
             if let outcome = state.correction, let inFlight = correctionInFlight {
                 // Stays "processing" until every edit has landed.
@@ -603,7 +715,7 @@ final class KeyboardModel: ObservableObject {
             controller.proxy.insertText(text)
             recordInsertion(text, replacing: replaced)
             DictationChannel.send(KeyboardCommand(kind: .delivered, requestID: requestID, mode: mode, delivery: .inserted))
-            if let note { show(note) } else { show(L("已完成", "Done"), kind: .success, duration: 1.1) }
+            if let note = note ?? captureNotice { show(note) } else { show(L("已完成", "Done"), kind: .success, duration: 1.1) }
         } else {
             // The user switched fields while we were processing; never type
             // into a place they did not dictate into.
