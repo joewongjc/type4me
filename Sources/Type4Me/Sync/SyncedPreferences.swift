@@ -26,6 +26,7 @@ enum SyncedPreferences {
         "tf_floatingBarPlacement", "tf_showLiveTranscript", "tf_showRecordingModeName",
         "tf_showRecordingModelName", "tf_showRecordingProviderName", "tf_showCancelButton",
         "tf_showFinishButton", "tf_showTooltips", "tf_hoverTranscriptPreview", "tf_homeHideContent",
+        "tf_homeGrowthRange",
         "tf_homeModesExpanded",
     ]
 
