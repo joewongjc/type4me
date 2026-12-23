@@ -6,6 +6,7 @@ struct HotwordSettingsView: View {
     @ObservedObject private var store = VocabularyStore.shared
     @State private var draft = ""
     @State private var notice: String?
+    @State private var showsBulkAdd = false
     @FocusState private var fieldFocused: Bool
 
     var body: some View {
@@ -27,6 +28,14 @@ struct HotwordSettingsView: View {
                     .disabled(!canAdd)
                     .accessibilityLabel(L("添加热词", "Add hotword"))
                 }
+                Button {
+                    fieldFocused = false
+                    notice = nil
+                    showsBulkAdd = true
+                } label: {
+                    Label(L("批量添加", "Bulk Add"), systemImage: "text.badge.plus")
+                }
+                .accessibilityLabel(L("批量添加热词", "Bulk add hotwords"))
             } footer: {
                 Text(notice ?? L(
                     "人名、产品名、专业术语这类容易认错的词，加进来能提高识别准确率。",
@@ -52,6 +61,11 @@ struct HotwordSettingsView: View {
             if !store.hotwords.isEmpty { EditButton() }
         }
         .onChange(of: draft) { _, _ in notice = nil }
+        .sheet(isPresented: $showsBulkAdd) {
+            NavigationStack {
+                HotwordBulkAddView()
+            }
+        }
     }
 
     private var canAdd: Bool {
@@ -66,6 +80,69 @@ struct HotwordSettingsView: View {
         } else {
             notice = L("这个热词已经在列表里了。", "That hotword is already in the list.")
         }
+    }
+}
+
+/// Adds pasted hotwords, one per line, to the ones already in the list.
+private struct HotwordBulkAddView: View {
+    @ObservedObject private var store = VocabularyStore.shared
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+
+    var body: some View {
+        let newCount = store.newHotwords(in: lines).count
+        Form {
+            Section {
+                // A fixed height keeps the count below in view after a long paste.
+                TextEditor(text: $text)
+                    .frame(height: 220)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .accessibilityLabel(L("热词，每行一个", "Hotwords, one per line"))
+            } header: {
+                Text(L("每行一个热词", "One hotword per line"))
+            } footer: {
+                Text(summary(newCount: newCount))
+                    .foregroundStyle(T4.secondary)
+            }
+        }
+        .navigationTitle(L("批量添加", "Bulk Add"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button(L("取消", "Cancel")) { dismiss() }
+                    .accessibilityLabel(L("取消批量添加", "Cancel bulk add"))
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button(L("添加", "Add"), action: add)
+                    .disabled(newCount == 0)
+                    .accessibilityLabel(L("添加 \(newCount) 个热词", "Add hotwords: \(newCount)"))
+            }
+        }
+    }
+
+    /// Blank lines around the text are dropped, so a trailing newline
+    /// doesn't count as a skipped line.
+    private var lines: [String] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        // "\r\n" is a single Character, so it splits once.
+        return trimmed.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+    }
+
+    private func summary(newCount: Int) -> String {
+        guard !lines.isEmpty else {
+            return L("粘贴或输入多行文字，新词会加到现有列表里。", "Paste or type multiple lines. New words are added to your existing list.")
+        }
+        let skipped = lines.count - newCount
+        let adding = L("将添加 \(newCount) 个热词", "Hotwords to add: \(newCount)")
+        guard skipped > 0 else { return adding + L("。", ".") }
+        return adding + L("，跳过 \(skipped) 行重复或空行。", ". Duplicate or empty lines skipped: \(skipped).")
+    }
+
+    private func add() {
+        store.addHotwords(lines)
+        dismiss()
     }
 }
 
