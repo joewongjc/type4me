@@ -144,7 +144,7 @@ final class WholeRecordingRetryTests: XCTestCase {
         let client = SlowUploadStub(duringUpload: { .transcript(.partial("第\($0)段")) }, atEnd: [])
         let config = try XCTUnwrap(VolcanoASRConfig(credentials: ["apiKey": "test-not-used"]))
         let task = Task {
-            await RecognitionSession.recognizeWholeRecording(Data(count: 6400 * 40), client: client, config: config, noAnswerLimit: nil)
+            await RecognitionSession.recognizeWholeRecording(Data(count: 6400 * 40), client: client, config: config, options: ASRRequestOptions(), noAnswerLimit: nil)
         }
         try await Task.sleep(for: .milliseconds(200))
         task.cancel()
@@ -158,7 +158,7 @@ final class WholeRecordingRetryTests: XCTestCase {
     private func retry(_ client: SlowUploadStub, noAnswerLimit: Duration? = nil) async throws -> String? {
         let config = try XCTUnwrap(VolcanoASRConfig(credentials: ["apiKey": "test-not-used"]))
         return await RecognitionSession.recognizeWholeRecording(
-            Data(count: 6400 * 40), client: client, config: config,
+            Data(count: 6400 * 40), client: client, config: config, options: ASRRequestOptions(),
             quietLimit: .milliseconds(300), noAnswerLimit: noAnswerLimit
         )
     }
@@ -167,7 +167,7 @@ final class WholeRecordingRetryTests: XCTestCase {
         let audio = Data((0..<15_001).map { UInt8(truncatingIfNeeded: $0 / 7) })
         let client = ScriptedASRStub(replies: [.completed], staysOpen: false, finishesWithoutFinalTranscript: true)
         let config = try XCTUnwrap(VolcanoASRConfig(credentials: ["apiKey": "test-not-used"]))
-        _ = await RecognitionSession.recognizeWholeRecording(audio, client: client, config: config, noAnswerLimit: nil)
+        _ = await RecognitionSession.recognizeWholeRecording(audio, client: client, config: config, options: ASRRequestOptions(), noAnswerLimit: nil)
         let packets = await client.packets
         XCTAssertEqual(packets.map(\.count), [6400, 6400, 2201])
         XCTAssertEqual(packets.reduce(Data(), +), audio)
@@ -194,7 +194,8 @@ final class WholeRecordingRetryTests: XCTestCase {
             replies: replies, staysOpen: staysOpen, finishesWithoutFinalTranscript: finishesWithoutFinal
         )
         let text = await RecognitionSession.recognizeWholeRecording(
-            Data(count: 6400), client: client, config: config, quietLimit: .milliseconds(300), noAnswerLimit: noAnswerLimit
+            Data(count: 6400), client: client, config: config, options: ASRRequestOptions(),
+            quietLimit: .milliseconds(300), noAnswerLimit: noAnswerLimit
         )
         let disconnects = await client.disconnects
         XCTAssertGreaterThanOrEqual(disconnects, 1)

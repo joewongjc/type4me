@@ -20,6 +20,16 @@ final class VolcConnectionLossStopTests: XCTestCase {
         XCTAssertFalse(result.showedError, "The error state would hide the recovered text")
     }
 
+    /// Issue #465: the retry used to ask for the text without any hotwords.
+    func testRetryAsksForTheSameAsTheLiveSession() async throws {
+        let options = ASRRequestOptions(
+            hotwords: ["顾聿珩", "砺芯通"], boostingTableID: "boost-123", bypassProxy: true
+        )
+        let result = try await stop(losesConnection: true, retryResult: "把链接发给我。", requestOptions: options)
+        XCTAssertEqual(result.retries, 1)
+        XCTAssertEqual(result.retryOptions, options)
+    }
+
     func testStreamedTextIsKeptWhenTheRetryFailsToo() async throws {
         let result = try await stop(losesConnection: true, retryResult: nil)
         XCTAssertEqual(result.text, "把链接")
@@ -40,10 +50,12 @@ final class VolcConnectionLossStopTests: XCTestCase {
 
     private struct Result {
         let text: String?, retries: Int, elapsed: Duration, showedError: Bool
+        let retryOptions: ASRRequestOptions?
     }
 
     private func stop(
-        losesConnection: Bool, retryResult: String?, beforeEndPacketReturns: Bool = false
+        losesConnection: Bool, retryResult: String?, beforeEndPacketReturns: Bool = false,
+        requestOptions: ASRRequestOptions = ASRRequestOptions()
     ) async throws -> Result {
         let retries = OSAllocatedUnfairLock(initialState: 0)
         let showedError = OSAllocatedUnfairLock(initialState: false)
@@ -51,7 +63,7 @@ final class VolcConnectionLossStopTests: XCTestCase {
         let session = RecognitionSession()
         await session.prepareRecordingStopForTesting(
             client: ClosingStub(losesConnection: losesConnection, beforeEndPacketReturns: beforeEndPacketReturns),
-            config: config, provider: .volcano
+            config: config, provider: .volcano, requestOptions: requestOptions
         ) {
             retries.withLock { $0 += 1 }
             return retryResult
@@ -67,7 +79,8 @@ final class VolcConnectionLossStopTests: XCTestCase {
         let elapsed = ContinuousClock.now - start
         return Result(
             text: await session.stoppedTextForTesting(), retries: retries.withLock { $0 },
-            elapsed: elapsed, showedError: showedError.withLock { $0 }
+            elapsed: elapsed, showedError: showedError.withLock { $0 },
+            retryOptions: await session.batchFallbackOptionsForTesting
         )
     }
 }

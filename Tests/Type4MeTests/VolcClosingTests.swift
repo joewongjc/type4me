@@ -51,6 +51,54 @@ final class VolcClosingTests: XCTestCase {
         XCTAssertEqual(noFlag, ["把链接", "把链接发给我。", "completed"])
     }
 
+    /// Issue #465: the retry used to go out without any hotwords. It follows the
+    /// same limits as the live session because both build the request the same way.
+    func testRetrySendsTheSameHotwordsAsTheLiveSession() async throws {
+        let saved = UserDefaults.standard.data(forKey: VolcRecognitionProfileStore.key)
+        defer { UserDefaults.standard.set(saved, forKey: VolcRecognitionProfileStore.key) }
+        var onePass = VolcTuningSettings()
+        onePass.enableNonstream = false
+        let words = (0..<5200).map { "自编热词\($0)" }
+        let twoPassWords = Array(words.prefix(VolcProtocol.inlineHotwordWordLimit))
+        let onePassWords = VolcProtocol.inlineHotwords(words, twoPass: false).words
+
+        for (profile, expected) in [
+            (VolcRecognitionProfile(preset: .fast, custom: nil), twoPassWords),
+            (VolcRecognitionProfile(preset: .custom, custom: onePass), onePassWords),
+        ] {
+            VolcRecognitionProfileStore.save(profile)
+            let server = try await LocalVolcServer.start(ending: .regular)
+            defer { server.stop() }
+            let url = server.options.cloudProxyURL
+            var options = ASRRequestOptions(hotwords: words)
+
+            let text = await RecognitionSession.recognizeWholeRecording(
+                Data(count: 6400), client: RedirectedVolcClient(url: url), config: try config(),
+                options: options, noAnswerLimit: nil
+            )
+            XCTAssertEqual(text, "把链接发给我。")
+            options.cloudProxyURL = url
+            let live = VolcASRClient()
+            try await live.connect(config: try config(), options: options)
+            try await live.sendAudio(Data(count: 6400))
+            try await live.endAudio()
+            for await _ in await live.events {}
+            await live.disconnect()
+
+            let sent = try server.firstRequests.map(Self.hotwords(inFirstRequest:))
+            XCTAssertEqual(sent, [expected, expected])
+        }
+    }
+
+    private static func hotwords(inFirstRequest message: Data) throws -> [String] {
+        let payload = try VolcProtocol.gzipDecompress(Data(message.dropFirst(8)))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+        let corpus = try XCTUnwrap((json["request"] as? [String: Any])?["corpus"] as? [String: Any])
+        let context = Data(try XCTUnwrap(corpus["context"] as? String).utf8)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: context) as? [String: Any])
+        return try XCTUnwrap(object["hotwords"] as? [[String: String]]).compactMap { $0["word"] }
+    }
+
     func testRetryThatIsCutOffFailsInsteadOfReturningHalfTheText() async throws {
         let text = try await retry(.cut)
         XCTAssertNil(text)
@@ -86,13 +134,12 @@ final class VolcClosingTests: XCTestCase {
         listener.start(queue: .global())
         defer { listener.cancel() }
         await fulfillment(of: [ready], timeout: 5)
-        var options = ASRRequestOptions()
-        options.cloudProxyURL = "ws://127.0.0.1:\(listener.port?.rawValue ?? 0)"
+        let url = "ws://127.0.0.1:\(listener.port?.rawValue ?? 0)"
 
         let start = ContinuousClock.now
         let text = await RecognitionSession.recognizeWholeRecording(
-            Data(count: 6400), client: RedirectedVolcClient(options: options), config: try config(),
-            noAnswerLimit: .seconds(1)
+            Data(count: 6400), client: RedirectedVolcClient(url: url), config: try config(),
+            options: ASRRequestOptions(), noAnswerLimit: .seconds(1)
         )
         XCTAssertNil(text)
         XCTAssertEqual(connections.withLock { $0.count }, 1, "The connection attempt must have started")
@@ -169,8 +216,8 @@ final class VolcClosingTests: XCTestCase {
         let server = try await LocalVolcServer.start(ending: ending, uploadKbps: uploadKbps)
         defer { server.stop() }
         return await RecognitionSession.recognizeWholeRecording(
-            Data(count: Int(audioSeconds * 32000)), client: RedirectedVolcClient(options: server.options), config: try config(),
-            noAnswerLimit: noAnswerLimit
+            Data(count: Int(audioSeconds * 32000)), client: RedirectedVolcClient(url: server.options.cloudProxyURL),
+            config: try config(), options: ASRRequestOptions(), noAnswerLimit: noAnswerLimit
         )
     }
 
@@ -182,14 +229,16 @@ final class VolcClosingTests: XCTestCase {
 /// The real client, connected to the local server.
 private actor RedirectedVolcClient: SpeechRecognizer {
     private let client = VolcASRClient()
-    private let options: ASRRequestOptions
+    private let url: String?
     nonisolated var finishesWithoutFinalTranscript: Bool { client.finishesWithoutFinalTranscript }
 
-    init(options: ASRRequestOptions) { self.options = options }
+    init(url: String?) { self.url = url }
 
     var events: AsyncStream<RecognitionEvent> { get async { await client.events } }
     func connect(config: any ASRProviderConfig, options: ASRRequestOptions) async throws {
-        try await client.connect(config: config, options: self.options)
+        var options = options
+        options.cloudProxyURL = url
+        try await client.connect(config: config, options: options)
     }
     func sendAudio(_ data: Data) async throws { try await client.sendAudio(data) }
     func endAudio() async throws { try await client.endAudio() }
