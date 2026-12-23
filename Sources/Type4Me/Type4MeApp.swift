@@ -1431,16 +1431,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 Task { await self.session.cancelRecording() }
             } else {
-                Task {
-                    let suppressProcessingUI = await self.session.cancellationHidesProcessingUI()
-                    await MainActor.run {
-                        self.appState.stopRecording(
-                            suppressProcessingUI: suppressProcessingUI
-                        )
-                    }
-                    await self.session.abortInjection()
-                    await self.session.stopRecording()
-                }
+                Task { await self.appState.cancelOutput(of: self.session) }
             }
             return true
         }
@@ -1593,14 +1584,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 appState.stopRecording()
                 Task { await session.cancelRecording() }
             } else {
-                Task {
-                    let suppressProcessingUI = await session.cancellationHidesProcessingUI()
-                    await MainActor.run {
-                        appState.stopRecording(suppressProcessingUI: suppressProcessingUI)
-                    }
-                    await session.abortInjection()
-                    await session.stopRecording()
-                }
+                Task { await appState.cancelOutput(of: session) }
             }
         }
     }

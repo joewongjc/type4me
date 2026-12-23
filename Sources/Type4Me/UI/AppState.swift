@@ -1790,6 +1790,13 @@ final class AppState {
         }
     }
 
+    /// Escape, or the bar's cancel button, while recording or processing.
+    func cancelOutput(of session: RecognitionSession) async {
+        let closesBar = await session.abortInjection()
+        stopRecording(suppressProcessingUI: closesBar)
+        await session.stopRecording()
+    }
+
     func appendSegment(_ text: String, isConfirmed: Bool) {
         segments.append(TranscriptionSegment(text: text, isConfirmed: isConfirmed))
     }

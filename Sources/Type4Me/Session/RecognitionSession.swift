@@ -1183,6 +1183,15 @@ actor RecognitionSession {
 
     func startReviseRecording(_ target: RevisePreparedTarget, requestID: Int? = nil) async {
         await startRecording(purpose: .revise(target), requestID: requestID)
+        // Not recording, e.g. without a microphone or an API key.
+        if state == .idle { await releaseRevise() }
+    }
+
+    /// Lets the next Revise start. Once the text is being replaced, the coordinator
+    /// ignores this.
+    private func releaseRevise() async {
+        guard case .revise(let prepared) = recordingPurpose else { return }
+        await ReviseCoordinator.shared.cancel(transactionID: prepared.transactionID)
     }
 
     func startRecording(
@@ -1778,10 +1787,14 @@ actor RecognitionSession {
     /// clipboard policy decides whether the result is retained. Streaming
     /// recognition may only take `cancelledWaitLimit` longer. A cancelled command
     /// ends right away.
-    func abortInjection() async {
+    ///
+    /// Returns whether the bar can close already. It is decided together with what
+    /// happens to the result, so that a result which still comes is also shown.
+    @discardableResult
+    func abortInjection() -> Bool {
         if cancellationDiscardsCommand {
-            await discardCommand()
-            return
+            discardCommand()
+            return true
         }
         completionIntent = .cancelled
         startCancelledWaitLimit()
@@ -1789,6 +1802,9 @@ actor RecognitionSession {
             "abortInjection: policy=\(clipboardOutputPolicy.rawValue) "
                 + "processesCancelled=\(clipboardOutputPolicy.processesCancelledResult)"
         )
+        // Raw transcript and never-copy still wait for final ASR, but they have no
+        // LLM phase that the bar would have to show.
+        return usesClipboardOutputPolicy && !clipboardOutputPolicy.processesCancelledResult
     }
 
     /// Revise and Mac action act on what was said instead of keeping it: once
@@ -1800,7 +1816,7 @@ actor RecognitionSession {
         return currentMode.id == ProcessingMode.macActionId
     }
 
-    private func discardCommand() async {
+    private func discardCommand() {
         DebugFileLogger.log("abortInjection: discarding command from state=\(state)")
         commandSettled = true
         // Until the reset is done, no other recording may start. The stop flow may
@@ -1810,12 +1826,14 @@ actor RecognitionSession {
         stopWaitingForText()
         var isRevise = false
         if case .revise = recordingPurpose { isRevise = true }
-        await forceReset()
-        if isRevise {
-            onASREvent?(.reviseCancelled)
-        } else {
-            onASREvent?(.processingResult(text: ""))
-            onASREvent?(.completed)
+        Task {
+            await forceReset()
+            if isRevise {
+                onASREvent?(.reviseCancelled)
+            } else {
+                onASREvent?(.processingResult(text: ""))
+                onASREvent?(.completed)
+            }
         }
     }
 
@@ -1852,15 +1870,6 @@ actor RecognitionSession {
         cancelledWaitTask = nil
         cancelledWaitExpired = false
         lastSpokenText = ""
-    }
-
-    /// Raw transcript and never-copy cancellation still wait for final ASR,
-    /// but they have no LLM phase. The UI can hide the processing indicator
-    /// while that non-interactive finalization completes. A cancelled command
-    /// has nothing left to process.
-    func cancellationHidesProcessingUI() -> Bool {
-        cancellationDiscardsCommand
-            || (usesClipboardOutputPolicy && !clipboardOutputPolicy.processesCancelledResult)
     }
 
     /// Parse a Mac Action LLM reply for a `<tool_call>{...}</tool_call>`, dispatch
@@ -2239,9 +2248,9 @@ actor RecognitionSession {
                 if let client = asrClient {
                     if gotText {
                         await endAudioTask?.value
-                        let final = await awaitFinalTranscript(timeout: .milliseconds(tuning.shortRecordingFinalWaitMs))
+                        let final = await awaitFinalTranscript(timeout: .milliseconds(tuning.shortRecordingFinalWaitMs), generation: myGeneration)
                         if final == nil, needsLastResponse {
-                            lastResponseMissing = !(await awaitLateLastResponse())
+                            lastResponseMissing = !(await awaitLateLastResponse(generation: myGeneration))
                         }
                         guard sessionGeneration == myGeneration else {
                             DebugFileLogger.log("stopRecording: zombie after waiting for the final text, bailing")
@@ -2309,11 +2318,11 @@ actor RecognitionSession {
                 ? tuning.finalWaitMs
                 : min(tuning.finalWaitMs, VolcTuningSettings.hopelessFinalWaitMs)
             var finalArrived = providerIsStreaming
-                ? await awaitFinalTranscript(timeout: .milliseconds(finalWaitMs)) != nil
+                ? await awaitFinalTranscript(timeout: .milliseconds(finalWaitMs), generation: myGeneration) != nil
                 : false
             if !finalArrived, needsLastResponse {
                 // On a slow link the server is still receiving audio.
-                if endAudioOK, audioUploadDrained { finalArrived = await awaitLateLastResponse() }
+                if endAudioOK, audioUploadDrained { finalArrived = await awaitLateLastResponse(generation: myGeneration) }
                 lastResponseMissing = !finalArrived
             }
             guard sessionGeneration == myGeneration else {
@@ -3216,6 +3225,8 @@ actor RecognitionSession {
     /// same teardown the other unrecoverable paths use.
     private func failWithTerminalServerError(_ error: Error) async {
         guard state != .idle else { return }
+        // A stop flow that is already running still uses the Revise and releases it.
+        if state == .recording { await releaseRevise() }
         // Hand the reason over first: the teardown below is unrelated to why the
         // session ended, and the message is the only actionable part.
         onASREvent?(.error(error))
@@ -3270,6 +3281,7 @@ actor RecognitionSession {
         audioEngine.onAudioChunk = nil
         audioEngine.onAudioLevel = nil
         await finishAudioChunkPipeline(timeout: .milliseconds(250))
+        await releaseRevise()
         let fullAudio = audioEngine.getRecordedAudio()
 
         eventConsumptionTask?.cancel()
@@ -4256,7 +4268,10 @@ actor RecognitionSession {
 
     /// Wait for the ASR to emit a finalized transcript, with timeout.
     /// "Finalized" means that the isFinal flag is set or the stream completed.
-    private func awaitFinalTranscript(timeout: Duration) async -> String? {
+    /// Returns nil at once when a newer recording than `generation` has started:
+    /// there is room for one wait only, and that one belongs to the newer recording.
+    private func awaitFinalTranscript(timeout: Duration, generation: UInt64) async -> String? {
+        guard sessionGeneration == generation else { return nil }
         if isTranscriptEffectivelyFinal {
             return currentTranscript.displayText
         }
@@ -4267,6 +4282,8 @@ actor RecognitionSession {
             return text.isEmpty ? nil : text
         }
         if cancelledWaitExpired { return nil }
+        // Only the stop flow of an earlier recording can still be waiting here.
+        resumeFinalTranscriptOnTimeout()
         return await withCheckedContinuation { continuation in
             self.finalTranscriptTimeoutTask?.cancel()
             self.finalTranscriptCont = continuation
@@ -4285,13 +4302,13 @@ actor RecognitionSession {
     /// Keeps waiting for the last response for as long as new text arrives.
     /// Starting over with a retry would upload the whole recording again.
     /// Returns whether the server finished.
-    private func awaitLateLastResponse() async -> Bool {
+    private func awaitLateLastResponse(generation: UInt64) async -> Bool {
         let start = ContinuousClock.now
-        while !asrStreamCompleted, !cancelledWaitExpired {
+        while sessionGeneration == generation, !asrStreamCompleted, !cancelledWaitExpired {
             let quietUntil = max(start, lastTranscriptAt) + Self.lateResponseQuietLimit
             let remaining = quietUntil - .now
             guard remaining > .zero else { return false }
-            if await awaitFinalTranscript(timeout: remaining) != nil { return true }
+            if await awaitFinalTranscript(timeout: remaining, generation: generation) != nil { return true }
         }
         return asrStreamCompleted
     }
@@ -4562,9 +4579,7 @@ actor RecognitionSession {
             Task.detached { await client.disconnect() }  // fire-and-forget: detached to avoid blocking actor
         }
         asrClient = nil
-        if case .revise(let prepared) = recordingPurpose {
-            await ReviseCoordinator.shared.cancel(transactionID: prepared.transactionID)
-        }
+        await releaseRevise()
 
         sessionGeneration &+= 1
         state = .idle
