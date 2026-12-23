@@ -435,10 +435,10 @@ struct LLMSettingsView: View {
                 reasoningEffort = saved.fields["reasoningEffort"] ?? ""
                 return
             }
-            if ConfigStore.profile(for: old) != nil { apiKey = "" }
+            if oldPreset.isCustom || ConfigStore.profile(for: old) != nil { apiKey = "" }
             // Switch the defaults along with the provider, but keep anything typed by hand.
-            // Custom's address and model belong to its own gateway, so leaving it resets both:
-            // a key typed for the new provider must not go to the old address.
+            // Custom's key, address and model belong to its own gateway, so leaving it resets all
+            // three: neither service may receive a key typed for the other.
             if oldPreset.isCustom || baseURL.isEmpty || baseURL == oldPreset.baseURL { baseURL = newPreset.baseURL }
             if oldPreset.isCustom || modelName.isEmpty || oldPreset.models.contains(modelName) { modelName = newPreset.models.first ?? "" }
             if !newPreset.supportsReasoningEffort { reasoningEffort = "" }

@@ -4,7 +4,7 @@
 
 [返回 README](../../README.md)
 
-Type4Me 不内置 Azure 文本模型服务商，这是维护者的决定：云平台统一通过 **自定义 (OpenAI 兼容)** 接入。本文适用于 Mac 版和 iPhone 版，只涉及文本模型，不涉及语音识别里的 Azure MAI。
+Azure 通过「自定义 (OpenAI 兼容)」接入。本文适用于 Mac 版和 iPhone 版，只涉及文本模型，不涉及语音识别里的 Azure MAI。
 
 ## 填写方法
 
