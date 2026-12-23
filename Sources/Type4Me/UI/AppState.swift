@@ -778,8 +778,14 @@ struct ProcessingMode: Codable, Identifiable, Equatable, Hashable {
     {text}
     """
 
-    /// The default from v1.9.1 to v3.4.2. `ModeStorage` swaps it for the current
-    /// one, so keep the text exactly as shipped.
+    /// Defaults that `ModeStorage` replaces with the current one and that sync does
+    /// not count as an edit. When the default changes, add the outgoing text here.
+    static let uneditedFormalWritingPrompts: Set<String> = [
+        formalWritingPromptTemplateV342, formalWritingPromptTemplate,
+    ]
+
+    /// The default from v1.9.1 to v3.4.2. Keep the text exactly as shipped: it is
+    /// how an unedited prompt is recognized, and what sync writes for one.
     static let formalWritingPromptTemplateV342 = #"""
     # Role
     你是一个文本整理专家，核心职责是将语音识别得到的原始口语内容，精准转化为逻辑清晰、表达通顺、符合书面表达习惯的文本。

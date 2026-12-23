@@ -79,7 +79,7 @@ struct ModeStorage {
                     d.processingLabel = mode.processingLabel
                     // An unedited previous default moves to the current one;
                     // any customized prompt stays as the user wrote it.
-                    if mode.prompt != ProcessingMode.formalWritingPromptTemplateV342 {
+                    if !ProcessingMode.uneditedFormalWritingPrompts.contains(mode.prompt) {
                         d.prompt = mode.prompt
                     }
                 }
