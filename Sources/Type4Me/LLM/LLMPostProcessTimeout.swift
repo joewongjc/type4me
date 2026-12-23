@@ -28,28 +28,26 @@ enum LLMPostProcessTimeout {
         return min(max(raw, minimumSeconds), maximumSeconds)
     }
 
-    static var waitDuration: Duration {
-        .seconds(seconds())
-    }
-
-    /// URLRequest idle timeout for dictation LLM calls.
+    /// URLRequest idle timeout on the shared LLM HTTP clients. Also applies to
+    /// non-dictation calls on those clients (Ask Anything, Revise, connection test).
     static var httpRequestTimeout: TimeInterval {
         max(defaultHTTPRequestTimeout, TimeInterval(seconds()))
     }
 
-    /// URLSession resource timeout for dictation LLM calls.
+    /// URLSession resource timeout on the shared LLM HTTP clients. Same reach as
+    /// `httpRequestTimeout` (Ask Anything, Revise, connection test included).
     static var httpResourceTimeout: TimeInterval {
         max(defaultHTTPResourceTimeout, TimeInterval(seconds()))
     }
 
-    /// Codex CLI and App Server inference budget. Never shorter than the
-    /// configured post-processing wait, and never shorter than the previous 14s.
+    /// Codex CLI and App Server inference budget for all callers (including the
+    /// connection test). Never shorter than the previous 14s.
     static var codexInferenceDuration: Duration {
         .seconds(max(defaultCodexInferenceSeconds, seconds()))
     }
 
     static var settingsCardTitle: String {
-        L("文本处理", "Text Processing")
+        L("超时", "Timeout")
     }
 
     static var settingsLabel: String {
@@ -58,8 +56,8 @@ enum LLMPostProcessTimeout {
 
     static var settingsSubtitle: String {
         L(
-            "听写结束后等待大模型处理的最长时间。超时后会使用原始识别文本。",
-            "How long to wait for the model after dictation. If it takes longer, the raw transcript is used."
+            "听写时每次等待大模型的最长时间，超时后使用原始识别文本；翻译会提示失败，且可能重试一次，总等待最长可达两倍。较长的设置也会延长随便问、改口和连接测试的超时。",
+            "Longest wait for each model request during dictation. After that, the raw transcript is used; translation reports an error instead, and may retry once, for up to twice the total wait. Longer settings also extend timeouts for Ask Anything, Revise, and connection tests."
         )
     }
 
