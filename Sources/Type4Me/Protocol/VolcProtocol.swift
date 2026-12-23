@@ -1,5 +1,5 @@
 import Foundation
-import Compression
+import zlib
 
 // MARK: - Result Types
 
@@ -71,7 +71,9 @@ enum VolcProtocol: Sendable {
         if let boostingTableID = sanitized(options.boostingTableID) {
             // Cloud boosting table: skip inline hotwords, use table ID only
             corpus["boosting_table_id"] = boostingTableID
-        } else if let contextString = buildContextString(hotwords: options.hotwords) {
+        } else if let contextString = buildContextString(
+            hotwords: inlineHotwords(options.hotwords, twoPass: tuning.enableNonstream).words
+        ) {
             // No cloud table: fall back to inline hotwords. The documented
             // field is `request.corpus.context`; a top-level `request.context`
             // is not part of the bigmodel request schema.
@@ -100,27 +102,83 @@ enum VolcProtocol: Sendable {
         return try! JSONSerialization.data(withJSONObject: payload)
     }
 
-    /// Documented direct-hotword budget for the bidirectional streaming endpoint.
+    /// Direct hotwords the server reads with two-pass recognition
+    /// (`enable_nonstream`) on. Counted in words, whatever their length.
+    static let inlineHotwordWordLimit = 5000
+
+    /// Direct-hotword budget, in tokens, when only the streaming pass runs.
     static let inlineHotwordTokenBudget = 100
 
-    /// Hotwords that fit the direct-pass budget, in the user's list order.
-    static func inlineHotwords(_ hotwords: [String]) -> [String] {
-        var selected: [String] = []
-        var seen = Set<String>()
-        var usedTokens = 0
-        for raw in hotwords {
-            let word = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !word.isEmpty, seen.insert(word.lowercased()).inserted else { continue }
-            let cost = estimatedTokenCount(word)
-            guard usedTokens + cost <= inlineHotwordTokenBudget else { continue }
-            usedTokens += cost
-            selected.append(word)
+    /// The direct hotwords one request sends, and how many did not fit.
+    struct InlineHotwords: Equatable, Sendable {
+        enum Limit: Equatable, Sendable, CustomStringConvertible {
+            case words(Int)
+            case tokens(Int)
+
+            var description: String {
+                switch self {
+                case .words(let count): return "\(count)words"
+                case .tokens(let count): return "\(count)tokens"
+                }
+            }
         }
-        return selected
+
+        let words: [String]
+        /// Usable hotwords left out by the limit. Blanks and repeats are not
+        /// counted: leaving them out loses nothing.
+        let dropped: Int
+        let limit: Limit
     }
 
-    /// Conservative estimate: one token per CJK character, and one token per
-    /// three characters of each Latin/digit run.
+    /// Picks the hotwords that fit the server's limit, in the user's list order.
+    ///
+    /// The server keeps the front of the list and silently ignores the rest, so
+    /// the choice is made here, where it can be logged and shown.
+    static func inlineHotwords(_ hotwords: [String], twoPass: Bool) -> InlineHotwords {
+        var seen = Set<String>()
+        let usable = hotwords
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
+
+        let selected: [String]
+        let limit: InlineHotwords.Limit
+        if twoPass {
+            limit = .words(inlineHotwordWordLimit)
+            selected = Array(usable.prefix(inlineHotwordWordLimit))
+        } else {
+            limit = .tokens(inlineHotwordTokenBudget)
+            var usedTokens = 0
+            selected = usable.filter { word in
+                let cost = estimatedTokenCount(word)
+                guard usedTokens + cost <= inlineHotwordTokenBudget else { return false }
+                usedTokens += cost
+                return true
+            }
+        }
+        return InlineHotwords(words: selected, dropped: usable.count - selected.count, limit: limit)
+    }
+
+    /// Whether the request names a cloud boosting table, which replaces the
+    /// direct hotwords.
+    static func usesBoostingTable(_ boostingTableID: String?) -> Bool {
+        sanitized(boostingTableID) != nil
+    }
+
+    /// Where a session's hotwords go and how many are left out. Counts only,
+    /// never the terms.
+    static func hotwordLogSummary(options: ASRRequestOptions, twoPass: Bool) -> String {
+        guard !usesBoostingTable(options.boostingTableID) else {
+            return "field=corpus.boosting_table_id inline=0 configured=\(options.hotwords.count)"
+        }
+        let inline = inlineHotwords(options.hotwords, twoPass: twoPass)
+        return "field=corpus.context inline=\(inline.words.count) configured=\(options.hotwords.count) "
+            + "limit=\(inline.limit) dropped=\(inline.dropped)"
+    }
+
+    /// Low estimate: one token per CJK character, and one token per three
+    /// characters of each Latin/digit run. Volcano documents one to two tokens
+    /// per Chinese character, so it may still cut the end of what is sent; a
+    /// higher estimate would hold back words that fit.
     static func estimatedTokenCount(_ word: String) -> Int {
         var tokens = 0
         var latinRun = 0
@@ -145,9 +203,8 @@ enum VolcProtocol: Sendable {
     private static func buildContextString(hotwords: [String]) -> String? {
         var contextObject: [String: Any] = [:]
 
-        let cleanedHotwords = inlineHotwords(hotwords)
-        if !cleanedHotwords.isEmpty {
-            contextObject["hotwords"] = cleanedHotwords.map { ["word": $0] }
+        if !hotwords.isEmpty {
+            contextObject["hotwords"] = hotwords.map { ["word": $0] }
         }
 
         guard !contextObject.isEmpty,
@@ -189,6 +246,25 @@ enum VolcProtocol: Sendable {
         message.append(payload)
 
         return message
+    }
+
+    // MARK: - Encode Full Client Request
+
+    /// The session's first message. It is gzipped because it carries the hotword
+    /// list: 5000 words are about 117 KB, and the audio queues up behind them.
+    /// The service then gzips its responses as well.
+    ///
+    /// The audio packets stay uncompressed. Every message states its own
+    /// compression, and speech samples hardly shrink.
+    static func encodeFullClientRequest(payload: Data) -> Data {
+        let compressed = try? gzipCompress(payload)
+        let header = VolcHeader(
+            messageType: .fullClientRequest,
+            flags: .noSequence,
+            serialization: .json,
+            compression: compressed == nil ? .none : .gzip
+        )
+        return encodeMessage(header: header, payload: compressed ?? payload)
     }
 
     // MARK: - Encode Audio Packet
@@ -370,65 +446,75 @@ enum VolcProtocol: Sendable {
 
     // MARK: - Gzip
 
-    private static func processStream(
-        operation: compression_stream_operation,
-        source: Data
-    ) -> Data? {
-        let pageSize = 16384
-        let dstBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: pageSize)
-        defer { dstBuffer.deallocate() }
-
-        let streamPtr = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
-        defer { streamPtr.deallocate() }
-
-        let initStatus = compression_stream_init(streamPtr, operation, COMPRESSION_ZLIB)
-        guard initStatus == COMPRESSION_STATUS_OK else { return nil }
-        defer { compression_stream_destroy(streamPtr) }
-
-        return source.withUnsafeBytes { (srcPointer: UnsafeRawBufferPointer) -> Data? in
-            guard let srcBase = srcPointer.baseAddress else { return nil }
-
-            streamPtr.pointee.src_ptr = srcBase.assumingMemoryBound(to: UInt8.self)
-            streamPtr.pointee.src_size = source.count
-
-            var output = Data()
-
-            repeat {
-                streamPtr.pointee.dst_ptr = dstBuffer
-                streamPtr.pointee.dst_size = pageSize
-
-                let status = compression_stream_process(streamPtr, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
-
-                let produced = pageSize - streamPtr.pointee.dst_size
-                if produced > 0 {
-                    output.append(dstBuffer, count: produced)
-                }
-
-                if status == COMPRESSION_STATUS_END {
-                    break
-                }
-                if status == COMPRESSION_STATUS_ERROR {
-                    return nil
-                }
-            } while true
-
-            return output
-        }
-    }
+    /// The service expects the gzip file format (RFC 1952), header and checksum
+    /// included. The Compression framework only offers the bare deflate stream
+    /// inside it, so this goes through zlib.
+    private static let gzipWindowBits = MAX_WBITS + 16
 
     static func gzipCompress(_ data: Data) throws -> Data {
         guard !data.isEmpty else { return Data() }
-        guard let result = processStream(operation: COMPRESSION_STREAM_ENCODE, source: data) else {
-            throw VolcProtocolError.compressionFailed
-        }
+        let result = runZlib(
+            over: data,
+            start: {
+                deflateInit2_(
+                    $0, Z_DEFAULT_COMPRESSION, Z_DEFLATED, gzipWindowBits, MAX_MEM_LEVEL, Z_DEFAULT_STRATEGY,
+                    ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)
+                )
+            },
+            step: { deflate($0, Z_FINISH) },
+            end: { deflateEnd($0) }
+        )
+        guard let result else { throw VolcProtocolError.compressionFailed }
         return result
     }
 
+    /// Throws unless the data starts with a complete gzip stream whose checksum
+    /// is right.
     static func gzipDecompress(_ data: Data) throws -> Data {
         guard !data.isEmpty else { return Data() }
-        guard let result = processStream(operation: COMPRESSION_STREAM_DECODE, source: data) else {
-            throw VolcProtocolError.decompressionFailed
-        }
+        let result = runZlib(
+            over: data,
+            start: { inflateInit2_($0, gzipWindowBits, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) },
+            step: { inflate($0, Z_NO_FLUSH) },
+            end: { inflateEnd($0) }
+        )
+        guard let result else { throw VolcProtocolError.decompressionFailed }
         return result
+    }
+
+    /// Repeats `step` until zlib reports the end of the stream. Returns nil on an
+    /// error, which includes input that stops too early.
+    private static func runZlib(
+        over source: Data,
+        start: (UnsafeMutablePointer<z_stream>) -> Int32,
+        step: (UnsafeMutablePointer<z_stream>) -> Int32,
+        end: (UnsafeMutablePointer<z_stream>) -> Int32
+    ) -> Data? {
+        // zlib remembers the address of the stream, so it must not move.
+        let stream = UnsafeMutablePointer<z_stream>.allocate(capacity: 1)
+        stream.initialize(to: z_stream())
+        defer { stream.deallocate() }
+        guard start(stream) == Z_OK else { return nil }
+        defer { _ = end(stream) }
+
+        let chunkSize = 16384
+        let chunk = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+        defer { chunk.deallocate() }
+
+        var input = [UInt8](source)
+        return input.withUnsafeMutableBufferPointer { input in
+            stream.pointee.next_in = input.baseAddress
+            stream.pointee.avail_in = uInt(input.count)
+            var output = Data()
+            while true {
+                stream.pointee.next_out = chunk
+                stream.pointee.avail_out = uInt(chunkSize)
+                let status = step(stream)
+                output.append(chunk, count: chunkSize - Int(stream.pointee.avail_out))
+                if status == Z_STREAM_END { return output }
+                // Without any progress left to make, zlib answers Z_BUF_ERROR.
+                guard status == Z_OK else { return nil }
+            }
+        }
     }
 }

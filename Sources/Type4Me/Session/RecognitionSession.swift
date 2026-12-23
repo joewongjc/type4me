@@ -509,6 +509,9 @@ actor RecognitionSession {
     private var currentMode: ProcessingMode = .direct
     private var recordingStartTime: Date?
     private var currentConfig: (any ASRProviderConfig)?
+    /// What the live recognizer was asked for, hotwords included. A retry of the
+    /// whole recording asks for the same.
+    private var currentRequestOptions = ASRRequestOptions()
     /// The ASR provider for the current session, captured at start time.
     /// stopRecording reads this, not the global setting.
     private var activeProvider: ASRProvider = .volcano
@@ -533,6 +536,8 @@ actor RecognitionSession {
 
     private var recordedAudioForTesting: Data?
     private var batchFallbackForTesting: (@Sendable () async -> String?)?
+    /// The options of the last retry.
+    private(set) var batchFallbackOptionsForTesting: ASRRequestOptions?
 
     /// Exercise stop/cancel with a scripted recognizer, without opening the
     /// microphone, contacting a provider, or injecting into the user's app.
@@ -545,6 +550,7 @@ actor RecognitionSession {
         speechDetected: Bool = true,
         audioSender: Task<Void, Never>? = nil,
         connected: Bool = true,
+        requestOptions: ASRRequestOptions = ASRRequestOptions(),
         batchFallback: @escaping @Sendable () async -> String?
     ) async {
         sessionGeneration &+= 1
@@ -561,6 +567,7 @@ actor RecognitionSession {
         self.speechDetected = speechDetected
         asrClient = client
         currentConfig = config
+        currentRequestOptions = requestOptions
         lastStreamingError = nil
         uploadFailureFlag = connected ? UploadFailureFlag() : nil
         uploadFailureFlag?.failed = uploadFailed
@@ -1454,6 +1461,15 @@ actor RecognitionSession {
             return
         }
 
+        // Read once per session: the live connection and a retry of the whole
+        // recording ask for the same.
+        currentRequestOptions = ASRRequestOptions(
+            enablePunc: true,
+            hotwords: HotwordStorage.loadEffective(),
+            boostingTableID: ASRBiasSettingsStorage.boostingTableID(for: provider),
+            bypassProxy: ProxyBypassMode.current.bypassASR
+        )
+
         #if DEBUG
         if let mockClient = injectedASRClient {
             self.asrClient = mockClient
@@ -1535,15 +1551,7 @@ actor RecognitionSession {
         }
         self.asrClient = client
 
-        let hotwords = HotwordStorage.loadEffective()
-        let biasSettings = ASRBiasSettingsStorage.load()
-        let requestOptions = ASRRequestOptions(
-            enablePunc: true,
-            hotwords: hotwords,
-            boostingTableID: biasSettings.boostingTableID,
-            bypassProxy: ProxyBypassMode.current.bypassASR
-        )
-
+        let requestOptions = currentRequestOptions
         currentTranscript = .empty
         await finishAudioChunkPipeline(timeout: .milliseconds(100))
         guard sessionGeneration == myGeneration else {
@@ -1564,7 +1572,7 @@ actor RecognitionSession {
             try await client.connect(config: config, options: requestOptions)
             NSLog(
                 "[Session] ASR connected OK (streaming, hotwords=%d, history=%d)",
-                hotwords.count,
+                requestOptions.hotwords.count,
                 requestOptions.contextHistoryLength
             )
             DebugFileLogger.log("ASR connected OK provider=\(provider.rawValue)")
@@ -2314,7 +2322,9 @@ actor RecognitionSession {
             #endif
             if !fullAudio.isEmpty, let config = currentConfig {
                 onASREvent?(.processingResult(text: partialText.isEmpty ? L("重新识别中...", "Retrying recognition...") : partialText))
-                if let batchText = await attemptBatchFallback(audio: fullAudio, config: config, provider: activeProvider) {
+                if let batchText = await attemptBatchFallback(
+                    audio: fullAudio, config: config, options: currentRequestOptions, provider: activeProvider
+                ) {
                     currentTranscript = RecognitionTranscript(
                         confirmedSegments: [batchText],
                         partialText: "",
@@ -3120,6 +3130,7 @@ actor RecognitionSession {
         let myGeneration = sessionGeneration
         let provider = activeProvider
         let config = currentConfig
+        let requestOptions = currentRequestOptions
         let duration = recordingStartTime.map { Date().timeIntervalSince($0) } ?? 0
         let rawPartialText = currentTranscript.displayText
         let partialText = normalizedRecoveryText(rawPartialText)
@@ -3189,6 +3200,7 @@ actor RecognitionSession {
             let recovered = await self.attemptBatchFallback(
                 audio: fullAudio,
                 config: config,
+                options: requestOptions,
                 provider: provider
             )
             self.archiveASRSampleIfEnabled(
@@ -4255,28 +4267,29 @@ actor RecognitionSession {
 
     // MARK: - Batch Fallback
 
-    /// Try to transcribe full audio via the same provider.
+    /// Try to transcribe full audio via the same provider, with the hotwords and
+    /// other options of the live session.
     /// Soniox uses its async REST API (faster for complete audio); others use a fresh streaming connection.
     private func attemptBatchFallback(
         audio: Data,
         config: any ASRProviderConfig,
+        options: ASRRequestOptions,
         provider: ASRProvider
     ) async -> String? {
         #if DEBUG
+        batchFallbackOptionsForTesting = options
         if let batchFallbackForTesting { return await batchFallbackForTesting() }
         #endif
         // Soniox: use async REST API instead of re-streaming
         if provider == .soniox, let sonioxConfig = config as? SonioxASRConfig {
-            let bypass = ProxyBypassMode.current.bypassASR
-            let hotwords = HotwordStorage.loadEffective()
             let apiKey = sonioxConfig.apiKey
             DebugFileLogger.log("batch fallback: using Soniox async API (\(audio.count) bytes)")
             let resultTask = Task.detached {
                 await SonioxAsyncClient.transcribe(
                     audioData: audio,
                     apiKey: apiKey,
-                    hotwords: hotwords,
-                    bypassProxy: bypass
+                    hotwords: options.hotwords,
+                    bypassProxy: options.bypassProxy
                 )
             }
             return await withCheckedContinuation { continuation in
@@ -4302,7 +4315,7 @@ actor RecognitionSession {
         let resultTask = Task.detached { () -> String? in
             guard let client = ASRProviderRegistry.createClient(for: provider, config: config) else { return nil }
             return await Self.recognizeWholeRecording(
-                audio, client: client, config: config, noAnswerLimit: Self.retryNoAnswerLimit(for: provider)
+                audio, client: client, config: config, options: options, noAnswerLimit: Self.retryNoAnswerLimit(for: provider)
             )
         }
         // Hard timeout via withCheckedContinuation (same pattern as withTimeout).
@@ -4338,6 +4351,7 @@ actor RecognitionSession {
         _ audio: Data,
         client: any SpeechRecognizer,
         config: any ASRProviderConfig,
+        options: ASRRequestOptions,
         quietLimit: Duration = .seconds(5),
         noAnswerLimit: Duration?
     ) async -> String? {
@@ -4346,7 +4360,7 @@ actor RecognitionSession {
         var result: String?
         do {
             watchdog.restart()
-            try await client.connect(config: config, options: ASRRequestOptions(enablePunc: true))
+            try await client.connect(config: config, options: options)
             let events = await client.events
             // Text is read while the audio is still going out: on a slow link a
             // long recording takes longer to send than the server may stay quiet.
