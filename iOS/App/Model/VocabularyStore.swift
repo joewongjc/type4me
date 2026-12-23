@@ -5,8 +5,8 @@ import Type4MeTransferCore
 ///
 /// Hotwords go to the speech service as recognition hints; snippets rewrite
 /// the transcript before any mode processes it, the same order as the Mac.
-/// Both live in the app only: the keyboard never sees the transcript before
-/// the app has finished with it.
+/// This is the one place to change them; while the keyboard dictates by
+/// itself it works from a copy (`KeyboardSetupMirror`).
 @MainActor
 final class VocabularyStore: ObservableObject {
     typealias Snippet = Type4MeTransferPayload.Snippet
@@ -173,5 +173,6 @@ final class VocabularyStore: ObservableObject {
     private func persist() {
         guard let data = try? JSONEncoder().encode(Saved(hotwords: hotwords, snippets: snippets)) else { return }
         try? data.write(to: fileURL, options: .atomic)
+        KeyboardSetupMirror.refresh()
     }
 }

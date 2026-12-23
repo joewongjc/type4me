@@ -168,13 +168,13 @@ struct SettingsView: View {
 
             Section {
                 Toggle(L("键盘内录音", "Record in Keyboard"), isOn: $keyboardRecording)
-                    .onChange(of: keyboardRecording) { _, on in SharedSettings.keyboardRecording = on }
+                    .onChange(of: keyboardRecording) { _, on in model.setKeyboardRecording(on) }
             } header: {
                 Text(L("实验功能", "Experimental"))
             } footer: {
                 Text(L(
-                    "由键盘直接录音，适合其他 App 正在画中画播放、麦克风打不开的时候。仍需要开启语音会话；录音失败时自动改用 App 录音。录音时会暂停其他 App 的视频（包括画中画）和声音，结束后不一定自动恢复，可能要手动继续播放。重新打开键盘后生效。",
-                    "The keyboard records by itself, for when another app's Picture in Picture keeps the mic from opening. The voice session still has to be on, and the app takes over if recording fails. Recording pauses video (including Picture in Picture) and audio in other apps. They may not resume on their own afterwards, so you may have to press play. Takes effect the next time the keyboard opens."
+                    "录音、识别和润色都在键盘里完成，不用跳转，也不用开启语音会话或让 Type4Me 在后台待命。识别服务和处理模型的密钥会存一份到钥匙串里给键盘用，关闭后删除。录音时会暂停其他 App 的视频（包括画中画）和声音，结束后不一定自动恢复，可能要手动继续播放。整段上传的识别服务一次最长录 5 分钟。重新打开键盘后生效。",
+                    "Recording, recognition and polishing all happen in the keyboard, with no switching apps, no voice session and no Type4Me in the background. The keyboard gets its own copy of your service keys in the Keychain, deleted when you turn this off. Recording pauses video (including Picture in Picture) and audio in other apps. They may not resume on their own afterwards, so you may have to press play. Services that upload the whole recording are limited to 5 minutes at a time. Takes effect the next time the keyboard opens."
                 ))
             }
 
@@ -245,9 +245,9 @@ struct SettingsView: View {
         .id(model.configVersion)
         .onChange(of: timeout) { _, value in AppSettings.sessionTimeoutMinutes = value }
         .onChange(of: language) { _, value in model.setLanguage(AppLanguage(rawValue: value)) }
-        .onChange(of: cjkSpacing) { _, value in TextOutputSettings.cjkSpacing = value }
-        .onChange(of: trailingPunctuation) { _, value in TextOutputSettings.trailingPunctuation = value }
-        .onChange(of: cornerQuotes) { _, value in TextOutputSettings.cornerQuotes = value }
+        .onChange(of: cjkSpacing) { _, value in TextOutputSettings.cjkSpacing = value; KeyboardSetupMirror.refresh() }
+        .onChange(of: trailingPunctuation) { _, value in TextOutputSettings.trailingPunctuation = value; KeyboardSetupMirror.refresh() }
+        .onChange(of: cornerQuotes) { _, value in TextOutputSettings.cornerQuotes = value; KeyboardSetupMirror.refresh() }
         .alert(L("清空全部历史？", "Clear all history?"), isPresented: $confirmClearHistory) {
             Button(L("取消", "Cancel"), role: .cancel) {}
             Button(L("清空", "Clear"), role: .destructive) { history.clear() }

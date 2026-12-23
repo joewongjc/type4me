@@ -8,8 +8,10 @@ import Foundation
 //   keyboard ◀──── state.json + "state" ──── app
 //
 // With the experimental in-keyboard recording on, a web view in the keyboard
-// records instead and the audio takes the same road; the app still does the
-// rest:
+// records and the keyboard recognizes, processes and inserts by itself; the
+// app needn't run. What it did waits for the app in `KeyboardInbox`. Only
+// when recognition fails, or the keyboard has no copy of the setup, does the
+// audio go to the app, if its session is on:
 //
 //   keyboard ── audio files + "audio" ──▶ app      (KeyboardAudio.swift)
 //
@@ -22,6 +24,8 @@ enum DarwinName {
     static let command = "com.type4me.ios.command"
     static let state = "com.type4me.ios.state"
     static let audio = "com.type4me.ios.audio"
+    /// Something new in `KeyboardInbox`.
+    static let inbox = "com.type4me.ios.inbox"
     static let keyboardAppeared = "com.type4me.ios.keyboardAppeared"
 }
 
@@ -63,6 +67,9 @@ struct KeyboardCommand: Codable, Equatable, Sendable {
     /// On start: the keyboard records and sends the audio; leave the
     /// microphone closed.
     var audioFromKeyboard: Bool?
+    /// On start: the recording is already complete, sent again because the
+    /// keyboard couldn't recognize it.
+    var replaysAudio: Bool?
     var hotword: String?
     var sentAt = Date()
 }

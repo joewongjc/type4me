@@ -20,45 +20,15 @@ settings:
     CURRENT_PROJECT_VERSION: "4"
     TARGETED_DEVICE_FAMILY: "1"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
-targets:
-  Type4MeTransferCore:
-    type: library.static
-    platform: iOS
+targetTemplates:
+  # From audio to text, everything a dictation needs: in the app, and in the
+  # keyboard for "Record in Keyboard".
+  Dictation:
     sources:
-      - path: ../Sources/Type4MeTransferCore
-  # Intelli Sense prompt, scene rules and output guard, shared verbatim
-  # with the Mac.
-  Type4MeIntelliSenseCore:
-    type: library.static
-    platform: iOS
-    sources:
-      - path: ../Sources/Type4MeIntelliSenseCore
-  # Selection correction: prompt, reply parsing and occurrence matching,
-  # shared verbatim with the Mac tests.
-  Type4MeCorrectionCore:
-    type: library.static
-    platform: iOS
-    sources:
-      - path: ../Sources/Type4MeCorrectionCore
-  Type4MeiOS:
-    type: application
-    platform: iOS
-    sources:
-      - path: App
-      - path: Shared
-      - path: ../Sources/Type4Me/Models/TranslationLanguage.swift
-      - path: SharedActivity
-      - path: SharedUI
-      # Liquid Glass orb shared verbatim with the Mac floating bar.
-      - path: ../Sources/Type4Me/UI/FloatingBar/LiquidGlass/OrbMetalSource.swift
-        group: SharedUI/Mac
-      - path: ../Sources/Type4Me/UI/FloatingBar/LiquidGlass/OrbPreset.swift
-        group: SharedUI/Mac
-      - path: ../Sources/Type4Me/UI/FloatingBar/LiquidGlass/LiquidGlassMotion.swift
-        group: SharedUI/Mac
+      - path: Speech
       # Cloud speech clients, wire protocols and provider configs shared
       # verbatim with the Mac app. On-device engines and the deprecated
-      # Baidu client stay on the Mac; App/ASR/PhoneASR.swift lists the rest.
+      # Baidu client stay on the Mac; Speech/PhoneASR.swift lists the rest.
       - path: ../Sources/Type4Me/ASR
         excludes:
           - ASRProviderRegistry.swift
@@ -91,6 +61,44 @@ targets:
       - target: Type4MeIntelliSenseCore
       - target: Type4MeTransferCore
       - target: Type4MeCorrectionCore
+targets:
+  Type4MeTransferCore:
+    type: library.static
+    platform: iOS
+    sources:
+      - path: ../Sources/Type4MeTransferCore
+  # Intelli Sense prompt, scene rules and output guard, shared verbatim
+  # with the Mac.
+  Type4MeIntelliSenseCore:
+    type: library.static
+    platform: iOS
+    sources:
+      - path: ../Sources/Type4MeIntelliSenseCore
+  # Selection correction: prompt, reply parsing and occurrence matching,
+  # shared verbatim with the Mac tests.
+  Type4MeCorrectionCore:
+    type: library.static
+    platform: iOS
+    sources:
+      - path: ../Sources/Type4MeCorrectionCore
+  Type4MeiOS:
+    templates: [Dictation]
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+      - path: Shared
+      - path: ../Sources/Type4Me/Models/TranslationLanguage.swift
+      - path: SharedActivity
+      - path: SharedUI
+      # Liquid Glass orb shared verbatim with the Mac floating bar.
+      - path: ../Sources/Type4Me/UI/FloatingBar/LiquidGlass/OrbMetalSource.swift
+        group: SharedUI/Mac
+      - path: ../Sources/Type4Me/UI/FloatingBar/LiquidGlass/OrbPreset.swift
+        group: SharedUI/Mac
+      - path: ../Sources/Type4Me/UI/FloatingBar/LiquidGlass/LiquidGlassMotion.swift
+        group: SharedUI/Mac
+    dependencies:
       - target: Type4MeKeyboard
       - target: Type4MeWidgets
     entitlements:
@@ -133,6 +141,7 @@ targets:
         # Regenerate them with scripts/generate-ios-app-icons.py.
         ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: AppIcon-Light AppIcon-Dark AppIcon-Red AppIcon-KeycapLight AppIcon-KeycapDark AppIcon-KeycapRed
   Type4MeKeyboard:
+    templates: [Dictation]
     type: app-extension
     platform: iOS
     sources:
@@ -147,8 +156,6 @@ targets:
         group: SharedUI/Mac
       - path: ../Sources/Type4Me/UI/FloatingBar/LiquidGlass/LiquidGlassMotion.swift
         group: SharedUI/Mac
-    dependencies:
-      - target: Type4MeCorrectionCore
     entitlements:
       path: Keyboard/Type4MeKeyboard.entitlements
       properties:
@@ -214,8 +221,9 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         PRODUCT_BUNDLE_IDENTIFIER: $(T4M_BUNDLE_ID_PREFIX).ios.uitests
         GENERATE_INFOPLIST_FILE: YES
-  # Logic only, no host app: in-keyboard recording's audio and fallback rules.
+  # Logic only, no host app: in-keyboard recording and recognition.
   Type4MeUnitTests:
+    templates: [Dictation]
     type: bundle.unit-test
     platform: iOS
     sources:

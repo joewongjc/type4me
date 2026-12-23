@@ -69,6 +69,8 @@ final class VoiceSession: ObservableObject {
         var keyboardAudio: KeyboardAudio.Reader?
         var lastKeyboardAudioAt = Date()
         var keyboardAudioWatch: Task<Void, Never>?
+        /// The keyboard's recording arrived all at once, after the fact.
+        var replaysAudio = false
         /// Shown with the text when the recording was cut short.
         var note: String?
         var pumpTask: Task<Void, Never>?
@@ -101,6 +103,13 @@ final class VoiceSession: ObservableObject {
                 self.log.add(L("键盘内录音期间音频会话被打断，识别继续", "Audio session interrupted during in-keyboard recording; recognition goes on"))
                 return
             }
+            if self.current == nil, SharedSettings.keyboardRecording, self.backgroundTask == .invalid {
+                // Most likely the keyboard recording for itself. Stay awake a
+                // little, to be there if it needs help and to resume after.
+                self.backgroundTask = UIApplication.shared.beginBackgroundTask { [weak self] in
+                    MainActor.assumeIsolated { self?.endBackgroundTask() }
+                }
+            }
             let busy = MicrophoneBusy.reason(forInterruption: info)
             self.log.add(L("音频被打断（来电或其他 App 占用）", "Audio interrupted (a call or another app took over)"))
             self.cancelCurrent(reason: busy?.interruptedMessage ?? L("录音被系统打断", "Recording interrupted by the system"))
@@ -117,6 +126,7 @@ final class VoiceSession: ObservableObject {
                 ? L("打断结束，会话已恢复", "Interruption ended; session resumed")
                 : L("打断结束，会话没能恢复，需要重新开启", "Interruption ended, but the session couldn't resume and needs to be restarted"))
             if !resumed { self.endSession(reason: L("音频会话被系统收回", "The system took back the audio session")) }
+            if self.current == nil { self.endBackgroundTask() }
         }
         // Commands sent while the app was not running are stale.
         _ = DictationChannel.drainCommands()
@@ -237,6 +247,7 @@ final class VoiceSession: ObservableObject {
             if current?.requestID == requestID {
                 current?.field = command.field
                 current?.correction = command.correction
+                current?.replaysAudio = command.replaysAudio ?? false
             }
         case .stop:
             guard let current, current.requestID == command.requestID else { return }
@@ -579,7 +590,7 @@ final class VoiceSession: ObservableObject {
         guard current === run, status == .recording else { return }
         run.maxDurationTask?.cancel()
         run.maxDurationTask = nil
-        closeKeyboardAudio(run)
+        let received = closeKeyboardAudio(run)
         let tail = microphone.endForwarding()
         if !tail.isEmpty { run.chunks?.yield(tail) }
         run.chunks?.finish()
@@ -604,7 +615,25 @@ final class VoiceSession: ObservableObject {
             while !(finalEndsWait && run.latestIsFinal), !run.completed, run.asrError == nil, Date() < final {
                 try? await Task.sleep(for: .milliseconds(40))
             }
+            if run.replaysAudio, run.isStreaming { await Self.waitForReplay(run, chunks: received) }
             await self?.complete(run)
+        }
+    }
+
+    /// A streaming service that gets a whole recording at once needs longer
+    /// than one that kept up with the speaker, and ends every sentence with
+    /// a final result, so wait until nothing new comes.
+    private static func waitForReplay(_ run: Run, chunks: Int) async {
+        let limit = Date().addingTimeInterval(min(120, 5 + Double(chunks) / 10))
+        var seen = run.transcript
+        var since = Date()
+        while !run.completed, run.asrError == nil, Date() < limit {
+            if run.transcript != seen {
+                seen = run.transcript
+                since = Date()
+            }
+            if run.audioEnded, run.latestIsFinal, Date().timeIntervalSince(since) > 1.5 { return }
+            try? await Task.sleep(for: .milliseconds(40))
         }
     }
 
@@ -622,7 +651,10 @@ final class VoiceSession: ObservableObject {
         }
 
         if let correction = run.correction {
-            let result = await CorrectionRunner.run(spoken: raw, request: correction, log: log)
+            let result = await CorrectionRunner.run(
+                spoken: raw, request: correction, llm: ConfigStore.llm,
+                log: { [log] in log.add($0) }
+            )
             guard current === run else { return }
             switch result {
             case .replace(var outcome):
@@ -633,78 +665,13 @@ final class VoiceSession: ObservableObject {
             return
         }
 
-        // Snippets run before the mode, as on the Mac, so a model sees the
-        // corrected words.
-        let input = VocabularyStore.shared.apply(to: raw)
-        var output = input
-        var note: String?
-        let definition = run.mode.definition
-        // The Mac's short-text skip: below the mode's threshold the words go
-        // out as recognized, without a round trip to the text model.
-        let threshold = definition?.shortTextExemption ?? 0
-        let skipsLLM = run.mode.usesLLM && threshold > 0
-            && input.trimmingCharacters(in: .whitespacesAndNewlines).count < threshold
-        if skipsLLM {
-            log.add(L("少于 \(threshold) 字，跳过\(run.mode.title)", "Under \(threshold) characters, so \(run.mode.title) was skipped"))
-        }
-        if run.mode.usesLLM, !skipsLLM {
-            let intelliSense = run.mode.kind == .intelliSense
-                ? PhoneIntelliSense.request(text: input, field: run.field)
-                : nil
-            if let endpoint = ConfigStore.llm, let config = LLMEndpointConfig(endpoint: endpoint),
-               let request = intelliSense?.prompt ?? ModePrompts.request(for: run.mode, text: input) {
-                let started = Date()
-                do {
-                    let client = ChatClient(config: config)
-                    output = try await client.complete(system: request.system, user: request.user)
-                    if let intelliSense {
-                        let checked = PhoneIntelliSense.check(output, input: input, request: intelliSense)
-                        output = checked.text
-                        if let rejection = checked.rejection {
-                            log.add(L("智能感知结果没通过检查（\(rejection)），已用原文", "Intelli Sense output didn't pass the check (\(rejection)), so your words were used"))
-                        }
-                        log.add(L("智能感知场景：\(intelliSense.summary)", "Intelli Sense scene: \(intelliSense.summary)"))
-                    }
-                    if run.mode.kind == .translation {
-                        let checked = try await checkTranslation(output, raw: input, mode: run.mode, client: client)
-                        output = checked.text
-                        note = checked.note
-                    }
-                    log.add(L("\(run.mode.title) 完成，用时 \(Int(Date().timeIntervalSince(started) * 1000)) ms", "\(run.mode.title) finished in \(Int(Date().timeIntervalSince(started) * 1000)) ms"))
-                } catch {
-                    note = L("处理失败，已用原文", "Processing failed, so your original words were used")
-                    log.add(L("\(run.mode.title) 失败：\(error.localizedDescription)", "\(run.mode.title) failed: \(error.localizedDescription)"))
-                }
-            } else {
-                note = L("没有配置处理模型，已用原文", "No text model is set up, so your original words were used")
-            }
-        }
+        let stage = DictationText(
+            snippets: VocabularyStore.shared.snippets, llm: ConfigStore.llm,
+            log: { [log] in log.add($0) }
+        )
+        let result = await stage.process(raw, mode: run.mode, field: run.field)
         guard current === run else { return }
-        finish(run, text: TextOutputSettings.format(output, mode: definition), raw: raw, error: note ?? run.note)
-    }
-
-    /// The Mac's rule: a reply confidently in the wrong language gets one
-    /// retry with a stricter prompt; a second miss, or an unsafe reply, falls
-    /// back to the original words instead of inserting it.
-    private func checkTranslation(_ output: String, raw: String, mode: DictationMode, client: ChatClient) async throws -> (text: String, note: String?) {
-        let target = ModePrompts.translationTarget(of: mode)
-        let validator = TranslationOutputValidator.production
-        var candidate = output
-        var attempt = TranslationValidationAttempt.initial
-        while true {
-            switch TranslationValidationPolicy.action(for: validator.validate(candidate, target: target), attempt: attempt) {
-            case .accept:
-                return (candidate, nil)
-            case .retry:
-                log.add(L("翻译结果不是\(target.displayName)，重试一次", "The translation wasn't in \(target.displayName); retrying once"))
-                let retry = ModePrompts.translationRetry(for: mode, text: raw)
-                candidate = try await client.complete(system: retry.system, user: retry.user)
-                attempt = .retry
-            case .reject:
-                log.add(L("翻译结果没通过检查（目标\(target.displayName)）", "The translation didn't pass the check (target \(target.displayName))"))
-                return (raw, L("翻译结果不是\(target.displayName)，已用原文", "The translation wasn't in \(target.displayName), so your original words were used"))
-            }
-        }
+        finish(run, text: result.text, raw: raw, error: result.note ?? run.note)
     }
 
     private func finish(_ run: Run, text: String?, raw: String, error: String?) {
