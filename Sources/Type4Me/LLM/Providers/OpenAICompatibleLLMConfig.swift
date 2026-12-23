@@ -98,9 +98,14 @@ struct OpenAICompatibleLLMConfig<Tag: OpenAICompatibleLLMTag>: LLMProviderConfig
         }
         self.apiKey = key
         self.model = model
-        let url = credentials["baseURL"]?.isEmpty == false
-            ? credentials["baseURL"]!
-            : Tag.provider.defaultBaseURL
+        let rawURL = credentials["baseURL"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var url = rawURL.isEmpty ? Tag.provider.defaultBaseURL : rawURL
+        // Users often paste a base URL with a trailing slash (e.g. Azure
+        // Foundry's .../openai/v1/); the client appends "/chat/completions",
+        // so strip trailing slashes to avoid a double-slash path.
+        while url.hasSuffix("/") {
+            url = String(url.dropLast())
+        }
         self.baseURL = url
         let effort = credentials["reasoningEffort"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.reasoningEffort = Tag.provider == .custom && !effort.isEmpty ? effort : nil
