@@ -30,30 +30,61 @@ enum HomeModeUsage {
     }
 }
 
-/// Cumulative characters per day, from the first day of use through today,
-/// plus the most recent character-count milestones on that curve. Covering
-/// only the time actually used keeps a new user's chart from being mostly
-/// empty and a long-time user's chart from being cut off.
+/// How much of the running total Home's chart shows.
+enum HomeGrowthRange: String, CaseIterable, Identifiable {
+    case oneMonth = "1m"
+    case threeMonths = "3m"
+    case sixMonths = "6m"
+    case all
+
+    var id: String { rawValue }
+
+    var months: Int? {
+        switch self {
+        case .oneMonth: return 1
+        case .threeMonths: return 3
+        case .sixMonths: return 6
+        case .all: return nil
+        }
+    }
+
+    var title: String {
+        guard let months else { return L("全部", "All") }
+        return L("\(months) 个月", "\(months)M")
+    }
+}
+
+/// Cumulative characters per day through today, with milestones on the curve.
+/// Covering only the time actually used keeps a new user's chart from being
+/// mostly empty: a range that reaches back past the first day is not offered.
 struct HomeGrowthSummary: Equatable {
 
     struct Milestone: Equatable {
         let value: Int
         let date: Date
-        /// Horizontal position on the curve, 0 at the start and 1 at today.
-        let position: Double
+        /// Day the total reached `value`, as an index into `cumulative`.
+        let dayIndex: Int
     }
 
-    static let milestones = [1_000, 5_000, 10_000, 20_000, 50_000, 100_000, 200_000, 500_000, 1_000_000]
-    static let maxShownMilestones = 2
+    static let maxMilestones = 6
 
+    /// The range actually shown; `.all` when the requested one is not offered.
+    let range: HomeGrowthRange
+    /// Ranges shorter than the time used, then `.all`.
+    let availableRanges: [HomeGrowthRange]
     let startDate: Date?
-    /// Running total at the end of each day; the curve starts from zero just
-    /// before the first day.
+    /// Total before `startDate`, where the curve begins.
+    let baseline: Int
+    /// Lifetime running total at the end of each shown day.
     let cumulative: [Int]
-    let shownMilestones: [Milestone]
+    let milestones: [Milestone]
+
+    /// Characters added during the range.
+    var added: Int { (cumulative.last ?? baseline) - baseline }
 
     init(
         activityDays: [HistoryStore.ActivityDay],
+        range requestedRange: HomeGrowthRange = .all,
         today: Date = Date(),
         calendar inputCalendar: Calendar = .current
     ) {
@@ -72,37 +103,119 @@ struct HomeGrowthSummary: Equatable {
                   date <= localToday else { continue }
             perDay[date, default: 0] += day.characterCount
         }
-        guard let start = perDay.keys.min() else {
+        guard let firstUse = perDay.keys.min() else {
+            range = .all
+            availableRanges = [.all]
             startDate = nil
+            baseline = 0
             cumulative = []
-            shownMilestones = []
+            milestones = []
             return
         }
-        let dayCount = (calendar.dateComponents([.day], from: start, to: localToday).day ?? 0) + 1
 
-        var totals: [Int] = []
-        var reached: [(value: Int, dayIndex: Int, date: Date)] = []
-        var running = 0
-        for index in 0..<dayCount {
-            guard let date = calendar.date(byAdding: .day, value: index, to: start) else { continue }
-            let before = running
+        func rangeStart(_ range: HomeGrowthRange) -> Date {
+            guard let months = range.months,
+                  let date = calendar.date(byAdding: .month, value: -months, to: localToday) else { return firstUse }
+            return calendar.startOfDay(for: date)
+        }
+        let available = HomeGrowthRange.allCases.filter { $0 == .all || rangeStart($0) > firstUse }
+        let shownRange = available.contains(requestedRange) ? requestedRange : .all
+        let start = rangeStart(shownRange)
+        let before = perDay.reduce(0) { $1.key < start ? $0 + $1.value : $0 }
+
+        let dayCount = (calendar.dateComponents([.day], from: start, to: localToday).day ?? 0) + 1
+        let dates = (0..<dayCount).compactMap { calendar.date(byAdding: .day, value: $0, to: start) }
+        var running = before
+        let totals = dates.map { date in
             running += perDay[date] ?? 0
-            totals.append(running)
-            for value in Self.milestones where value > before && value <= running {
-                reached.append((value, index, date))
-            }
+            return running
         }
 
+        range = shownRange
+        availableRanges = available
         startDate = start
+        baseline = before
         cumulative = totals
-        shownMilestones = reached.suffix(Self.maxShownMilestones).map {
-            Milestone(value: $0.value, date: $0.date, position: Self.position(ofDay: $0.dayIndex, dayCount: dayCount))
+        milestones = Self.milestoneValues(after: before, through: running).compactMap { value in
+            guard let index = totals.firstIndex(where: { $0 >= value }) else { return nil }
+            return Milestone(value: value, date: dates[index], dayIndex: index)
         }
     }
 
-    /// Day `i` ends at (i + 1) / dayCount, so the first day rises from zero
-    /// instead of starting at the left edge.
+    /// Round totals passed on the way from `start` to `end`: multiples of the
+    /// smallest step (1, 2 or 5 times a power of ten) that gives at most
+    /// `maxMilestones`. Steps are never finer than 1,000 or 1% of the total, so
+    /// a quiet month has few milestones, or none, instead of trivial ones.
+    static func milestoneValues(after start: Int, through end: Int) -> [Int] {
+        guard end > start else { return [] }
+        func count(_ step: Int) -> Int { end / step - start / step }
+        let finest = max(1_000, end / 100)
+        var unit = 1_000
+        while true {
+            for step in [unit, unit * 2, unit * 5] where step >= finest && count(step) <= maxMilestones {
+                // From 2 to 5 is the widest jump and can leave only two marks.
+                let halfStep = unit * 5 / 2
+                let useHalf = step == unit * 5 && count(step) < 3
+                    && halfStep >= finest && count(halfStep) <= maxMilestones
+                let chosen = useHalf ? halfStep : step
+                return (0..<count(chosen)).map { (start / chosen + 1 + $0) * chosen }
+            }
+            unit *= 10
+        }
+    }
+
+    /// Day `i` ends at (i + 1) / dayCount, so the first day rises from the
+    /// baseline instead of starting at the left edge.
     static func position(ofDay index: Int, dayCount: Int) -> Double {
         Double(index + 1) / Double(max(dayCount, 1))
+    }
+}
+
+/// Places milestone labels next to their dots. The curve never falls, so the
+/// space above-left and below-right of a dot is always clear of it; a label
+/// goes to one of those two places or is shortened, then dropped.
+enum HomeMilestoneLayout {
+    struct Item: Equatable {
+        let point: CGPoint
+        let fullSize: CGSize
+        let shortSize: CGSize
+    }
+
+    struct Label: Equatable {
+        let frame: CGRect
+        let isShort: Bool
+    }
+
+    static let gapX: CGFloat = 6
+    static let gapY: CGFloat = 3
+    private static let spacing: CGFloat = 3
+    private static let dotRadius: CGFloat = 5
+
+    /// One entry per item, nil where no label fits. Newest milestones first.
+    static func labels(for items: [Item], in bounds: CGRect) -> [Label?] {
+        var result = [Label?](repeating: nil, count: items.count)
+        var taken: [CGRect] = []
+        for index in items.indices.reversed() {
+            let item = items[index]
+            let dots = items.enumerated().filter { $0.offset != index }.map {
+                CGRect(x: $0.element.point.x, y: $0.element.point.y, width: 0, height: 0)
+                    .insetBy(dx: -dotRadius, dy: -dotRadius)
+            }
+            search: for (size, isShort) in [(item.fullSize, false), (item.shortSize, true)] {
+                let aboveLeft = CGPoint(x: item.point.x - gapX - size.width, y: item.point.y - gapY - size.height)
+                let belowRight = CGPoint(x: item.point.x + gapX, y: item.point.y + gapY)
+                for origin in [aboveLeft, belowRight] {
+                    let frame = CGRect(origin: origin, size: size)
+                    let padded = frame.insetBy(dx: -spacing, dy: -spacing / 2)
+                    guard bounds.contains(frame),
+                          !taken.contains(where: padded.intersects),
+                          !dots.contains(where: frame.intersects) else { continue }
+                    result[index] = Label(frame: frame, isShort: isShort)
+                    taken.append(frame)
+                    break search
+                }
+            }
+        }
+        return result
     }
 }

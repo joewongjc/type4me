@@ -11,6 +11,7 @@ struct HomeDashboardView: View {
     @Environment(AppNavigationModel.self) private var navigationModel
     @AppStorage("tf_language") private var language = AppLanguage.systemDefault
     @AppStorage("tf_homeModesExpanded") private var modesExpanded = false
+    @AppStorage("tf_homeGrowthRange") private var growthRange = HomeGrowthRange.all
 
     @State private var statistics: HistoryStore.Statistics?
     @State private var activityDays: [HistoryStore.ActivityDay] = []
@@ -117,7 +118,8 @@ struct HomeDashboardView: View {
     private var sideColumn: some View {
         VStack(alignment: .leading, spacing: 16) {
             HomeGrowthCard(
-                summary: HomeGrowthSummary(activityDays: activityDays),
+                summary: HomeGrowthSummary(activityDays: activityDays, range: growthRange),
+                range: $growthRange,
                 activity: HomeActivitySummary(activityDays: activityDays),
                 totalCharacters: statistics?.totalCharacters ?? 0,
                 totalDuration: statistics?.totalDuration ?? 0,

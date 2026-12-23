@@ -15,21 +15,6 @@ final class HomeActivitySummaryTests: XCTestCase {
         XCTAssertEqual(summary.startDate, fixture.calendar.date(byAdding: .day, value: -3, to: fixture.calendar.startOfDay(for: fixture.today)))
     }
 
-    func testGrowthShowsLatestTwoMilestonesOnTheCurve() {
-        let fixture = makeFixture()
-        let days = [
-            activityDay(-9, calendar: fixture.calendar, today: fixture.today, characters: 1_500),
-            activityDay(-5, calendar: fixture.calendar, today: fixture.today, characters: 4_000),
-            activityDay(0, calendar: fixture.calendar, today: fixture.today, characters: 6_000),
-        ]
-
-        let summary = HomeGrowthSummary(activityDays: days, today: fixture.today, calendar: fixture.calendar)
-
-        XCTAssertEqual(summary.shownMilestones.map(\.value), [5_000, 10_000])
-        XCTAssertEqual(summary.shownMilestones.first?.position ?? 0, 5.0 / 10.0, accuracy: 0.0001)
-        XCTAssertEqual(summary.shownMilestones.last?.position ?? 0, 1, accuracy: 0.0001)
-    }
-
     func testGrowthIsEmptyWithoutActivity() {
         let summary = HomeGrowthSummary(activityDays: [])
 
