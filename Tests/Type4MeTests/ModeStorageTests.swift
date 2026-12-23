@@ -430,6 +430,22 @@ final class ModeStorageTests: XCTestCase {
         )
     }
 
+    func testChangingTheVoicePolishDefaultRegistersTheOutgoingText() {
+        let digest = SHA256.hash(data: Data(ProcessingMode.formalWritingPromptTemplate.utf8))
+        XCTAssertEqual(
+            digest.map { String(format: "%02x", $0) }.joined(),
+            "0dd98959eef9727009805895b96f41719a73e2b4153d3f069c1d4927da506a4d",
+            """
+            The default Voice Polish prompt changed. First add the outgoing text to \
+            `uneditedFormalWritingPrompts`, then update this hash. Otherwise everyone who \
+            never edited the prompt stays on the old one.
+            """
+        )
+        XCTAssertTrue(
+            ProcessingMode.uneditedFormalWritingPrompts.contains(ProcessingMode.formalWritingPromptTemplate)
+        )
+    }
+
     func testCustomizedSeededDefaultPromptsArePreserved() throws {
         let storage = ModeStorage(fileURL: testURL)
         var customFormalWriting = ProcessingMode.formalWriting

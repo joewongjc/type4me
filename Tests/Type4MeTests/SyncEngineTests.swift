@@ -526,11 +526,15 @@ final class SyncEngineTests: XCTestCase {
     /// on the new release; B can still be on v3.4.2.
     private func makeMacsWithOldDefaultPrompt(bRunsV342: Bool = false) async throws -> (a: Mac, b: Mac) {
         let a = try makeMac("a"), b = try makeMac("b", role: .adoptsVaultSettings, runsV342: bRunsV342)
-        var modes = ProcessingMode.defaults
-        modes[try XCTUnwrap(modes.firstIndex { $0.id == ProcessingMode.formalWritingId })].prompt = Self.oldDefault
-        for mac in [a, b] { try modeStorage(mac).save(modes) }
+        for mac in [a, b] { try saveModesWithOldDefaultPrompt(on: mac) }
         try await settle(a, b)
         return (a, b)
+    }
+
+    private func saveModesWithOldDefaultPrompt(on mac: Mac) throws {
+        var modes = ProcessingMode.defaults
+        modes[try XCTUnwrap(modes.firstIndex { $0.id == ProcessingMode.formalWritingId })].prompt = Self.oldDefault
+        try modeStorage(mac).save(modes)
     }
 
     private func modeStorage(_ mac: Mac) -> ModeStorage {
@@ -596,6 +600,28 @@ final class SyncEngineTests: XCTestCase {
             // The QR code for the iPhone leaves an unedited prompt out.
             XCTAssertNil(MobileConfigExporter.transferMode(for: polish)?.prompt, mac.name)
         }
+    }
+
+    /// The usual update: v3.4.2 has already synced, and the new release goes on with
+    /// its sync state and files.
+    func testUpdatingAMacInPlaceDoesNotSendTheNewDefaultPrompt() async throws {
+        let before = try makeMac("a", appVersion: "3.4.2", runsV342: true)
+        try saveModesWithOldDefaultPrompt(on: before)
+        let first = try await before.sync()
+        XCTAssertGreaterThan(first.exported, 0)
+        time.advance(60)
+
+        let updated = try makeMac("a", role: nil, appVersion: "3.4.3", keepingData: before)
+        let report = try await updated.sync()
+        XCTAssertEqual(report.exported, 0)
+        XCTAssertEqual(try loadedMode(ProcessingMode.formalWritingId, on: updated).prompt, Self.newDefault)
+
+        // Saving another mode writes the new default to the file, but sends only that mode.
+        time.advance(60)
+        try editMode(ProcessingMode.directId, on: updated) { $0.punctuationMode = .removeAll }
+        XCTAssertEqual(try storedPolishPrompt(updated), Self.newDefault)
+        let next = try await updated.sync()
+        XCTAssertEqual(next.exported, 1)
     }
 
     /// Whichever default the file holds, such as after restoring an older backup,
