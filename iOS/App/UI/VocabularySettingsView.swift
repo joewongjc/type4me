@@ -88,6 +88,7 @@ private struct HotwordBulkAddView: View {
     @ObservedObject private var store = VocabularyStore.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var text = ""
     /// Holds the count while the sheet closes, when the words are already
     /// in the list and would otherwise read as duplicates.
@@ -96,8 +97,10 @@ private struct HotwordBulkAddView: View {
 
     var body: some View {
         let newCount = addedCount ?? store.newHotwords(in: lines).count
-        // In landscape the keyboard leaves room for little but the editor.
-        let showsNotes = !(verticalSizeClass == .compact && editorFocused)
+        // In landscape, or with very large text, the keyboard leaves room
+        // for little but the editor.
+        let isTight = verticalSizeClass == .compact || dynamicTypeSize.isAccessibilitySize
+        let showsNotes = !(isTight && editorFocused)
         VStack(alignment: .leading, spacing: 8) {
             if showsNotes {
                 Text(L("每行一个热词", "One hotword per line"))
@@ -130,7 +133,7 @@ private struct HotwordBulkAddView: View {
             Button(addTitle(newCount: newCount), action: add)
                 .buttonStyle(PrimaryButtonStyle())
                 .contentTransition(.opacity)
-                .disabled(newCount == 0)
+                .disabled(newCount == 0 || addedCount != nil)
                 .opacity(newCount == 0 ? 0.4 : 1)
                 .animation(.easeInOut(duration: 0.15), value: newCount)
                 .padding(.horizontal, 20)
@@ -181,7 +184,9 @@ private struct HotwordBulkAddView: View {
     }
 
     private func addTitle(newCount: Int) -> String {
-        guard newCount > 0 else { return L("添加", "Add") }
+        guard !lines.isEmpty else { return L("添加", "Add") }
+        // Says why the button is off even when the note is hidden.
+        guard newCount > 0 else { return L("没有新热词", "No New Hotwords") }
         return L("添加 \(newCount) 个热词", newCount == 1 ? "Add 1 Hotword" : "Add \(newCount) Hotwords")
     }
 
