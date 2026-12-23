@@ -28,20 +28,24 @@ struct HotwordSettingsView: View {
                     .disabled(!canAdd)
                     .accessibilityLabel(L("添加热词", "Add hotword"))
                 }
-                Button {
-                    fieldFocused = false
-                    notice = nil
-                    showsBulkAdd = true
-                } label: {
-                    Label(L("批量添加", "Bulk Add"), systemImage: "text.badge.plus")
-                }
-                .accessibilityLabel(L("批量添加热词", "Bulk add hotwords"))
             } footer: {
                 Text(notice ?? L(
                     "人名、产品名、专业术语这类容易认错的词，加进来能提高识别准确率。",
                     "Add names, products and jargon that tend to be misheard, so recognition gets them right."
                 ))
                 .foregroundStyle(notice == nil ? T4.secondary : T4.recording)
+            }
+
+            Section {
+                Button {
+                    fieldFocused = false
+                    notice = nil
+                    showsBulkAdd = true
+                } label: {
+                    bulkAddRow
+                }
+                .accessibilityLabel(L("批量添加热词", "Bulk add hotwords"))
+                .accessibilityHint(bulkAddDetail)
             }
 
             if !store.hotwords.isEmpty {
@@ -66,6 +70,35 @@ struct HotwordSettingsView: View {
                 HotwordBulkAddView()
             }
         }
+    }
+
+    private var bulkAddDetail: String {
+        L("一次粘贴多个，每行一个", "Paste many at once, one per line")
+    }
+
+    /// Same look as Scan to Sync in Settings, which also opens a modal.
+    private var bulkAddRow: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "list.clipboard")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(T4.ink)
+                .frame(width: 30, height: 30)
+                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L("批量添加", "Bulk Add"))
+                    .foregroundStyle(T4.ink)
+                Text(bulkAddDetail)
+                    .font(.footnote)
+                    .foregroundStyle(T4.secondary)
+            }
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(T4.tertiary)
+        }
+        .contentShape(Rectangle())
     }
 
     private var canAdd: Bool {
