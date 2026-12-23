@@ -162,6 +162,10 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         T4MAppGroup: group.$(T4M_BUNDLE_ID_PREFIX).ios
         T4MURLScheme: $(T4M_URL_SCHEME)
+        # WebKit won't open the mic without this (experimental in-keyboard
+        # recording). The app asks for the permission, so iOS never shows it
+        # from here; bilingual instead of adding .lproj folders.
+        NSMicrophoneUsageDescription: 只在你按住键盘上的麦克风说话时录音，把声音转成文字。其他时候不开麦克风。 Records only while you hold the mic on the keyboard, to turn your speech into text. The mic is off the rest of the time.
         NSExtension:
           NSExtensionPointIdentifier: com.apple.keyboard-service
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController
@@ -210,6 +214,20 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         PRODUCT_BUNDLE_IDENTIFIER: $(T4M_BUNDLE_ID_PREFIX).ios.uitests
         GENERATE_INFOPLIST_FILE: YES
+  # Logic only, no host app: in-keyboard recording's audio and fallback rules.
+  Type4MeUnitTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: UnitTests
+      - path: Shared
+      - path: ../Sources/Type4Me/Models/TranslationLanguage.swift
+      - path: Keyboard/WebAudioPage.swift
+    settings:
+      base:
+        TARGETED_DEVICE_FAMILY: "1"
+        PRODUCT_BUNDLE_IDENTIFIER: $(T4M_BUNDLE_ID_PREFIX).ios.unittests
+        GENERATE_INFOPLIST_FILE: YES
 schemes:
   Type4MeiOS:
     build:
@@ -218,5 +236,6 @@ schemes:
     test:
       targets:
         - Type4MeUITests
+        - Type4MeUnitTests
     run:
       config: Debug

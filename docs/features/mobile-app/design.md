@@ -30,10 +30,29 @@ iPhone 上的 Type4Me 是一个语音键盘：在任何输入框切到 Type4Me �
 └─────────────────────────────────┘
 ```
 
-- **键盘不录音**：iOS 不允许键盘扩展使用麦克风。键盘通过 App Group 里的指令文件和 Darwin 通知（`Shared/DictationIPC.swift`）让主 App 录音、识别、调用模型，再把结果写回给键盘插入。
+- **键盘默认不录音**：iOS 不允许键盘扩展的进程打开麦克风。键盘通过 App Group 里的指令文件和 Darwin 通知（`Shared/DictationIPC.swift`）让主 App 录音、识别、调用模型，再把结果写回给键盘插入。
 - **后台开麦**：主 App 在前台开启会话时激活 `playAndRecord` 音频会话并输出静音，同时保持一个不可见的画中画会话（`PiPKeeper`），之后只在按住说话时打开麦克风，松开就关。
+- **键盘内录音（实验，默认关）**：见 2.1。
 - **复用 Mac 源码**：`iOS/project.yml` 直接编译 `Sources/Type4Me/ASR`、`Sources/Type4Me/Protocol`、`LLMProvider.swift`、翻译提示词与校验等文件，识别协议和服务商表只维护一份。
 - **共用模块** `Type4MeTransferCore`：同步格式和片段替换的匹配规则（`SnippetPattern`），Mac 和 iPhone 都链接它。
+
+### 2.1 实验：键盘内录音
+
+其他 App 正在画中画播放时，我们的画中画可能开不起来，后台开麦会失败（[#413](https://github.com/joewongjc/type4me/issues/413)）。「设置 › 实验功能 › 键盘内录音」换一条采集路径，关闭时上面的流程不变。
+
+```
+键盘：隐藏 WKWebView（getUserMedia）→ 16 kHz PCM，100 ms 一块
+      → App Group 的 ipc/audio/<请求>/<序号>.pcm + Darwin 通知
+主 App：逐块读取并删除 → 原有识别流 → 模式处理 → 键盘插入
+```
+
+- **只搬采集**：识别客户端、密钥、热词、历史仍在主 App，键盘不接触密钥。所以主 App 仍要后台待命、会话仍要开启，但不需要在后台开麦。
+- **开麦时机**：键盘出现时只加载页面，按下才开麦，松手、取消、键盘消失都关。键盘每 0.5 秒发一次心跳，页面 2 秒没收到就自行关麦。锁定录音时会一直录到用户结束。
+- **兜底**：2.5 秒内没有首块音频、中途 2 秒没有音频、麦克风轨道结束或静音、音频会话被打断、网页进程退出，都算失败。键盘发 `takeOver`，同一次听写改用主 App 麦克风，已识别的内容保留，界面显示提示；键盘下次出现前不再尝试。主 App 也开不了麦时，已有音频就识别已录部分，没有就报错。键盘进程消失时，主 App 8 秒收不到音频后取消。
+- **权限**：需要「允许完全访问」；麦克风权限由主 App 申请。WebKit 会检查键盘 Info.plist 里的 `NSMicrophoneUsageDescription`。
+- **风险**：只用公开 API，但这是绕开键盘进程限制的做法，苹果可能在系统更新中封掉，App Store 审核也可能因此拒绝。WebKit 占用音频会话时可能暂停其他 App 的声音，也可能打断主 App 的静音输出。键盘进程的内存余量小，需要在真机上观察。
+
+采集代码改自 [stephancill/ios-keyboard-dictation](https://github.com/stephancill/ios-keyboard-dictation)（MIT）。
 
 ## 3. 同步格式
 
@@ -64,4 +83,4 @@ iPhone 上的 Type4Me 是一个语音键盘：在任何输入框切到 Type4Me �
 ## 6. 测试
 
 - Mac：`Type4MeTransferTests`（编解码、多码拼接、词汇字段）、`MobileConfigExporterTests`（导出内容与模式映射）。
-- iPhone：`iOS/README.md` 的真机验证清单；`iOS/UITests` 是模拟器截图脚本，不作为 CI 门槛。
+- iPhone：`iOS/UnitTests`（键盘内录音的 PCM 处理、音频传递、兜底判定）；`iOS/README.md` 的真机验证清单；`iOS/UITests` 是模拟器截图脚本，不作为 CI 门槛。

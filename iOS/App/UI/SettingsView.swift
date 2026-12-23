@@ -31,6 +31,7 @@ struct SettingsView: View {
     @State private var keyHaptics = SharedSettings.keyHaptics
     @State private var keySounds = SharedSettings.keySounds
     @State private var keyboardClipboard = SharedSettings.keyboardClipboard
+    @State private var keyboardRecording = SharedSettings.keyboardRecording
     @State private var intelliSenseContext = SharedSettings.intelliSenseContext
     @State private var confirmClear = false
     @State private var confirmClearHistory = false
@@ -163,6 +164,18 @@ struct SettingsView: View {
                         .font(.footnote.weight(.semibold))
                     }
                 }
+            }
+
+            Section {
+                Toggle(L("键盘内录音", "Record in Keyboard"), isOn: $keyboardRecording)
+                    .onChange(of: keyboardRecording) { _, on in SharedSettings.keyboardRecording = on }
+            } header: {
+                Text(L("实验功能", "Experimental"))
+            } footer: {
+                Text(L(
+                    "由键盘直接录音，适合其他 App 正在画中画播放、麦克风打不开的时候。仍需要开启语音会话；录音失败时自动改用 App 录音。重新打开键盘后生效。",
+                    "The keyboard records by itself, for when another app's Picture in Picture keeps the mic from opening. The voice session still has to be on, and the app takes over if recording fails. Takes effect the next time the keyboard opens."
+                ))
             }
 
             Section {
