@@ -290,6 +290,7 @@ struct LLMSettingsView: View {
     @State private var apiKey: String
     @State private var modelName: String
     @State private var baseURL: String
+    @State private var reasoningEffort: String
     @State private var test = ConnectionTest.State.idle
     @State private var saveError: String?
     @State private var confirmRemove = false
@@ -302,6 +303,7 @@ struct LLMSettingsView: View {
         _apiKey = State(initialValue: saved?.fields["apiKey"] ?? "")
         _modelName = State(initialValue: saved?.fields["model"] ?? preset.models.first ?? "")
         _baseURL = State(initialValue: saved?.fields["baseURL"] ?? preset.baseURL)
+        _reasoningEffort = State(initialValue: saved?.fields["reasoningEffort"] ?? "")
     }
 
     private var preset: LLMProviderPreset { LLMProviderPreset.preset(for: providerID) }
@@ -317,7 +319,8 @@ struct LLMSettingsView: View {
     private var effectiveBaseURL: String { trimmedBaseURL.isEmpty ? preset.baseURL : trimmedBaseURL }
 
     private var endpoint: Type4MeTransferPayload.Endpoint {
-        preset.endpoint(apiKey: apiKey, model: modelName, baseURL: effectiveBaseURL)
+        preset.endpoint(apiKey: apiKey, model: modelName, baseURL: effectiveBaseURL,
+                        reasoningEffort: reasoningEffort)
     }
 
     private var config: LLMEndpointConfig? {
@@ -331,7 +334,7 @@ struct LLMSettingsView: View {
     private var isUnchanged: Bool {
         guard let saved = ConfigStore.llm else { return false }
         return saved.provider == endpoint.provider
-            && ["apiKey", "model", "baseURL"].allSatisfy { saved.fields[$0] == endpoint.fields[$0] }
+            && ["apiKey", "model", "baseURL", "reasoningEffort"].allSatisfy { saved.fields[$0] == endpoint.fields[$0] }
     }
 
     var body: some View {
@@ -361,6 +364,16 @@ struct LLMSettingsView: View {
                                 .frame(width: 32, height: 32)
                         }
                         .accessibilityLabel(L("选择模型", "Choose a model"))
+                    }
+                }
+                if preset.supportsReasoningEffort {
+                    Picker(L("推理强度", "Reasoning Effort"), selection: $reasoningEffort) {
+                        Text(L("不指定（服务默认）", "Not set (service default)")).tag("")
+                        Text(L("关闭（none）", "Off (none)")).tag("none")
+                        Text(L("最低（minimal）", "Minimal")).tag("minimal")
+                        Text(L("低（low）", "Low")).tag("low")
+                        Text(L("中（medium）", "Medium")).tag("medium")
+                        Text(L("高（high）", "High")).tag("high")
                     }
                 }
             } header: {
@@ -419,12 +432,16 @@ struct LLMSettingsView: View {
                 apiKey = saved.fields["apiKey"] ?? ""
                 modelName = saved.fields["model"] ?? newPreset.models.first ?? ""
                 baseURL = saved.fields["baseURL"] ?? newPreset.baseURL
+                reasoningEffort = saved.fields["reasoningEffort"] ?? ""
                 return
             }
             if ConfigStore.profile(for: old) != nil { apiKey = "" }
             // Switch the defaults along with the provider, but keep anything typed by hand.
-            if baseURL.isEmpty || baseURL == oldPreset.baseURL { baseURL = newPreset.baseURL }
-            if modelName.isEmpty || oldPreset.models.contains(modelName) { modelName = newPreset.models.first ?? "" }
+            // Custom's address and model belong to its own gateway, so leaving it resets both:
+            // a key typed for the new provider must not go to the old address.
+            if oldPreset.isCustom || baseURL.isEmpty || baseURL == oldPreset.baseURL { baseURL = newPreset.baseURL }
+            if oldPreset.isCustom || modelName.isEmpty || oldPreset.models.contains(modelName) { modelName = newPreset.models.first ?? "" }
+            if !newPreset.supportsReasoningEffort { reasoningEffort = "" }
         }
         .onChange(of: endpoint) { _, _ in test = .idle }
         .alert(L("保存失败", "Couldn't Save"), isPresented: Binding(get: { saveError != nil }, set: { if !$0 { saveError = nil } })) {
