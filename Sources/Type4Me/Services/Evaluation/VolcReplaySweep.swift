@@ -110,7 +110,8 @@ enum VolcReplaySweep {
         sample: \(sampleID)
         audio: \(audioURL.lastPathComponent) (\(String(format: "%.2f", Double(pcm.count) / bytesPerSecond)) s)
         resource: \(config.resourceId)
-        hotwords: \(options.boostingTableID.map { _ in "boosting table" } ?? "\(VolcProtocol.inlineHotwords(options.hotwords).count) inline")
+        hotwords (two-pass on): \(VolcProtocol.hotwordLogSummary(options: options, twoPass: true))
+        hotwords (two-pass off): \(VolcProtocol.hotwordLogSummary(options: options, twoPass: false))
         original: \(originalText)
 
         """

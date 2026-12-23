@@ -155,20 +155,107 @@ final class VolcProtocolTests: XCTestCase {
         XCTAssertEqual(hotwords.first?.keys.sorted(), ["word"])
     }
 
-    func testInlineHotwords_dedupesAndRespectsTokenBudget() {
+    func testInlineHotwords_dedupesInListOrderWithoutCountingRepeatsAsDropped() {
+        for twoPass in [true, false] {
+            let inline = VolcProtocol.inlineHotwords([" 虎码 ", "虎码", "", "Codex", "codex"], twoPass: twoPass)
+            XCTAssertEqual(inline.words, ["虎码", "Codex"])
+            XCTAssertEqual(inline.dropped, 0)
+        }
+    }
+
+    func testInlineHotwords_twoPassOffKeepsTokenBudget() {
         XCTAssertEqual(VolcProtocol.estimatedTokenCount("生财有术"), 4)
         XCTAssertEqual(VolcProtocol.estimatedTokenCount("Claude code"), 4)
+
+        // 24 four-token terms use 96 tokens; a five-token term no longer fits,
+        // but the four-token one after it still does.
+        let fitting = (0..<24).map { "四字热" + Self.han($0) }
+        let inline = VolcProtocol.inlineHotwords(fitting + ["五个字热词", "刚好放下", "再多一条"], twoPass: false)
+        XCTAssertEqual(inline.words, fitting + ["刚好放下"])
+        XCTAssertEqual(inline.dropped, 2)
+        XCTAssertEqual(inline.limit, .tokens(100))
+        XCTAssertEqual(inline.words.map(VolcProtocol.estimatedTokenCount).reduce(0, +), 100)
+    }
+
+    func testInlineHotwords_twoPassOnTakesFirst5000InOrder() {
+        let terms = (0..<5001).map { "一个比较长的自编热词\($0)" }
+
+        let atLimit = VolcProtocol.inlineHotwords(Array(terms.prefix(5000)), twoPass: true)
+        XCTAssertEqual(atLimit.words, Array(terms.prefix(5000)))
+        XCTAssertEqual(atLimit.dropped, 0)
+        XCTAssertEqual(atLimit.limit, .words(5000))
+
+        let overLimit = VolcProtocol.inlineHotwords(terms, twoPass: true)
+        XCTAssertEqual(overLimit.words, Array(terms.prefix(5000)))
+        XCTAssertEqual(overLimit.dropped, 1)
+
+        // Blanks and repeats do not use up places.
+        let padded = VolcProtocol.inlineHotwords(["", terms[0]] + Array(terms.prefix(5000)), twoPass: true)
+        XCTAssertEqual(padded.words, Array(terms.prefix(5000)))
+        XCTAssertEqual(padded.dropped, 0)
+    }
+
+    func testClientRequestJSON_hotwordLimitFollowsTwoPassSetting() throws {
+        let terms = (0..<2438).map { "自编热词\($0)" }
+        var tuning = VolcTuningSettings()
+
+        tuning.enableNonstream = true
+        XCTAssertEqual(try Self.sentHotwords(terms, tuning: tuning), terms)
+
+        tuning.enableNonstream = false
         XCTAssertEqual(
-            VolcProtocol.inlineHotwords([" 虎码 ", "虎码", "", "Codex", "codex"]),
-            ["虎码", "Codex"]
+            try Self.sentHotwords(terms, tuning: tuning),
+            VolcProtocol.inlineHotwords(terms, twoPass: false).words
         )
 
-        let manyTerms = (0..<80).map { "词条\($0)" }
-        let selected = VolcProtocol.inlineHotwords(manyTerms)
-        let used = selected.map(VolcProtocol.estimatedTokenCount).reduce(0, +)
-        XCTAssertLessThanOrEqual(used, VolcProtocol.inlineHotwordTokenBudget)
-        XCTAssertEqual(selected.first, "词条0")
-        XCTAssertLessThan(selected.count, manyTerms.count)
+        for preset in [VolcTuningSettings.accurate, .fast] {
+            XCTAssertEqual(try Self.sentHotwords(terms, tuning: preset).count, terms.count)
+        }
+    }
+
+    func testHotwordLogSummary_reportsLimitAndDropped() {
+        let terms = (0..<5003).map { "自编\(Self.han($0 % 1000))\($0)" }
+        XCTAssertEqual(
+            VolcProtocol.hotwordLogSummary(options: ASRRequestOptions(hotwords: terms), twoPass: true),
+            "field=corpus.context inline=5000 configured=5003 limit=5000words dropped=3"
+        )
+        XCTAssertEqual(
+            VolcProtocol.hotwordLogSummary(
+                options: ASRRequestOptions(hotwords: Array(repeating: "", count: 2) + (0..<26).map { "四字热" + Self.han($0) }),
+                twoPass: false
+            ),
+            "field=corpus.context inline=25 configured=28 limit=100tokens dropped=1"
+        )
+        XCTAssertEqual(
+            VolcProtocol.hotwordLogSummary(
+                options: ASRRequestOptions(hotwords: ["虎码"], boostingTableID: "boost-123"), twoPass: true
+            ),
+            "field=corpus.boosting_table_id inline=0 configured=1"
+        )
+        // The stored setting is an empty string, not nil, when no table is configured.
+        XCTAssertEqual(
+            VolcProtocol.hotwordLogSummary(
+                options: ASRRequestOptions(hotwords: ["虎码"], boostingTableID: " "), twoPass: true
+            ),
+            "field=corpus.context inline=1 configured=1 limit=5000words dropped=0"
+        )
+    }
+
+    /// A distinct one-token Chinese character per index.
+    private static func han(_ index: Int) -> String {
+        String(UnicodeScalar(UInt32(0x4E00 + index))!)
+    }
+
+    private static func sentHotwords(_ hotwords: [String], tuning: VolcTuningSettings) throws -> [String] {
+        let payload = VolcProtocol.buildClientRequest(
+            uid: "test-user-123", options: ASRRequestOptions(hotwords: hotwords), tuning: tuning
+        )
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+        let request = try XCTUnwrap(json["request"] as? [String: Any])
+        let corpus = try XCTUnwrap(request["corpus"] as? [String: Any])
+        let context = try XCTUnwrap((corpus["context"] as? String)?.data(using: .utf8))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: context) as? [String: Any])
+        return try XCTUnwrap(object["hotwords"] as? [[String: String]]).compactMap { $0["word"] }
     }
 
     // MARK: - Full Message Encoding

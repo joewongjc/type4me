@@ -248,11 +248,8 @@ actor VolcASRClient: SpeechRecognizer {
         options.contextHistoryLength = tuning.contextHistoryLength
         let payload = VolcProtocol.buildClientRequest(uid: volcConfig.uid, options: options, tuning: tuning)
         DebugFileLogger.log("volc recognition preset=\(profile.preset.rawValue) \(tuning.logSummary)")
-        let hasBoostingTable = !(options.boostingTableID ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let inlineHotwordCount = hasBoostingTable ? 0 : VolcProtocol.inlineHotwords(options.hotwords).count
         DebugFileLogger.log(
-            "volc hotwords field=\(hasBoostingTable ? "corpus.boosting_table_id" : "corpus.context") inline=\(inlineHotwordCount) configured=\(options.hotwords.count)"
+            "volc hotwords \(VolcProtocol.hotwordLogSummary(options: options, twoPass: tuning.enableNonstream))"
         )
 
         let header = VolcHeader(

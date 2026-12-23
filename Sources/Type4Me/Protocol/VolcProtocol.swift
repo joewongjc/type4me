@@ -71,7 +71,9 @@ enum VolcProtocol: Sendable {
         if let boostingTableID = sanitized(options.boostingTableID) {
             // Cloud boosting table: skip inline hotwords, use table ID only
             corpus["boosting_table_id"] = boostingTableID
-        } else if let contextString = buildContextString(hotwords: options.hotwords) {
+        } else if let contextString = buildContextString(
+            hotwords: inlineHotwords(options.hotwords, twoPass: tuning.enableNonstream).words
+        ) {
             // No cloud table: fall back to inline hotwords. The documented
             // field is `request.corpus.context`; a top-level `request.context`
             // is not part of the bigmodel request schema.
@@ -100,23 +102,77 @@ enum VolcProtocol: Sendable {
         return try! JSONSerialization.data(withJSONObject: payload)
     }
 
-    /// Documented direct-hotword budget for the bidirectional streaming endpoint.
+    /// Direct hotwords the server reads with two-pass recognition
+    /// (`enable_nonstream`) on. Counted in words, whatever their length.
+    static let inlineHotwordWordLimit = 5000
+
+    /// Direct-hotword budget, in tokens, when only the streaming pass runs.
     static let inlineHotwordTokenBudget = 100
 
-    /// Hotwords that fit the direct-pass budget, in the user's list order.
-    static func inlineHotwords(_ hotwords: [String]) -> [String] {
-        var selected: [String] = []
-        var seen = Set<String>()
-        var usedTokens = 0
-        for raw in hotwords {
-            let word = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !word.isEmpty, seen.insert(word.lowercased()).inserted else { continue }
-            let cost = estimatedTokenCount(word)
-            guard usedTokens + cost <= inlineHotwordTokenBudget else { continue }
-            usedTokens += cost
-            selected.append(word)
+    /// The direct hotwords one request sends, and how many did not fit.
+    struct InlineHotwords: Equatable, Sendable {
+        enum Limit: Equatable, Sendable, CustomStringConvertible {
+            case words(Int)
+            case tokens(Int)
+
+            var description: String {
+                switch self {
+                case .words(let count): return "\(count)words"
+                case .tokens(let count): return "\(count)tokens"
+                }
+            }
         }
-        return selected
+
+        let words: [String]
+        /// Usable hotwords left out by the limit. Blanks and repeats are not
+        /// counted: leaving them out loses nothing.
+        let dropped: Int
+        let limit: Limit
+    }
+
+    /// Picks the hotwords that fit the server's limit, in the user's list order.
+    ///
+    /// The server keeps the front of the list and silently ignores the rest, so
+    /// the choice is made here, where it can be logged and shown.
+    static func inlineHotwords(_ hotwords: [String], twoPass: Bool) -> InlineHotwords {
+        var seen = Set<String>()
+        let usable = hotwords
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
+
+        let selected: [String]
+        let limit: InlineHotwords.Limit
+        if twoPass {
+            limit = .words(inlineHotwordWordLimit)
+            selected = Array(usable.prefix(inlineHotwordWordLimit))
+        } else {
+            limit = .tokens(inlineHotwordTokenBudget)
+            var usedTokens = 0
+            selected = usable.filter { word in
+                let cost = estimatedTokenCount(word)
+                guard usedTokens + cost <= inlineHotwordTokenBudget else { return false }
+                usedTokens += cost
+                return true
+            }
+        }
+        return InlineHotwords(words: selected, dropped: usable.count - selected.count, limit: limit)
+    }
+
+    /// Whether the request names a cloud boosting table, which replaces the
+    /// direct hotwords.
+    static func usesBoostingTable(_ boostingTableID: String?) -> Bool {
+        sanitized(boostingTableID) != nil
+    }
+
+    /// Where a session's hotwords go and how many are left out. Counts only,
+    /// never the terms.
+    static func hotwordLogSummary(options: ASRRequestOptions, twoPass: Bool) -> String {
+        guard !usesBoostingTable(options.boostingTableID) else {
+            return "field=corpus.boosting_table_id inline=0 configured=\(options.hotwords.count)"
+        }
+        let inline = inlineHotwords(options.hotwords, twoPass: twoPass)
+        return "field=corpus.context inline=\(inline.words.count) configured=\(options.hotwords.count) "
+            + "limit=\(inline.limit) dropped=\(inline.dropped)"
     }
 
     /// Conservative estimate: one token per CJK character, and one token per
@@ -145,9 +201,8 @@ enum VolcProtocol: Sendable {
     private static func buildContextString(hotwords: [String]) -> String? {
         var contextObject: [String: Any] = [:]
 
-        let cleanedHotwords = inlineHotwords(hotwords)
-        if !cleanedHotwords.isEmpty {
-            contextObject["hotwords"] = cleanedHotwords.map { ["word": $0] }
+        if !hotwords.isEmpty {
+            contextObject["hotwords"] = hotwords.map { ["word": $0] }
         }
 
         guard !contextObject.isEmpty,
