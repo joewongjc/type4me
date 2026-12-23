@@ -13,7 +13,7 @@ final class TextInjectionOutcomeTests: XCTestCase {
             XCTAssertEqual(fixture.appReadsAtReturn, tracked ? 3 : 1)
             XCTAssertEqual(fixture.events.map { $0.getIntegerValueField(.keyboardEventKeycode) }, [9, 9, 36, 36])
             XCTAssertEqual(fixture.events.map(\.type), [.keyDown, .keyUp, .keyDown, .keyUp])
-            XCTAssertEqual(fixture.events.map(\.flags), [.maskCommand, .maskCommand, [], []])
+            XCTAssertEqual(fixture.events.map(\.flags), [.maskCommand, [], [], []])
             XCTAssertTrue(fixture.events.allSatisfy(TextInjectionEngine.isSyntheticInput))
             XCTAssertEqual(fixture.pasteboard.string(forType: .string), "hello")
             engine.finishClipboardRestore()
@@ -110,6 +110,36 @@ final class TextInjectionOutcomeTests: XCTestCase {
             ),
             .fallbackToClipboard
         )
+    }
+
+    /// The system keeps the flags of the last key event as held modifiers.
+    func testSimulatedKeysLeaveNoModifierBehind() throws {
+        for (key, flags) in [(CGKeyCode(9), CGEventFlags.maskCommand), (8, .maskCommand), (51, []), (36, [])] {
+            let pair = try XCTUnwrap(TextInjectionEngine.keyPair(key, flags: flags))
+            XCTAssertEqual(pair.down.type, .keyDown)
+            XCTAssertEqual(pair.up.type, .keyUp)
+            XCTAssertEqual(pair.down.flags, flags)
+            XCTAssertEqual(pair.up.flags, [])
+            for event in [pair.down, pair.up] {
+                XCTAssertEqual(event.getIntegerValueField(.keyboardEventKeycode), Int64(key))
+                XCTAssertTrue(TextInjectionEngine.isSyntheticInput(event))
+            }
+        }
+    }
+
+    /// Copy, and the Delete and paste of Revise, post their events right away and
+    /// cannot be observed here. This keeps them from building their own again.
+    func testSimulatedKeysAreBuiltInOnePlace() throws {
+        let sources = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/Type4Me")
+        let files = try XCTUnwrap(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
+        var places: [String] = []
+        for case let file as URL in files where file.pathExtension == "swift" {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            if text.contains("CGEvent(keyboardEventSource:") { places.append(file.lastPathComponent) }
+        }
+        XCTAssertEqual(places, ["TextInjectionEngine.swift"])
     }
 
     func testSecureRoleDoesNotReadTrackedValue() {

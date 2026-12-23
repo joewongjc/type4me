@@ -207,17 +207,9 @@ struct PromptContext: Sendable {
 
     @MainActor
     private static func postCopyShortcut() {
-        guard let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: 0x08, keyDown: true),
-              let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: 0x08, keyDown: false) else {
-            return
-        }
-
-        keyDown.flags = .maskCommand
-        keyUp.flags = .maskCommand
-        TextInjectionEngine.markAsSyntheticInput(keyDown)
-        TextInjectionEngine.markAsSyntheticInput(keyUp)
-        keyDown.post(tap: .cghidEventTap)
-        keyUp.post(tap: .cghidEventTap)
+        guard let key = TextInjectionEngine.keyPair(0x08, flags: .maskCommand) else { return }
+        key.down.post(tap: .cghidEventTap)
+        key.up.post(tap: .cghidEventTap)
     }
 
     private struct PasteboardSnapshot {

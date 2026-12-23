@@ -188,31 +188,17 @@ final class SystemReviseAccessibilityClient: ReviseAccessibilityClient, @uncheck
     }
 
     func pressDelete() throws {
-        let deleteKeyCode: CGKeyCode = 51 // Delete
-        guard let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: deleteKeyCode, keyDown: true),
-              let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: deleteKeyCode, keyDown: false)
-        else {
-            throw ReviseAccessibilityError.actionFailed
-        }
-        TextInjectionEngine.markAsSyntheticInput(keyDown)
-        TextInjectionEngine.markAsSyntheticInput(keyUp)
-        keyDown.post(tap: .cghidEventTap)
-        keyUp.post(tap: .cghidEventTap)
+        try post(TextInjectionEngine.keyPair(51)) // Delete
     }
 
     func paste() throws {
-        let vKeyCode: CGKeyCode = 9 // 'v'
-        guard let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: vKeyCode, keyDown: true),
-              let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: vKeyCode, keyDown: false)
-        else {
-            throw ReviseAccessibilityError.actionFailed
-        }
-        keyDown.flags = .maskCommand
-        keyUp.flags = .maskCommand
-        TextInjectionEngine.markAsSyntheticInput(keyDown)
-        TextInjectionEngine.markAsSyntheticInput(keyUp)
-        keyDown.post(tap: .cghidEventTap)
-        keyUp.post(tap: .cghidEventTap)
+        try post(TextInjectionEngine.keyPair(9, flags: .maskCommand)) // Cmd+V
+    }
+
+    private func post(_ key: (down: CGEvent, up: CGEvent)?) throws {
+        guard let key else { throw ReviseAccessibilityError.actionFailed }
+        key.down.post(tap: .cghidEventTap)
+        key.up.post(tap: .cghidEventTap)
     }
 
     private func enableEnhancedAX(for app: NSRunningApplication) {

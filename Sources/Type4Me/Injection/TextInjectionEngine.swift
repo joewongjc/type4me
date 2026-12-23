@@ -18,6 +18,24 @@ final class TextInjectionEngine: @unchecked Sendable {
         event.getIntegerValueField(.eventSourceUserData) == syntheticInputEventMarker
     }
 
+    /// The two events of a simulated key press. All simulated keys are built here.
+    ///
+    /// The system takes the flags of the last key event as the modifiers that are
+    /// held down. No event releases Command after a simulated Cmd+V, so the key-up
+    /// must not carry it: Command would count as held, and later clicks and keys
+    /// of other programs would become Command-clicks and shortcuts. For the same
+    /// reason a key without modifiers says so instead of inheriting what is held.
+    static func keyPair(_ keyCode: CGKeyCode, flags: CGEventFlags = []) -> (down: CGEvent, up: CGEvent)? {
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false)
+        else { return nil }
+        down.flags = flags
+        up.flags = []
+        markAsSyntheticInput(down)
+        markAsSyntheticInput(up)
+        return (down, up)
+    }
+
     enum ClipboardRetention: Sendable, Equatable {
         /// Keep the dictated result in the system clipboard after the paste attempt.
         case retainResult
@@ -266,16 +284,8 @@ final class TextInjectionEngine: @unchecked Sendable {
 
 
     private func simulateKey(_ keyCode: CGKeyCode, flags: CGEventFlags) -> Bool {
-        guard let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
-              let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false)
-        else { return false }
-
-        keyDown.flags = flags
-        keyUp.flags = flags
-        Self.markAsSyntheticInput(keyDown)
-        Self.markAsSyntheticInput(keyUp)
-
-        return postKeyPair(keyDown, keyUp)
+        guard let key = Self.keyPair(keyCode, flags: flags) else { return false }
+        return postKeyPair(key.down, key.up)
     }
 
     private func enableEnhancedAX(for app: NSRunningApplication) {
