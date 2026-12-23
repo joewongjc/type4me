@@ -62,9 +62,32 @@ final class DoubaoChatClientTests: XCTestCase {
         XCTAssertFalse(system.contains(transcript))
         XCTAssertTrue(isolated.user.contains("<transcript>\n\(transcript)\n</transcript>"))
 
-        // Inline requests (the iPhone app) wrap the transcript in the same tag.
+        // Inline requests wrap the transcript in the same tag.
         let inline = LLMPreparedPrompt.make(text: transcript, prompt: prompt, inputBoundary: .inline)
         XCTAssertTrue(inline.user.hasSuffix("<transcript>\n\(transcript)\n</transcript>"))
+    }
+
+    /// The phone apps carry their own copy of the Mac's default prompt. Neither is
+    /// part of this package, so their source is read instead.
+    func testPhoneAppsUseTheSameDefaultVoicePolishPrompt() throws {
+        let copies = [
+            ("iOS/App/Pipeline/ModePrompts.swift", "static let formalWritingTemplate = #\"\"\"\n", "\"\"\"#"),
+            ("Android/app/src/main/java/com/type4me/android/pipeline/Prompts.kt",
+             "val polishTemplate = \"\"\"\n", "\"\"\".trimIndent()"),
+        ]
+        let repository = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        for (path, opening, closing) in copies {
+            let source = try String(contentsOf: repository.appendingPathComponent(path), encoding: .utf8)
+            let start = try XCTUnwrap(source.range(of: opening), path).upperBound
+            let end = try XCTUnwrap(source.range(of: closing, range: start..<source.endIndex), path).lowerBound
+            // The last line is the indentation in front of the closing quotes.
+            var lines = source[start..<end].components(separatedBy: "\n")
+            lines.removeLast()
+            let indentation = lines.filter { !$0.isEmpty }.map { $0.prefix { $0 == " " }.count }.min() ?? 0
+            let prompt = lines.map { String($0.dropFirst(indentation)) }.joined(separator: "\n")
+            XCTAssertEqual(prompt, ProcessingMode.formalWritingPromptTemplate, path)
+        }
     }
 
     func testIsolatedContextKeepsSelectionAndClipboardOutOfSystemInstructions() throws {
