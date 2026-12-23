@@ -63,8 +63,8 @@ enum SharedSettings {
         static let keyboardRecording = "keyboardRecording"
     }
 
-    /// Experimental: record in the keyboard itself, through a hidden web
-    /// view, instead of in the app. Off by default.
+    /// Experimental: dictate in the keyboard alone, recording through a
+    /// hidden web view, without the app. Off by default.
     static var keyboardRecording: Bool {
         get { SharedContainer.defaults?.bool(forKey: Key.keyboardRecording) ?? false }
         set { SharedContainer.defaults?.set(newValue, forKey: Key.keyboardRecording) }

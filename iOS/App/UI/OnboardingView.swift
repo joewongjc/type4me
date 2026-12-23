@@ -257,7 +257,7 @@ struct OnboardingView: View {
     /// The try-it field only works with a live session; normally it starts
     /// once onboarding is finished.
     private func startSessionForTrial() {
-        guard model.hasConfig, micStatus == .granted, !model.session.isActive else { return }
+        guard model.hasConfig, micStatus == .granted, !model.session.isActive, !KeyboardSetupMirror.isInPlace else { return }
         model.startSession(trigger: L("引导试用", "onboarding try-it"))
     }
 

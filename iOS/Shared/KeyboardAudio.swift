@@ -1,7 +1,7 @@
 import Foundation
 
 /// Audio recorded inside the keyboard (the experimental switch in Settings),
-/// on its way to the app: 16 kHz mono 16-bit PCM in ~100 ms files under
+/// kept until the text is in, in case the app has to recognize it instead: 16 kHz mono 16-bit PCM in ~100 ms files under
 /// `ipc/audio/<request>/`, numbered from 0. The app deletes each one as it
 /// reads it, so neither process ever holds the whole recording.
 enum KeyboardAudio {
