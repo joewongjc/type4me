@@ -713,6 +713,307 @@ final class RecordingCancellationTests: XCTestCase {
         await stopTask.value
     }
 
+    // MARK: - Commands: Revise and Mac action
+
+    /// `clipboard_write` without a text runs, fails and changes nothing.
+    private static let macReply = #"<tool_call>{"name": "clipboard_write", "arguments": {}}</tool_call>"#
+    private static let reviseReply = """
+        {"schema_version": 1, "intent": "replace", "scope": {"kind": "literal", "selector": "三点", "ordinal": 1},
+         "ambiguous": false, "external_action_requested": false, "result": "明天下午四点开会。"}
+        """
+    private static let macMode = ProcessingMode(
+        id: ProcessingMode.macActionId, name: "Mac", prompt: "run {text}", isBuiltin: true
+    )
+
+    private enum Command: CaseIterable {
+        case revise, macAction
+        var reply: String { self == .revise ? RecordingCancellationTests.reviseReply : RecordingCancellationTests.macReply }
+        var spoken: String { self == .revise ? "把三点改成四点" : "复制" }
+    }
+
+    /// Prepares a command like the app does; Revise takes the text field for itself.
+    private func prepare(_ command: Command, in session: RecognitionSession) async throws {
+        switch command {
+        case .macAction:
+            await session.setPurposeForTesting(.input(Self.macMode), mode: Self.macMode)
+        case .revise:
+            let prepared = try await ReviseCoordinator.shared.prepareForRecording().get()
+            await session.setPurposeForTesting(.revise(prepared), mode: .direct)
+        }
+    }
+
+    private func useScriptedTextField(_ text: String) async -> FakeReviseAccessibilityClient {
+        let element = AXUIElementCreateSystemWide()
+        let field = FakeReviseAccessibilityClient(element: element, initialValue: text)
+        let settings = FileManager.default.temporaryDirectory.appendingPathComponent("revise-\(UUID().uuidString).json")
+        await ReviseCoordinator.shared.useForTesting(
+            accessibilityClient: field,
+            settingsStore: ReviseSettingsStore(fileURL: settings, userDefaultsSuiteName: UUID().uuidString)
+        )
+        await ReviseCoordinator.shared.registerTarget(
+            context: TrackedInjectionContext(
+                element: element, processIdentifier: 1234, bundleIdentifier: "com.apple.TextEdit",
+                baselineValue: text, injectedRange: NSRange(location: 0, length: (text as NSString).length),
+                beforeSelectedRange: nil, afterSelectedRange: nil, placeholderCandidates: [],
+                sourceText: text, injectedText: text, sourceRecordID: UUID().uuidString, modeID: UUID()
+            ),
+            sourceModeKind: .direct
+        )
+        addTeardownBlock {
+            await ReviseCoordinator.shared.useForTesting(
+                accessibilityClient: SystemReviseAccessibilityClient.shared, settingsStore: .shared
+            )
+            try? FileManager.default.removeItem(at: settings)
+        }
+        return field
+    }
+
+    /// What the app does on Escape.
+    @MainActor
+    private func pressEscape(_ session: RecognitionSession, _ bar: BarStub) async {
+        let hides = await session.cancellationHidesProcessingUI()
+        bar.app.stopRecording(suppressProcessingUI: hides)
+        await session.abortInjection()
+        await session.stopRecording()
+    }
+
+    private func assertDiscarded(
+        _ command: Command, _ session: RecognitionSession, _ bar: BarStub, _ field: FakeReviseAccessibilityClient,
+        _ message: String
+    ) async throws {
+        try await Task.sleep(for: .milliseconds(50))
+        let canStart = await session.canStartRecording
+        XCTAssertTrue(canStart, message)
+        let busy = await ReviseCoordinator.shared.isBusyForTesting()
+        XCTAssertFalse(busy, message)
+        XCTAssertEqual(field.currentValue, "明天下午三点开会。", message)
+        let (outcomes, phase) = await MainActor.run { (bar.outcomes, bar.app.barPhase) }
+        XCTAssertEqual(outcomes, command == .revise ? ["reviseCancelled"] : [], message)
+        XCTAssertEqual(phase, .hidden, message)
+    }
+
+    func testEscapeWhileRecordingACommandDiscardsIt() async throws {
+        for command in Command.allCases {
+            for policy in ClipboardOutputPolicy.allCases {
+                for recognitionMode in [ASRRecognitionMode.streaming, .batch] {
+                    let message = "\(command) \(policy) \(recognitionMode)"
+                    let field = await useScriptedTextField("明天下午三点开会。")
+                    let client = FinishingASRStub(finalText: command.spoken)
+                    let retries = OSAllocatedUnfairLock(initialState: 0)
+                    let session = try await makeSession(
+                        client: client, retryCount: retries, recognitionMode: recognitionMode, policy: policy
+                    )
+                    let ai = CommandAIStub(reply: command.reply)
+                    await session.setInjectedLLMClientForTesting(ai)
+                    try await prepare(command, in: session)
+                    let bar = await BarStub()
+                    await bar.follow(session)
+                    await MainActor.run { bar.app.barPhase = .recording }
+                    await session.ingestASREventForTesting(.transcript(Self.partial(command.spoken)))
+
+                    let start = ContinuousClock.now
+                    await pressEscape(session, bar)
+                    XCTAssertLessThan(ContinuousClock.now - start, .seconds(1), message)
+
+                    try await assertDiscarded(command, session, bar, field, message)
+                    let calls = await ai.texts.count
+                    XCTAssertEqual(calls, 0, message)
+                    XCTAssertEqual(retries.withLock { $0 }, 0, message)
+                }
+            }
+        }
+    }
+
+    func testEscapeWhileACommandIsRecognizedDiscardsIt() async throws {
+        for command in Command.allCases {
+            for retrying in [false, true] {
+                let message = "\(command) retrying=\(retrying)"
+                let field = await useScriptedTextField("明天下午三点开会。")
+                let waiting = expectation(description: "waiting for text")
+                let client = retrying
+                    ? FinishingASRStub(emitsError: true)
+                    : FinishingASRStub(finalText: command.spoken, endAudioTime: .seconds(2), onEndAudio: { waiting.fulfill() })
+                let session = try await makeSession(
+                    client: client, retryCount: OSAllocatedUnfairLock(initialState: 0), retryResult: command.spoken,
+                    retryTime: .seconds(2), onRetry: { waiting.fulfill() }
+                )
+                let ai = CommandAIStub(reply: command.reply)
+                await session.setInjectedLLMClientForTesting(ai)
+                try await prepare(command, in: session)
+                let bar = await BarStub()
+                await bar.follow(session)
+                await MainActor.run { bar.app.barPhase = .processing }
+                let stopTask = Task { await session.stopRecording() }
+                await fulfillment(of: [waiting], timeout: 5)
+
+                let start = ContinuousClock.now
+                await pressEscape(session, bar)
+                await stopTask.value
+                XCTAssertLessThan(ContinuousClock.now - start, .seconds(1), message)
+
+                try await assertDiscarded(command, session, bar, field, message)
+                let calls = await ai.texts.count
+                XCTAssertEqual(calls, 0, message)
+            }
+        }
+    }
+
+    /// The request is already out. Its reply, or its failure, must not reach the
+    /// text field, the Mac or the recording started since.
+    @MainActor
+    func testEscapeWhileTheAIAnswersDiscardsItsReply() async throws {
+        for command in Command.allCases {
+            for (recognitionMode, fails, startsNext) in [
+                (ASRRecognitionMode.streaming, false, false), (.streaming, false, true), (.streaming, true, true),
+                (.batch, false, false), (.batch, false, true),
+            ] {
+                let message = "\(command) \(recognitionMode) fails=\(fails) startsNext=\(startsNext)"
+                let field = await useScriptedTextField("明天下午三点开会。")
+                let session = try await makeSession(
+                    client: FinishingASRStub(finalText: command.spoken),
+                    retryCount: OSAllocatedUnfairLock(initialState: 0), recognitionMode: recognitionMode,
+                    audioEngine: MockAudioCaptureEngine()
+                )
+                let asked = expectation(description: "AI asked")
+                let ai = CommandAIStub(reply: fails ? nil : command.reply, time: .milliseconds(500), onAsked: { asked.fulfill() })
+                await session.setInjectedLLMClientForTesting(ai)
+                try await prepare(command, in: session)
+                let bar = BarStub()
+                await bar.follow(session)
+                bar.app.barPhase = .processing
+                let stopTask = Task { await session.stopRecording() }
+                await fulfillment(of: [asked], timeout: 5)
+
+                await pressEscape(session, bar)
+                try await assertDiscarded(command, session, bar, field, message)
+
+                if startsNext {
+                    bar.app.startRecording()
+                    await session.setInjectedASRClientForTesting(FinishingASRStub())
+                    await session.startRecording(mode: .direct, requestID: bar.app.recordingRequestID)
+                    bar.app.barPhase = .recording
+                }
+                await stopTask.value
+                try await Task.sleep(for: .milliseconds(50))
+                let state = await session.state
+                XCTAssertEqual(state, startsNext ? .recording : .idle, message)
+                XCTAssertEqual(bar.app.barPhase, startsNext ? .recording : .hidden, message)
+                XCTAssertEqual(bar.outcomes, command == .revise ? ["reviseCancelled"] : [], message)
+                XCTAssertEqual(field.currentValue, "明天下午三点开会。", message)
+                await session.cancelRecording()
+            }
+        }
+    }
+
+    func testCommandsWorkAgainAfterEscape() async throws {
+        for command in Command.allCases {
+            let field = await useScriptedTextField("明天下午三点开会。")
+            let session = RecognitionSession(audioEngine: MockAudioCaptureEngine())
+            let ai = CommandAIStub(reply: command.reply)
+            await session.setInjectedLLMClientForTesting(ai)
+            let bar = await BarStub()
+            for round in 1...3 {
+                await session.setInjectedASRClientForTesting(FinishingASRStub())
+                await session.startRecording(mode: .direct)
+                try await prepareStop(
+                    of: session, client: FinishingASRStub(finalText: command.spoken),
+                    retryCount: OSAllocatedUnfairLock(initialState: 0)
+                )
+                try await prepare(command, in: session)
+                await bar.follow(session)
+                if round == 3 { break }
+                await pressEscape(session, bar)
+                try await assertDiscarded(command, session, bar, field, "\(command) round \(round)")
+                await bar.forgetOutcomes()
+            }
+            await session.stopRecording()
+            try await Task.sleep(for: .milliseconds(50))
+
+            let calls = await ai.texts.count
+            XCTAssertEqual(calls, 1)
+            let outcomes = await bar.outcomes
+            switch command {
+            case .revise:
+                XCTAssertEqual(field.currentValue, "明天下午四点开会。")
+                XCTAssertEqual(outcomes, ["reviseCompleted"])
+            case .macAction:
+                XCTAssertEqual(outcomes, ["macActionResult failure"], "the action ran")
+            }
+        }
+    }
+
+    /// Too late to cancel: the bar must then say what happened, not close as if
+    /// nothing had.
+    func testEscapeWhileTheTextIsBeingReplacedStillReportsIt() async throws {
+        let field = await useScriptedTextField("明天下午三点开会。")
+        let session = try await makeSession(
+            client: FinishingASRStub(finalText: "把三点改成四点"), retryCount: OSAllocatedUnfairLock(initialState: 0)
+        )
+        await session.setInjectedLLMClientForTesting(CommandAIStub(reply: Self.reviseReply))
+        try await prepare(.revise, in: session)
+        let bar = await BarStub()
+        await bar.follow(session)
+        let replacing = expectation(description: "replacing")
+        field.onSetSelectedText = {
+            replacing.fulfill()
+            Thread.sleep(forTimeInterval: 0.3)
+        }
+        let stopTask = Task { await session.stopRecording() }
+        await fulfillment(of: [replacing], timeout: 5)
+        await pressEscape(session, bar)
+        await stopTask.value
+        try await Task.sleep(for: .milliseconds(50))
+
+        XCTAssertEqual(field.currentValue, "明天下午四点开会。")
+        let outcomes = await bar.outcomes
+        XCTAssertEqual(outcomes, ["reviseCompleted"])
+        let busy = await ReviseCoordinator.shared.isBusyForTesting()
+        XCTAssertFalse(busy)
+    }
+
+    /// Escape before the recording is ready cancels the start instead.
+    func testCancellingTheStartOfAReviseReleasesIt() async throws {
+        _ = await useScriptedTextField("明天下午三点开会。")
+        let session = RecognitionSession(audioEngine: MockAudioCaptureEngine())
+        await session.setInjectedASRClientForTesting(FinishingASRStub())
+        let prepared = try await ReviseCoordinator.shared.prepareForRecording().get()
+        let starting = expectation(description: "starting")
+        await session.setOnASREvent { event in
+            if case .recordingStarted = event { starting.fulfill() }
+        }
+        let startTask = Task { await session.startReviseRecording(prepared) }
+        await fulfillment(of: [starting], timeout: 1)
+        await session.cancelRecording()
+        await startTask.value
+
+        let busy = await ReviseCoordinator.shared.isBusyForTesting()
+        XCTAssertFalse(busy)
+    }
+
+    /// Ask Anything keeps what was said: a cancelled question is still asked, with
+    /// the text there is after three seconds.
+    func testCancelledQuestionIsStillAsked() async throws {
+        let session = try await makeSession(
+            client: FinishingASRStub(), retryCount: OSAllocatedUnfairLock(initialState: 0), provider: .volcano
+        )
+        let ai = CommandAIStub(reply: "answer")
+        await session.setInjectedLLMClientForTesting(ai)
+        await session.setPurposeForTesting(.input(.selectionAsk), mode: .selectionAsk)
+        let question = OSAllocatedUnfairLock(initialState: "")
+        await session.setOnASREvent { event in
+            if case .selectionAskStarted(_, let text, _, _) = event { question.withLock { $0 = text } }
+        }
+        await session.ingestASREventForTesting(.transcript(Self.partial("why is the sky")))
+        let start = ContinuousClock.now
+        await session.abortInjection()
+        await session.stopRecording()
+
+        assertEndedAtLimit(since: start)
+        XCTAssertEqual(question.withLock { $0 }, "why is the sky")
+        let texts = await ai.texts
+        XCTAssertEqual(texts.count, 1)
+    }
+
     private func inParallel<Item>(
         _ items: [Item], _ body: @escaping @Sendable (Item) async throws -> Void
     ) async throws {
@@ -795,6 +1096,9 @@ private final class BarStub {
     let app = AppState()
     private let ask: AskAnythingCoordinator?
     private(set) var ignored: [RecognitionEvent] = []
+    /// How commands ended.
+    private(set) var outcomes: [String] = []
+    func forgetOutcomes() { outcomes = [] }
 
     init(ask: AskAnythingCoordinator? = nil) { self.ask = ask }
 
@@ -822,6 +1126,19 @@ private final class BarStub {
         case .error(let error):
             app.showError("\(error)")
             ask?.recordingDidEnd(.cancel)
+        case .macActionResult(let message, let status):
+            outcomes.append("macActionResult \(status)")
+            app.showMacActionResult(message: message, status: status)
+        case .reviseProcessing: app.showReviseProcessing()
+        case .reviseCompleted(let text, let message, let ticket):
+            outcomes.append("reviseCompleted")
+            app.finalizeRevise(text: text, message: message, undoTicketID: ticket)
+        case .reviseFailed(let failure):
+            outcomes.append("reviseFailed \(failure)")
+            app.showReviseError(failure)
+        case .reviseCancelled:
+            outcomes.append("reviseCancelled")
+            app.cancel()
         default: break
         }
     }
@@ -904,4 +1221,31 @@ private actor FinishingASRStub: SpeechRecognizer {
         finalTask = nil
         continuation.finish()
     }
+}
+
+private actor CommandAIStub: LLMClient {
+    private struct Failure: Error {}
+    private let reply: String?
+    private let time: Duration
+    private let onAsked: @Sendable () -> Void
+    private(set) var texts: [String] = []
+
+    /// Without a reply the request fails.
+    init(reply: String?, time: Duration = .zero, onAsked: @escaping @Sendable () -> Void = {}) {
+        self.reply = reply
+        self.time = time
+        self.onAsked = onAsked
+    }
+
+    func process(
+        text: String, prompt: String, config: LLMConfig, inputBoundary: LLMInputBoundary
+    ) async throws -> String {
+        texts.append(text)
+        onAsked()
+        try? await Task.sleep(for: time)
+        guard let reply else { throw Failure() }
+        return reply
+    }
+    func warmUp(baseURL: String) async {}
+    func invalidate() async {}
 }

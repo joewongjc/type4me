@@ -584,6 +584,12 @@ actor RecognitionSession {
         }
     }
 
+    /// Turns the prepared recording into a command (Revise, Mac action) or a question.
+    func setPurposeForTesting(_ purpose: RecordingPurpose, mode: ProcessingMode) {
+        recordingPurpose = purpose
+        currentMode = mode
+    }
+
     func hasASRClientForTesting() -> Bool { asrClient != nil }
     func transcriptForTesting() -> String { currentTranscript.displayText }
     func stoppedTextForTesting() -> String? { capturedTextOutputForTesting?.text }
@@ -1038,6 +1044,9 @@ actor RecognitionSession {
     /// session so a Settings change cannot alter an in-flight recording.
     private var clipboardOutputPolicy = ClipboardOutputPolicy.defaultValue
     private var completionIntent: CompletionIntent = .normal
+    /// The command (Revise, Mac action) is taking effect or has been discarded,
+    /// so Escape has nothing left to cancel.
+    private var commandSettled = false
 
     /// How long a cancelled recording may still wait for text, counted from the
     /// key press.
@@ -1176,14 +1185,6 @@ actor RecognitionSession {
         await startRecording(purpose: .revise(target), requestID: requestID)
     }
 
-    func cancelReviseRecording() async {
-        if case .revise(let prepared) = recordingPurpose {
-            await ReviseCoordinator.shared.cancel(transactionID: prepared.transactionID)
-        }
-        await forceReset()
-        onASREvent?(.reviseCancelled)
-    }
-
     func startRecording(
         purpose: RecordingPurpose,
         requestedAt: ContinuousClock.Instant? = nil,
@@ -1213,6 +1214,7 @@ actor RecognitionSession {
         sessionGeneration &+= 1
         let myGeneration = sessionGeneration
         state = .starting
+        recordingPurpose = purpose
         hasReceivedASRText = false
         asrStreamCompleted = false
 
@@ -1351,10 +1353,10 @@ actor RecognitionSession {
         }
 
         self.isManualInput = manualInput
-        self.recordingPurpose = purpose
         self.isAutomationTarget = isAutomation
         clipboardOutputPolicy = ClipboardOutputPolicy.current()
         completionIntent = .normal
+        commandSettled = false
         resetCancelledWait()
         stoppedByMaxDuration = false
 
@@ -1774,14 +1776,47 @@ actor RecognitionSession {
 
     /// Mark the current result as cancelled. History still proceeds; the frozen
     /// clipboard policy decides whether the result is retained. Streaming
-    /// recognition may only take `cancelledWaitLimit` longer.
-    func abortInjection() {
+    /// recognition may only take `cancelledWaitLimit` longer. A cancelled command
+    /// ends right away.
+    func abortInjection() async {
+        if cancellationDiscardsCommand {
+            await discardCommand()
+            return
+        }
         completionIntent = .cancelled
         startCancelledWaitLimit()
         DebugFileLogger.log(
             "abortInjection: policy=\(clipboardOutputPolicy.rawValue) "
                 + "processesCancelled=\(clipboardOutputPolicy.processesCancelledResult)"
         )
+    }
+
+    /// Revise and Mac action act on what was said instead of keeping it: once
+    /// cancelled, neither the text nor the AI's reply is of any use.
+    private var cancellationDiscardsCommand: Bool {
+        guard !commandSettled, state == .recording || state == .finishing || state == .postProcessing
+        else { return false }
+        if case .revise = recordingPurpose { return true }
+        return currentMode.id == ProcessingMode.macActionId
+    }
+
+    private func discardCommand() async {
+        DebugFileLogger.log("abortInjection: discarding command from state=\(state)")
+        commandSettled = true
+        // Until the reset is done, no other recording may start. The stop flow may
+        // be waiting for text or the AI; a new generation makes it give up.
+        state = .finishing
+        sessionGeneration &+= 1
+        stopWaitingForText()
+        var isRevise = false
+        if case .revise = recordingPurpose { isRevise = true }
+        await forceReset()
+        if isRevise {
+            onASREvent?(.reviseCancelled)
+        } else {
+            onASREvent?(.processingResult(text: ""))
+            onASREvent?(.completed)
+        }
     }
 
     /// A streaming provider has delivered most of the text by now, so a cancelled
@@ -1802,6 +1837,10 @@ actor RecognitionSession {
     private func endCancelledWait(generation: UInt64) {
         guard sessionGeneration == generation, state == .finishing else { return }
         DebugFileLogger.log("stop: cancelled, no longer waiting for text")
+        stopWaitingForText()
+    }
+
+    private func stopWaitingForText() {
         cancelledWaitExpired = true
         resumeFirstStreamingText(false)
         resumeFinalTranscriptOnTimeout()
@@ -1817,9 +1856,11 @@ actor RecognitionSession {
 
     /// Raw transcript and never-copy cancellation still wait for final ASR,
     /// but they have no LLM phase. The UI can hide the processing indicator
-    /// while that non-interactive finalization completes.
+    /// while that non-interactive finalization completes. A cancelled command
+    /// has nothing left to process.
     func cancellationHidesProcessingUI() -> Bool {
-        usesClipboardOutputPolicy && !clipboardOutputPolicy.processesCancelledResult
+        cancellationDiscardsCommand
+            || (usesClipboardOutputPolicy && !clipboardOutputPolicy.processesCancelledResult)
     }
 
     /// Parse a Mac Action LLM reply for a `<tool_call>{...}</tool_call>`, dispatch
@@ -1827,6 +1868,7 @@ actor RecognitionSession {
     /// and a status. The floating bar uses the status to pick an icon/color
     /// (✓ green / ✗ red / ? amber).
     private func dispatchMacAction(llmReply: String) async -> (message: String, status: MacActionResultStatus) {
+        commandSettled = true
         guard let toolCall = ToolCallParser.parse(llmReply) else {
             DebugFileLogger.log("macAction: no tool_call in LLM reply: \(llmReply.prefix(120))")
             return (L("未匹配到操作", "No matching action"), .unsure)
@@ -2443,9 +2485,10 @@ actor RecognitionSession {
                 "stop: needsLLM=\(needsLLM) mode=\(currentMode.name) text=\(finalASRText.count)chars"
             )
             if needsLLM && !finalASRText.isEmpty, let runtime = await resolveLLMRuntime() {
-                rememberHistoryLLM(runtime)
                 let llmConfig = runtime.config
                 let prompt = await promptForCurrentMode(text: finalASRText)
+                guard sessionGeneration == myGeneration else { return }
+                rememberHistoryLLM(runtime)
                 let inputBoundary = llmInputBoundaryForCurrentMode()
                 let client = runtime.client
                 state = .postProcessing
@@ -2470,7 +2513,7 @@ actor RecognitionSession {
                         )
                     } catch {
                         DebugFileLogger.log("stop: final LLM FAILED +\(ContinuousClock.now - stopT0) error=\(error)")
-                        self.setPendingLLMError(error)
+                        if self.sessionGeneration == myGeneration { self.setPendingLLMError(error) }
                         return TimedLLMResult(
                             text: nil,
                             durationSeconds: max(0, Date().timeIntervalSince(requestStartedAt))
@@ -2480,6 +2523,7 @@ actor RecognitionSession {
             }
         }
 
+        guard sessionGeneration == myGeneration else { return }
         await finishTextOutput(effectiveText, generation: myGeneration, stopStartedAt: stopT0,
                                needsLLM: needsLLM, finalLLMTask: finalLLMTask, needsBatchFallback: needsBatchFallback)
     }
@@ -2590,6 +2634,7 @@ actor RecognitionSession {
                         }
                     }
                 }
+                guard sessionGeneration == myGeneration else { return }
                 historyLLMDurationSeconds = finalOutcome.durationSeconds
                 let finalResult = finalOutcome.text
 
@@ -2660,7 +2705,9 @@ actor RecognitionSession {
             } else if needsLLM {
                 state = .postProcessing
                 onASREvent?(.enterProcessing)
-                if let runtime = await resolveLLMRuntime() {
+                let resolvedRuntime = await resolveLLMRuntime()
+                guard sessionGeneration == myGeneration else { return }
+                if let runtime = resolvedRuntime {
                     if refreshesIntelliSenseAtProcessing, !cancellationSkipsLLM {
                         await refreshIntelliSenseProcessingContext(generation: myGeneration)
                         guard sessionGeneration == myGeneration else { return }
@@ -2725,6 +2772,7 @@ actor RecognitionSession {
                             }
                         }
                     }
+                    guard sessionGeneration == myGeneration else { return }
                     historyLLMDurationSeconds = llmOutcome.durationSeconds
                     let llmResult = llmOutcome.text
 
@@ -4514,6 +4562,9 @@ actor RecognitionSession {
             Task.detached { await client.disconnect() }  // fire-and-forget: detached to avoid blocking actor
         }
         asrClient = nil
+        if case .revise(let prepared) = recordingPurpose {
+            await ReviseCoordinator.shared.cancel(transactionID: prepared.transactionID)
+        }
 
         sessionGeneration &+= 1
         state = .idle
@@ -4548,6 +4599,7 @@ actor RecognitionSession {
 
         // Check local deterministic undo
         if ReviseUndoClassifier.isUndoInstruction(trimmedInstruction) {
+            commandSettled = true
             await ReviseCoordinator.shared.cancel(transactionID: prepared.transactionID)
             let undoResult = await ReviseCoordinator.shared.undo()
             switch undoResult {
@@ -4593,13 +4645,16 @@ actor RecognitionSession {
             return
         }
 
-        guard let runtime = await resolveLLMRuntime() else {
+        let resolvedRuntime = await resolveLLMRuntime()
+        guard sessionGeneration == myGeneration else { return }
+        guard let runtime = resolvedRuntime else {
             await ReviseCoordinator.shared.cancel(transactionID: prepared.transactionID)
             onASREvent?(.reviseFailed(.llmUnavailable))
             cleanupSessionAfterRevise(myGeneration: myGeneration)
             return
         }
         await ReviseCoordinator.shared.setProcessing(transactionID: prepared.transactionID)
+        guard sessionGeneration == myGeneration else { return }
         onASREvent?(.reviseProcessing)
         let request = ReviseRequest(
             targetText: prepared.currentText,
@@ -4643,6 +4698,7 @@ actor RecognitionSession {
                     return
                 }
 
+                commandSettled = true
                 let revisionID = UUID().uuidString
                 let commitResult = await ReviseCoordinator.shared.commit(
                     transactionID: prepared.transactionID,
@@ -4724,6 +4780,7 @@ actor RecognitionSession {
             }
         } catch {
             await ReviseCoordinator.shared.cancel(transactionID: prepared.transactionID)
+            guard sessionGeneration == myGeneration else { return }
             DebugFileLogger.log("revise_diag: runtime LLM exception occurred")
             onASREvent?(.reviseFailed(.providerFailure))
         }
