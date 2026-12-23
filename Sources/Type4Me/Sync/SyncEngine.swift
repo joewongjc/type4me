@@ -251,7 +251,16 @@ actor SyncEngine {
             for (id, data) in load.items {
                 let hash = SyncJSON.hash(data)
                 if let entry = known[id], entry.status != .deleted, entry.hash == hash { continue }
-                let stamp = usesFloor ? SyncStamp.floor(device: device) : clock.next(now: now())
+                // A setting added by an update shows up here without a value. That is
+                // not a choice, and must not undo one made on a Mac updated earlier.
+                let isNew = !isFirst && (known[id]?.hash.isEmpty ?? true)
+                let stamp = if usesFloor {
+                    SyncStamp.floor(device: device)
+                } else if isNew, source.isUnset(data) {
+                    SyncStamp.neverChosen(device: device)
+                } else {
+                    clock.next(now: now())
+                }
                 try state.set(
                     .init(hash: hash, stamp: stamp, status: .live, exported: false), id: id, in: name
                 )
