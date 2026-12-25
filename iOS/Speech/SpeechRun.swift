@@ -81,7 +81,9 @@ final class SpeechRun {
         if !audioEnded, !completed, error == nil {
             error = L("识别服务没有回应", "The speech service didn't respond")
         }
-        await wait(limits.final) { self.latestIsFinal || self.completed || self.error != nil }
+        // A final may only close a sentence; more words can still follow.
+        let finalEndsWait = !client.marksEverySentenceFinal
+        await wait(limits.final) { (finalEndsWait && self.latestIsFinal) || self.completed || self.error != nil }
         let text = !isStreaming && !latestIsFinal ? "" : transcript
         let outcome = Outcome(text: text.trimmingCharacters(in: .whitespacesAndNewlines), error: error)
         cancel()

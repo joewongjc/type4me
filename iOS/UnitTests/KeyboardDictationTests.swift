@@ -25,6 +25,17 @@ final class KeyboardDictationTests: XCTestCase {
         XCTAssertEqual(hotwords, ["Type4Me"])
     }
 
+    func testASentenceFinalDoesNotEndTheWaitWhenEverySentenceIsMarkedFinal() async {
+        let client = FakeClient(
+            onAudio: [.transcript(.make("第一句。", isFinal: true))],
+            onEnd: [.transcript(.make("第一句。第二句。", isFinal: true)), .completed],
+            onEndDelay: 0.2,
+            marksEverySentenceFinal: true
+        )
+        let result = await outcome(client, isStreaming: true)
+        XCTAssertEqual(result, .init(text: "第一句。第二句。", error: nil))
+    }
+
     func testBatchUsesOnlyTheFinalResult() async {
         let placeholder = RecognitionEvent.transcript(.make("录音中 · 结束后识别", isFinal: false))
         let good = await outcome(FakeClient(onEnd: [placeholder, .transcript(.make("完整结果", isFinal: true)), .completed]), isStreaming: false)
@@ -150,7 +161,9 @@ private actor FakeClient: SpeechRecognizer {
     private let connectError: FakeError?
     private let onAudio: [RecognitionEvent]
     private let onEnd: [RecognitionEvent]
+    private let onEndDelay: Double
     private let endError: FakeError?
+    nonisolated let marksEverySentenceFinal: Bool
     private let stream: AsyncStream<RecognitionEvent>
     private let continuation: AsyncStream<RecognitionEvent>.Continuation
     private(set) var received: [Data] = []
@@ -158,13 +171,16 @@ private actor FakeClient: SpeechRecognizer {
 
     init(
         connectDelay: Double = 0, connectError: FakeError? = nil,
-        onAudio: [RecognitionEvent] = [], onEnd: [RecognitionEvent] = [], endError: FakeError? = nil
+        onAudio: [RecognitionEvent] = [], onEnd: [RecognitionEvent] = [],
+        onEndDelay: Double = 0, endError: FakeError? = nil, marksEverySentenceFinal: Bool = false
     ) {
         self.connectDelay = connectDelay
         self.connectError = connectError
         self.onAudio = onAudio
         self.onEnd = onEnd
+        self.onEndDelay = onEndDelay
         self.endError = endError
+        self.marksEverySentenceFinal = marksEverySentenceFinal
         (stream, continuation) = AsyncStream<RecognitionEvent>.makeStream()
     }
 
@@ -185,7 +201,15 @@ private actor FakeClient: SpeechRecognizer {
 
     func endAudio() async throws {
         if let endError { throw endError }
-        onEnd.forEach { continuation.yield($0) }
+        guard onEndDelay > 0 else {
+            onEnd.forEach { continuation.yield($0) }
+            return
+        }
+        // Arrives after the client has taken all audio.
+        Task {
+            try? await Task.sleep(for: .seconds(onEndDelay))
+            onEnd.forEach { continuation.yield($0) }
+        }
     }
 
     func disconnect() async { continuation.finish() }
