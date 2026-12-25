@@ -4387,8 +4387,10 @@ actor RecognitionSession {
     /// complete result, losing tail audio that was spoken but not yet transcribed.
     /// For providers that never mark a final, we fall through to the .completed
     /// event handler which also resumes the finalTranscriptCont.
+    /// The same goes for providers that mark every sentence as final: words
+    /// spoken after the last final may still be on their way.
     private var isTranscriptEffectivelyFinal: Bool {
-        currentTranscript.isFinal
+        currentTranscript.isFinal && asrClient?.marksEverySentenceFinal != true
     }
 
     /// Wait for the ASR to emit any non-empty streaming text, with timeout.
