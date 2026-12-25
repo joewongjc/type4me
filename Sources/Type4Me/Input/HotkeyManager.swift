@@ -439,6 +439,10 @@ final class HotkeyManager: NSObject {
     /// distinguish building a combo up (a real press) from releasing a larger combo
     /// down through a smaller one (a transient we must not treat as a press).
     private var previousModifierFlags: CGEventFlags = []
+    /// Modifiers were held down when Escape was pressed. Until all of them are
+    /// released, no modifier-only shortcut fires, not even after a reset: the
+    /// cancelled recording often ends while the user is still letting go.
+    private var awaitsModifierReleaseAfterEscape = false
     /// Track currently-held physical modifier key codes (e.g. 54 for Right Cmd vs 55 for Left Cmd).
     private var heldModifierKeyCodes: Set<Int> = []
 
@@ -498,7 +502,7 @@ final class HotkeyManager: NSObject {
         holdSafetyTimers = [:]
         cancelCandidateTimer()
         clearDoubleTapState()
-        gestureState = .idle
+        gestureState = awaitsModifierReleaseAfterEscape ? .disqualified : .idle
         previousModifierFlags = []
         heldModifierKeyCodes.removeAll()
     }
@@ -591,7 +595,7 @@ final class HotkeyManager: NSObject {
         holdSafetyTimers = [:]
         cancelCandidateTimer()
         clearDoubleTapState()
-        gestureState = .idle
+        gestureState = awaitsModifierReleaseAfterEscape ? .disqualified : .idle
         previousModifierFlags = []
         heldModifierKeyCodes.removeAll()
         updateMediaKeySession()
@@ -710,6 +714,7 @@ final class HotkeyManager: NSObject {
         holdSafetyTimers.values.forEach { $0.invalidate() }
         holdSafetyTimers = [:]
         cancelCandidateTimer()
+        awaitsModifierReleaseAfterEscape = false
         gestureState = .idle
         previousModifierFlags = []
         heldModifierKeyCodes.removeAll()
@@ -1003,8 +1008,12 @@ final class HotkeyManager: NSObject {
             return nil  // Swallow matched regular key events
         }
 
-        if type == .keyDown, keyCode == 53, handleEscapeKeyDown() {
-            return nil
+        if type == .keyDown, keyCode == 53 {
+            if !normalizedModifierFlags(event.flags).isEmpty {
+                awaitsModifierReleaseAfterEscape = true
+                gestureState = .disqualified
+            }
+            if handleEscapeKeyDown() { return nil }
         }
 
         return Unmanaged.passUnretained(event)
@@ -1335,6 +1344,7 @@ final class HotkeyManager: NSObject {
         let current = normalizedModifierFlags(currentFlags)
         let previous = previousModifierFlags
         previousModifierFlags = current
+        if current.isEmpty { awaitsModifierReleaseAfterEscape = false }
 
         updateHeldModifierKeyCodes(currentFlags: current, rawFlags: rawFlags, keyCode: keyCode)
 
@@ -1704,6 +1714,10 @@ final class HotkeyManager: NSObject {
         isKeyDown: (CGKeyCode) -> Bool = { CGEventSource.keyState(.combinedSessionState, key: $0) }
     ) {
         consumedRegularKeyCodes = consumedRegularKeyCodes.filter(isKeyDown)
+        if awaitsModifierReleaseAfterEscape, normalizedModifierFlags(currentFlags).isEmpty {
+            awaitsModifierReleaseAfterEscape = false
+            gestureState = .idle
+        }
 
         for binding in bindings where binding.style == .hold {
             let id = binding.bindingId
