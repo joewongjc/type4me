@@ -20,7 +20,12 @@ actor DoubaoChatClient: LLMClient {
         self.provider = provider
         // Never silently replace an injected transport with the production network.
         let factory: @Sendable () -> URLSession = sessionFactory ?? {
-            LLMURLSessionFactory.make(providerID: provider.rawValue, bypassProxy: bypassProxy).session
+            LLMURLSessionFactory.make(
+                providerID: provider.rawValue,
+                bypassProxy: bypassProxy,
+                requestTimeout: LLMPostProcessTimeout.httpRequestTimeout,
+                resourceTimeout: LLMPostProcessTimeout.httpResourceTimeout
+            ).session
         }
         makeSession = customSession == nil ? factory : sessionFactory
         session = customSession ?? factory()
@@ -118,7 +123,7 @@ actor DoubaoChatClient: LLMClient {
             let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
             request.setValue("Type4Me/\(version)", forHTTPHeaderField: "User-Agent")
         }
-        request.timeoutInterval = 30
+        request.timeoutInterval = LLMPostProcessTimeout.httpRequestTimeout
 
         let disableThinking = LLMThinkingPreference.isDisabled(for: provider)
         let disableField = disableThinking ? provider.thinkingDisableField(for: config.model) : nil
@@ -192,7 +197,7 @@ actor DoubaoChatClient: LLMClient {
             let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
             request.setValue("Type4Me/\(version)", forHTTPHeaderField: "User-Agent")
         }
-        request.timeoutInterval = 30
+        request.timeoutInterval = LLMPostProcessTimeout.httpRequestTimeout
 
         let disableThinking = LLMThinkingPreference.isDisabled(for: provider)
         let disableField = disableThinking ? provider.thinkingDisableField(for: config.model) : nil

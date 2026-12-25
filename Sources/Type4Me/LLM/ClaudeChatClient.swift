@@ -17,7 +17,9 @@ actor ClaudeChatClient: LLMClient {
         } else {
             let resources = LLMURLSessionFactory.make(
                 providerID: LLMProvider.claude.rawValue,
-                bypassProxy: bypassProxy
+                bypassProxy: bypassProxy,
+                requestTimeout: LLMPostProcessTimeout.httpRequestTimeout,
+                resourceTimeout: LLMPostProcessTimeout.httpResourceTimeout
             )
             session = resources.session
             metricsDelegate = resources.metricsDelegate
@@ -113,7 +115,7 @@ actor ClaudeChatClient: LLMClient {
         request.setValue(config.apiKey, forHTTPHeaderField: "x-api-key")
         request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 30
+        request.timeoutInterval = LLMPostProcessTimeout.httpRequestTimeout
 
         let thinkingOffType = LLMThinkingPreference.isDisabled(for: .claude)
             ? LLMProvider.claudeThinkingOffType(for: config.model)
