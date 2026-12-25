@@ -170,7 +170,7 @@ Multi-provider ASR support via `ASRProvider` enum + `ASRProviderConfig` protocol
 ### Adding a New Provider
 
 1. Create a Config file in `Sources/Type4Me/ASR/Providers/`, implementing `ASRProviderConfig`
-2. Write the client (implementing `SpeechRecognizer` protocol)
+2. Write the client (implementing `SpeechRecognizer` protocol). If the service marks each sentence as final while audio is still being sent, return `true` from `marksEverySentenceFinal` so releasing the key waits for `.completed`
 3. Register `createClient` in `ASRProviderRegistry.all`
 
 

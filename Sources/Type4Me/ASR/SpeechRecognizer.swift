@@ -207,10 +207,15 @@ protocol SpeechRecognizer: Sendable {
     /// transcript is the full text, even if it was not marked as final. Leave it
     /// false when `.completed` can also follow a lost connection.
     nonisolated var finishesWithoutFinalTranscript: Bool { get }
+    /// True when every recognized sentence arrives marked as final, also while
+    /// audio is still being sent. A final then says nothing about the words after
+    /// it, and only `.completed` means that the text is whole.
+    nonisolated var marksEverySentenceFinal: Bool { get }
 }
 
 extension SpeechRecognizer {
     nonisolated var finishesWithoutFinalTranscript: Bool { false }
+    nonisolated var marksEverySentenceFinal: Bool { false }
 
     func sendAudioBuffer(_ buffer: AVAudioPCMBuffer) async throws {
         _ = buffer

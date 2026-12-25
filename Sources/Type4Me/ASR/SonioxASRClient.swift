@@ -22,6 +22,8 @@ actor SonioxASRClient: SpeechRecognizer {
         category: "SonioxASRClient"
     )
 
+    nonisolated var marksEverySentenceFinal: Bool { true }
+
     private var webSocketTask: URLSessionWebSocketTask?
     private var receiveGeneration = 0
     private var session: URLSession?
