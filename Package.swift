@@ -70,7 +70,7 @@ var targets: [Target] = [
     .target(
         name: "TestBootstrap",
         path: "Tests/TestBootstrap",
-        linkerSettings: [.linkedFramework("Security")]
+        linkerSettings: [.linkedFramework("Security"), .linkedFramework("AppKit")]
     ),
     .testTarget(
         name: "Type4MeTests",
