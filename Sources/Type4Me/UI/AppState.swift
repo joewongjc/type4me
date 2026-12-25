@@ -2110,6 +2110,8 @@ final class AppState {
             msg = L("修改指令不够明确", "Instruction is ambiguous")
         case .implicitReplacementAmbiguous:
             msg = L("找到多个可修改位置，请说清楚要改哪一个", "Found multiple editable locations, please specify which one")
+        case .severalParagraphs:
+            msg = L("原文有多段，要全删请说「全部删除」", "To delete all paragraphs, say “delete everything”")
         case .protectedFactConflict:
             msg = L("修改涉及未授权内容，已保留原文", "Modification involves unauthorized content, original kept")
         case .malformedModelResponse:

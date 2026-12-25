@@ -102,7 +102,7 @@ public enum ReviseOutputValidator {
             return rejectResult(
                 request: request,
                 response: response,
-                rejection: .modelAmbiguous,
+                rejection: instructionAnalysis.deletesOneOfSeveralParagraphs ? .severalParagraphs : .modelAmbiguous,
                 scopeKind: response.scope.kind,
                 warnings: warnings
             )
@@ -140,7 +140,8 @@ public enum ReviseOutputValidator {
             return rejectResult(
                 request: request,
                 response: response,
-                rejection: isBlankCandidate ? .disallowedEmptyOutput : .intentMismatch,
+                rejection: !isBlankCandidate ? .intentMismatch
+                    : instructionAnalysis.deletesOneOfSeveralParagraphs ? .severalParagraphs : .disallowedEmptyOutput,
                 scopeKind: response.scope.kind,
                 warnings: warnings
             )

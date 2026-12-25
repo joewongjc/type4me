@@ -749,7 +749,8 @@ final class ReviseCoreTests: XCTestCase {
         instruction: String,
         result: String = "",
         intent: ReviseIntent = .delete,
-        scope: ReviseScopeDescriptor = ReviseScopeDescriptor(kind: .whole)
+        scope: ReviseScopeDescriptor = ReviseScopeDescriptor(kind: .whole),
+        ambiguous: Bool = false
     ) -> ReviseProcessingResult {
         ReviseOutputValidator.validate(
             request: ReviseRequest(
@@ -762,7 +763,7 @@ final class ReviseCoreTests: XCTestCase {
             response: ReviseModelResponse(
                 intent: intent,
                 scope: scope,
-                ambiguous: false,
+                ambiguous: ambiguous,
                 externalActionRequested: false,
                 result: result
             ),
@@ -786,13 +787,14 @@ final class ReviseCoreTests: XCTestCase {
     func testWholeDeletionIsAcceptedForFourOrMoreHanCharacters() {
         for instruction in [
             "整段删除", "整段删除。", "全都删掉", "全部清除", "都删了", "全部都删了吧",
-            "请把这段话全都删掉。", "这些都删了", "Delete all.", "clear all", "please delete everything",
+            "请把这段话全都删掉。", "Delete everything.", "please delete everything",
             "全部删除。", "全部删掉", "全部删了", "全都删除", "全都删了", "都删除", "都删掉",
             "全删除", "全删掉", "全删了", "整段删掉", "整段删了", "整段都删掉", "全部清空",
-            "删除全部", "删掉全部内容", "把这段话全部删掉吧", "clear everything",
-            "把整段删除", "把整段都删掉", "把整段话删掉", "整段话都删了", "删除整段", "把全部删掉",
+            "删除全部内容", "删掉全部内容", "把这段话全部删掉吧", "clear everything",
+            "把整段删除", "把整段都删掉", "把整段话删掉", "整段话都删了", "删除整段",
             "把全部内容删掉", "所有内容都删掉", "删除所有内容", "全文删除", "删除全文", "全部删除掉",
-            "清空", "清空全部", "清除全部", "全部清掉", "全清空", "全都清空", "把这些内容全部清空",
+            "清空", "清空全部内容", "全部清掉", "全清空", "全都清空", "把这些内容全部清空", "把这些文字都删了",
+            "把这段话删掉", "把这段文字删除", "把这一段内容删了", "把这段话清空", "删掉这段话", "删除这段文字", "把這段話刪掉",
             "全部刪除", "整段刪除", "把這段話都刪掉",
             "delete it all", "delete the whole thing", "delete the entire text", "delete all of the text",
             "delete all of this", "remove everything", "erase everything",
@@ -882,10 +884,10 @@ final class ReviseCoreTests: XCTestCase {
             "全都删掉，谢谢", "全都删掉，谢谢。", "请帮我全都删掉吧，谢谢你！", "麻烦你全部删除", "请您全部删除",
             "麻烦，全部删掉，好吗？", "给我都删了", "都删了吧", "都删了啊", "都删了呀", "帮忙全部删掉",
             "全都删掉，可以吗？", "全都删掉行吗？", "全部删掉吧，好吗？谢谢。", "嗯，全删了吧。",
-            "把这些全都删掉，谢谢", "请把这段话全部删掉好吗", "整段删除，麻烦你了", " 整段删除 ！",
-            "删除全部，谢谢", "清空吧", "算了，都删了", "好，全部删除", "那就都删了吧", "請幫我全部刪掉，謝謝",
-            "Please delete all.", "Delete everything, thanks!", "delete all, thank you", "Clear all, please, thank you.",
-            "delete everything please", "just delete everything", "okay delete everything", "ok, delete all",
+            "把这些内容全都删掉，谢谢", "请帮我把这段话删掉，谢谢", "请把这段话全部删掉好吗", "整段删除，麻烦你了", " 整段删除 ！",
+            "删除全部内容，谢谢", "清空吧", "算了，都删了", "好，全部删除", "那就都删了吧", "請幫我全部刪掉，謝謝",
+            "Please delete everything.", "Delete everything, thanks!", "Clear everything, please, thank you.",
+            "delete everything please", "just delete everything", "okay delete everything", "ok, delete everything",
         ] {
             for target in targetsOfEveryKind {
                 assertDeleted(
@@ -924,6 +926,17 @@ final class ReviseCoreTests: XCTestCase {
         ])
     }
 
+    /// Speech recognition removes fillers: "把这些嗯都删了" may arrive as "把这些都删了".
+    func testReferencesThatMayHaveLostAFillerAreNotWholeDeletion() {
+        assertBlankResultsRejected(for: [
+            "把这些都删了", "这些都删了", "这些全部删掉", "这些全都清空", "把这些全都删掉，谢谢", "請把這些都刪掉",
+            "把这段都删了", "这一段全部删除", "这段都删了吧", "把这段删掉", "删掉这段", "把所有都删了", "删除所有",
+            "删除全部", "删掉全部", "清空全部", "清除全部", "删除全部，谢谢", "把全部删掉", "把全部都删了", "把全部清空",
+            "把都删了", "这段话里的都删了", "把这段话里的删掉", "删掉这段话里的",
+            "Delete all.", "clear all", "please delete all", "delete all, thank you", "ok, delete all", "delete all the",
+        ])
+    }
+
     func testDeletingAPunctuationMarkIsNotWholeDeletion() {
         assertBlankResultsRejected(for: [
             "，都删了", "这些，都删了", "把这些，都删了", "把这些、都删了", "把这些！全部删掉", "把这些“”都删了",
@@ -950,21 +963,52 @@ final class ReviseCoreTests: XCTestCase {
     func testParagraphCommandsDoNotDeleteSeveralParagraphs() {
         let paragraphs = "今天开会。\n明天出差。\n后天回公司。"
         for instruction in [
-            "把这一段都删了", "这一段全部删除", "把这段话全都删掉", "这段都删了吧", "整段删除", "把整段删掉", "删除整段",
-            "把這段話都刪掉",
+            "整段删除", "把整段删掉", "删除整段", "把这段话全都删掉", "把这一段话都删了", "把这段话删掉", "删掉这段话",
+            "請把這段話刪掉，謝謝",
         ] {
             for scope in [ReviseScopeDescriptor(kind: .whole), ReviseScopeDescriptor(kind: .paragraph, ordinal: 2)] {
                 XCTAssertEqual(
                     validateDeletion(target: paragraphs, instruction: instruction, scope: scope).decision,
-                    .reject(.disallowedEmptyOutput), instruction
+                    .reject(.severalParagraphs), instruction
                 )
             }
+            // The model may ask back instead. The hint helps then, too.
+            XCTAssertEqual(
+                validateDeletion(
+                    target: paragraphs, instruction: instruction, result: paragraphs, ambiguous: true
+                ).decision,
+                .reject(.severalParagraphs), instruction
+            )
             // A line break around a single paragraph does not make it several.
             assertDeleted(validateDeletion(target: "今天开会。\n", instruction: instruction), instruction)
         }
-        for instruction in ["全部删除", "都删了", "把这些都删了", "清空", "删除全文"] {
+        for instruction in ["全部删除", "都删了", "把这些内容都删了", "清空", "删除全文", "delete everything"] {
             assertDeleted(validateDeletion(target: paragraphs, instruction: instruction), instruction)
         }
+    }
+
+    func testSeveralParagraphsHintIsOnlyForWholeDeletion() {
+        let paragraphs = "今天开会。\n明天出差。"
+        for instruction in ["把这段话翻译成英文", "把第二段都删了", "整段删除然后写你好", "不要整段删除", "整段删除？"] {
+            XCTAssertEqual(
+                validateDeletion(target: paragraphs, instruction: instruction).decision,
+                .reject(.disallowedEmptyOutput), instruction
+            )
+            XCTAssertEqual(
+                validateDeletion(
+                    target: paragraphs, instruction: instruction, result: paragraphs, ambiguous: true
+                ).decision,
+                .reject(.modelAmbiguous), instruction
+            )
+        }
+    }
+
+    func testPromptAllowsAnEmptyResultOnlyForWholeDeletion() {
+        let rules = RevisePromptBuilder.systemPrompt.components(separatedBy: "\n").filter { $0.contains("empty") }
+        XCTAssertEqual(rules.count, 2)
+        XCTAssertTrue(rules[0].contains("nothing except deleting the entire `target_text`"))
+        XCTAssertTrue(rules[0].contains("`result` to an empty string"))
+        XCTAssertTrue(rules[1].contains("For every other instruction, `result` MUST NOT be empty"))
     }
 
     func testWholeDeletionRejectsAnythingButABlankResult() {
@@ -1006,7 +1050,7 @@ final class ReviseCoreTests: XCTestCase {
     }
 
     func testWholeDeletionIsAcceptedForTextOfEveryKind() {
-        for instruction in ["整段删除", "全部删除", "delete all"] {
+        for instruction in ["整段删除", "全部删除", "delete everything"] {
             for target in targetsOfEveryKind {
                 assertDeleted(
                     validateDeletion(target: target, instruction: instruction), "\(instruction) / \(target)"

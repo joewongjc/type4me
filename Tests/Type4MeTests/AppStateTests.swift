@@ -1,5 +1,6 @@
 import XCTest
 @testable import Type4Me
+import Type4MeReviseCore
 
 @MainActor
 final class AppStateTests: XCTestCase {
@@ -819,6 +820,22 @@ final class AppStateTests: XCTestCase {
 
         XCTAssertEqual(appState.barPhase, .error)
         XCTAssertEqual(appState.feedbackMessage, "找不到麦克风")
+    }
+
+    func testSeveralParagraphsErrorSaysWhatToSayInstead() {
+        let previousLanguage = UserDefaults.standard.string(forKey: "tf_language")
+        defer { UserDefaults.standard.set(previousLanguage, forKey: "tf_language") }
+        let appState = AppState()
+
+        for (language, message) in [
+            ("zh", "原文有多段，要全删请说「全部删除」"),
+            ("en", "To delete all paragraphs, say “delete everything”"),
+        ] {
+            UserDefaults.standard.set(language, forKey: "tf_language")
+            appState.showReviseError(ReviseFailure(.severalParagraphs))
+            XCTAssertEqual(appState.barPhase, .error)
+            XCTAssertEqual(appState.feedbackMessage, message)
+        }
     }
 
     func testTransientNotificationUsesExistingCompletionPresentationWhenIdle() {

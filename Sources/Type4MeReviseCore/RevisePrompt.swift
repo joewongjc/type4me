@@ -24,6 +24,8 @@ public enum RevisePromptBuilder {
     3. EDITING CONTRACT:
        - `result` must be the complete revised version of `target_text`.
        - For localized edits (e.g. "把X改成Y", "删掉最后一句", "只改...", "其他别动"), preserve all other parts of `target_text` verbatim without rephrasing.
+       - If the instruction asks for nothing except deleting the entire `target_text` (e.g. "全部删除", "delete everything"), set `intent: "delete"`, scope kind `whole`, and `result` to an empty string, never a confirmation such as "已删除".
+       - For every other instruction, `result` MUST NOT be empty. If only some words or one kind of content is to be deleted (e.g. "把嗯都删了"), keep everything else; if nothing would remain, set `ambiguous: true` and `result` to the original `target_text`.
        - If the user provides a new fact, name, number, or correction, adopt it.
        - Protect all other facts, numbers, dates, URLs, email addresses, paths, codes, and identifiers from unauthorized alteration.
        - For whole rewrites (e.g. "更简洁一点", "口语化一点", "改成列表"), rewrite `target_text` while retaining all original facts, core meaning, and intent.

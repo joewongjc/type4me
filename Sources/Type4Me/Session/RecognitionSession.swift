@@ -4857,21 +4857,7 @@ actor RecognitionSession {
 
             case .reject(let rejection):
                 await ReviseCoordinator.shared.cancel(transactionID: prepared.transactionID)
-                let failure: ReviseFailure
-                switch rejection {
-                case .instructionTooLong: failure = .instructionTooLong
-                case .targetTooLong: failure = .targetTooLong
-                case .sensitiveContentLeak: failure = .sensitive
-                case .malformedJSON, .schemaVersionMismatch, .codeFence, .toolCall: failure = .malformedModelResponse
-                case .modelAmbiguous, .scopeMultipleMatchesWithoutOrdinal: failure = .instructionAmbiguous
-                case .implicitReplacementAmbiguous: failure = .implicitReplacementAmbiguous
-                case .protectedFactConflict, .protectedTokenRemovedWithoutAuthorization, .protectedTokenAddedWithoutAuthorization: failure = .protectedFactConflict
-                case .unsupportedIntent: failure = .unsupportedInstruction
-                case .responseTooLarge: failure = .responseTooLarge
-                case .diffBudgetExceeded: failure = .diffBudgetExceeded
-                default: failure = .validationRejected
-                }
-                onASREvent?(.reviseFailed(failure))
+                onASREvent?(.reviseFailed(ReviseFailure(rejection)))
             }
         } catch {
             await ReviseCoordinator.shared.cancel(transactionID: prepared.transactionID)

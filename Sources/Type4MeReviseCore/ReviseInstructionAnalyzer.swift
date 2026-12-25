@@ -8,6 +8,8 @@ public struct ReviseInstructionAnalysis: Equatable, Sendable {
     /// The instruction says nothing except to delete the whole target ("整段删除",
     /// "请把这段话全都删掉"). Only then may the result be empty, and then it has to be.
     public let allowsEmptyResult: Bool
+    /// The instruction deletes "整段" or "这段话", but the target has several paragraphs.
+    public let deletesOneOfSeveralParagraphs: Bool
     /// The instruction deletes all of something, possibly only one kind of thing
     /// ("把时间都删了"), so protected facts may disappear from the result.
     public let allowsFactRemoval: Bool
@@ -24,6 +26,7 @@ public struct ReviseInstructionAnalysis: Equatable, Sendable {
         allowsWholeRewrite: Bool,
         allowsLanguageChange: Bool,
         allowsEmptyResult: Bool,
+        deletesOneOfSeveralParagraphs: Bool = false,
         allowsFactRemoval: Bool = false,
         explicitOldLiterals: [String],
         explicitNewLiterals: [String],
@@ -37,6 +40,7 @@ public struct ReviseInstructionAnalysis: Equatable, Sendable {
         self.allowsWholeRewrite = allowsWholeRewrite
         self.allowsLanguageChange = allowsLanguageChange
         self.allowsEmptyResult = allowsEmptyResult
+        self.deletesOneOfSeveralParagraphs = deletesOneOfSeveralParagraphs
         self.allowsFactRemoval = allowsFactRemoval
         self.explicitOldLiterals = explicitOldLiterals
         self.explicitNewLiterals = explicitNewLiterals
@@ -108,7 +112,7 @@ public enum ReviseInstructionAnalyzer {
             #"全都删掉"#, #"整段删除"#, #"全部清除"#, #"都删了"#,
             #"(?i)delete\s+all"#, #"(?i)clear\s+all"#, #"(?i)delete\s+everything"#,
         ]
-        let allowsEmptyResult = ReviseWholeDeletionCommand.matches(trimmed, targetText: targetText)
+        let wholeDeletion = ReviseWholeDeletionCommand.match(trimmed, targetText: targetText)
         let allowsFactRemoval = deleteAllPatterns.contains { pattern in
             trimmed.range(of: pattern, options: .regularExpression) != nil
         }
@@ -247,7 +251,8 @@ public enum ReviseInstructionAnalyzer {
             requiresMinimalChange: requiresMinimalChange,
             allowsWholeRewrite: allowsWholeRewrite,
             allowsLanguageChange: allowsLanguageChange,
-            allowsEmptyResult: allowsEmptyResult,
+            allowsEmptyResult: wholeDeletion == .wholeTarget,
+            deletesOneOfSeveralParagraphs: wholeDeletion == .oneOfSeveralParagraphs,
             allowsFactRemoval: allowsFactRemoval,
             explicitOldLiterals: explicitOldLiterals,
             explicitNewLiterals: explicitNewLiterals,
