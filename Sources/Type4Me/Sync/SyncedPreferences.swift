@@ -43,6 +43,7 @@ enum SyncedPreferences {
         "tf_accessibilityGrantRequirement",
         // Local models installed on this Mac
         "tf_sensevoiceEnabled", "tf_qwen3FinalEnabled", "tf_qwen3SpeculativeEnabled", "tf_selectedStreamingModel",
+        "tf_localASREngine",
         // State, counters and one-time migrations
         "tf_hasCompletedSetup", "tf_lastSelectedModeID", "tf_lastDataBackupAt", "tf_lastPricingSync",
         "tf_lastSeenVersion", "tf_lastUpdateCheck", "tf_availableUpdates", "tf_asrUsageSeconds", "tf_asrUID",

@@ -3,7 +3,7 @@
 # this file when building the distributable binary.  For local development,
 # plain `pip install mlx` is fine.
 mlx>=0.22.0
-mlx-qwen3-asr>=0.1.0
+mlx-qwen3-asr>=0.4.4
 fastapi>=0.115.0
 uvicorn>=0.34.0
 websockets>=14.0

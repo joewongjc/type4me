@@ -9,6 +9,11 @@ Protocol:
   - Client sends empty frame to signal end-of-audio
   - Server sends JSON: {"type": "transcript", "text": "...", "is_final": bool}
   - Server sends JSON: {"type": "completed"} when done
+
+/ws/stream uses the same frames for the single-model mode: live partials come
+from the library's windowed streaming decoder while audio arrives, and the
+end-of-audio frame triggers one offline transcription of the whole recording.
+The final transcript is always sent (possibly empty) before "completed".
 """
 
 import argparse
@@ -90,6 +95,11 @@ MAX_PARTIAL_AUDIO_SEC = 20  # Only use last N seconds for partial (full audio fo
 BYTES_PER_SAMPLE = 2  # PCM16-LE
 MAX_HTTP_AUDIO_SEC = 30 * 60
 MAX_HTTP_AUDIO_BYTES = MAX_HTTP_AUDIO_SEC * SAMPLE_RATE * BYTES_PER_SAMPLE
+STREAM_CHUNK_SEC = 1.5  # Live partial cadence for /ws/stream (seconds of new audio)
+STREAM_MAX_CONTEXT_SEC = 30.0  # Streaming decoder window before it commits text
+# mlx-qwen3-asr carries up to commit_lookback_sec (default 2 s) into a new
+# window at a commit, so a coalesced catch-up chunk is capped below the window.
+STREAM_COMMIT_LOOKBACK_SEC = 2.0
 
 
 def get_session():
@@ -184,6 +194,212 @@ async def _send_partial(ws: WebSocket, sess, audio: np.ndarray,
         pass
 
 
+# Qwen3 echoes the hotword context when given empty or silent audio.
+# Keep these thresholds identical at every decode entry point.
+_MIN_DECODE_SAMPLES = int(0.3 * SAMPLE_RATE)  # 0.3 s = 4800 samples at 16 kHz
+_SILENCE_RMS = 1e-4
+
+
+def _too_short_or_silent(audio: np.ndarray) -> bool:
+    """True when Qwen3 would see too little signal and echo the hotword list."""
+    return len(audio) < _MIN_DECODE_SAMPLES or \
+        np.sqrt(np.mean(audio ** 2)) < _SILENCE_RMS
+
+
+def _streaming_supported() -> bool:
+    """Whether mlx-qwen3-asr provides the windowed re-decode streaming API.
+
+    0.4.x re-decodes the whole window with a text prefix (offline quality).
+    Older releases only had an experimental incremental decoder, so the
+    stream endpoint falls back to periodic windowed transcription there.
+    """
+    try:
+        from mlx_qwen3_asr import streaming as streaming_mod
+    except Exception:
+        return False
+    return hasattr(streaming_mod, "_WindowPrefixCache") and hasattr(streaming_mod, "feed_audio")
+
+
+class _LiveStream:
+    """Per-connection live transcription state for /ws/stream."""
+
+    def __init__(self, sess, chunk_sec: float):
+        self.sess = sess
+        self.chunk_samples = max(1, int(chunk_sec * SAMPLE_RATE))
+        self.state = None
+        self.use_library = _streaming_supported()
+        self.window = np.array([], dtype=np.float32)
+
+    def max_coalesced_chunks(self) -> int:
+        """Most base chunks one decode may take so the window stays <= max context."""
+        usable = STREAM_MAX_CONTEXT_SEC - STREAM_COMMIT_LOOKBACK_SEC
+        return max(1, int(usable * SAMPLE_RATE) // self.chunk_samples)
+
+    def feed(self, audio: np.ndarray, cancel_token: CancelToken) -> str | None:
+        """Decode `audio` (a whole number of chunks) once; return the live text.
+
+        Returns None when skipped. A backlog of several chunks is decoded in a
+        single pass: feed_audio() loops `while len(buffer) >= chunk_size_samples`
+        and re-decodes the window once per iteration, so the chunk size is
+        raised to the coalesced length for this call and then restored.
+        """
+        if cancel_token.is_cancelled:
+            return None
+        with _inference_lock:
+            if cancel_token.is_cancelled:
+                return None
+            try:
+                if self.use_library:
+                    from mlx_qwen3_asr import streaming as streaming_mod
+                    # Guard the window feed_audio would decode, not only this
+                    # chunk: a quiet chunk after real speech still has speech
+                    # in audio_accum and must decode. Leading silence is not
+                    # appended to the library buffer, because feed_audio would
+                    # decode it and Qwen3 would echo the hotword list. The
+                    # final pass still covers every sample in the recording.
+                    window = audio
+                    if self.state is not None:
+                        accum = getattr(self.state, "audio_accum", None)
+                        if accum is not None and len(accum):
+                            window = np.concatenate(
+                                [np.asarray(accum, dtype=np.float32), audio]
+                            )
+                    if _too_short_or_silent(window):
+                        return ""
+                    if self.state is None:
+                        self.state = streaming_mod.init_streaming(
+                            model=_model_path,
+                            context=_hotword_context,
+                            chunk_size_sec=self.chunk_samples / SAMPLE_RATE,
+                            max_context_sec=STREAM_MAX_CONTEXT_SEC,
+                        )
+                    base = self.state.chunk_size_samples
+                    self.state.chunk_size_samples = max(base, len(audio))
+                    try:
+                        self.state = streaming_mod.feed_audio(audio, self.state, model=self.sess.model)
+                    finally:
+                        self.state.chunk_size_samples = base
+                    return (self.state.text or "").strip()
+                # Fallback: transcribe the most recent window offline.
+                self.window = np.concatenate([self.window, audio])
+                max_samples = MAX_PARTIAL_AUDIO_SEC * SAMPLE_RATE
+                if len(self.window) > max_samples:
+                    self.window = self.window[-max_samples:]
+                if _too_short_or_silent(self.window):
+                    return ""
+                result = self.sess.transcribe(self.window, context=_hotword_context)
+                return (result.text or "").strip() if result else ""
+            finally:
+                _release_gpu_memory()
+
+
+@app.websocket("/ws/stream")
+async def websocket_stream_endpoint(ws: WebSocket):
+    await ws.accept()
+
+    sess = get_session()
+    loop = asyncio.get_running_loop()
+    live = _LiveStream(sess, STREAM_CHUNK_SEC)
+    chunk_bytes = live.chunk_samples * BYTES_PER_SAMPLE
+    audio_buf = bytearray()  # whole recording, for the final pass
+    fed_bytes = 0  # how much of audio_buf the live decoder has consumed
+    cancel_token = CancelToken()
+    wake = asyncio.Event()
+    send_lock = asyncio.Lock()
+
+    async def send(payload: dict):
+        async with send_lock:
+            await ws.send_json(payload)
+
+    async def live_loop():
+        nonlocal fed_bytes
+        last_text = None
+        while not cancel_token.is_cancelled:
+            backlog = len(audio_buf) - fed_bytes
+            if backlog < chunk_bytes:
+                wake.clear()
+                await wake.wait()
+                continue
+            # Normally exactly one chunk is waiting. When decoding fell behind,
+            # every complete chunk queued so far is decoded together (one pass
+            # instead of one per chunk) so the preview catches up; the bound
+            # keeps the window within the model's context. Cancellation is
+            # checked between passes, so stop never drains a backlog.
+            chunks = min(backlog // chunk_bytes, live.max_coalesced_chunks())
+            start = fed_bytes
+            fed_bytes += chunks * chunk_bytes
+            chunk = _bytes_to_audio(bytes(audio_buf[start:fed_bytes]))
+            try:
+                text = await loop.run_in_executor(None, live.feed, chunk, cancel_token)
+            except Exception as e:
+                print(f"live stream decode failed: {e}", file=sys.stderr, flush=True)
+                continue
+            if text is None or cancel_token.is_cancelled:
+                continue
+            # A silent window returns "". Do not send that blank preview, and
+            # do not let it replace a previous non-empty live transcript.
+            if not text:
+                continue
+            if text != last_text:
+                last_text = text
+                await send({"type": "transcript", "text": text, "is_final": False})
+
+    live_task = asyncio.ensure_future(live_loop())
+
+    try:
+        while True:
+            data = await ws.receive_bytes()
+
+            if len(data) == 0:
+                # End of audio: stop live decoding, then transcribe everything.
+                cancel_token.cancel()
+                wake.set()
+                try:
+                    await live_task
+                except Exception:
+                    pass
+                text = ""
+                if audio_buf:
+                    final_audio = _bytes_to_audio(bytes(audio_buf))
+                    # The live cancel_token is already cancelled, so the final
+                    # pass needs its own token. Watch the socket while the
+                    # decode is queued: a disconnect cancels that token so a
+                    # waiting decode is skipped and the inference lock is not
+                    # held for an abandoned client. sess.transcribe itself
+                    # cannot be interrupted once the Metal decode has started.
+                    final_token = CancelToken()
+                    result = await _transcribe_final_or_cancel_on_disconnect(
+                        ws, sess, final_audio, final_token
+                    )
+                    if result is None:
+                        break
+                    text = result
+                await send({"type": "transcript", "text": text, "is_final": True})
+                await send({"type": "completed"})
+                break
+
+            if len(audio_buf) + len(data) > MAX_HTTP_AUDIO_BYTES:
+                continue  # beyond the bounded recording length; ignore the tail
+            audio_buf.extend(data)
+            wake.set()
+
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        try:
+            await send({"type": "error", "message": str(e)})
+        except Exception:
+            pass
+    finally:
+        cancel_token.cancel()
+        wake.set()
+        if not live_task.done():
+            live_task.cancel()
+        audio_buf = None
+        live = None
+        _release_gpu_memory()
+
+
 # Punctuation characters to strip from partial results
 _PUNCT_RE = re.compile('[，。！？、；：""''…,.!?;:]')
 
@@ -191,6 +407,48 @@ _PUNCT_RE = re.compile('[，。！？、；：""''…,.!?;:]')
 def _bytes_to_audio(pcm: bytes) -> np.ndarray:
     """Decode PCM16-LE bytes to float32 numpy in [-1, 1]."""
     return np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+async def _transcribe_final_or_cancel_on_disconnect(
+    ws: WebSocket, sess, audio: np.ndarray, cancel_token: CancelToken
+) -> str | None:
+    """Run the /ws/stream final decode, cancelling it if the client disconnects.
+
+    Returns None when the client is gone. A decode already inside
+    sess.transcribe still runs to completion; only a decode that has not yet
+    taken `_inference_lock` observes the cancelled token and skips.
+    """
+    transcribe_task = asyncio.ensure_future(
+        _transcribe(sess, audio, strip_punct=False, cancel_token=cancel_token)
+    )
+
+    async def watch_disconnect():
+        try:
+            while True:
+                message = await ws.receive()
+                if message.get("type") == "websocket.disconnect":
+                    return
+        except WebSocketDisconnect:
+            return
+
+    watch_task = asyncio.ensure_future(watch_disconnect())
+    done, _pending = await asyncio.wait(
+        {transcribe_task, watch_task},
+        return_when=asyncio.FIRST_COMPLETED,
+    )
+    if watch_task in done and not transcribe_task.done():
+        cancel_token.cancel()
+        try:
+            await transcribe_task
+        except Exception:
+            pass
+        return None
+    watch_task.cancel()
+    try:
+        await watch_task
+    except (asyncio.CancelledError, Exception):
+        pass
+    return await transcribe_task
 
 
 async def _transcribe(sess, audio: np.ndarray, strip_punct: bool = False,
@@ -217,8 +475,7 @@ def _transcribe_sync(sess, audio: np.ndarray, strip_punct: bool = False,
 
         # Guard: skip transcription if audio is too short or silent.
         # Prevents Qwen3 from echoing the hotword list on empty input.
-        min_samples = int(0.3 * SAMPLE_RATE)  # 0.3s = 4800 samples at 16kHz
-        if len(audio) < min_samples or np.sqrt(np.mean(audio ** 2)) < 1e-4:
+        if _too_short_or_silent(audio):
             return ""
 
         try:
@@ -257,7 +514,13 @@ async def transcribe_http(request: Request):
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "model_loaded": _model_path is not None, "llm_loaded": _llm is not None}
+    return {
+        "status": "ok",
+        "model_loaded": _model_path is not None,
+        "model_path": _model_path,
+        "live_streaming": _streaming_supported(),
+        "llm_loaded": _llm is not None,
+    }
 
 
 # --- LLM (Qwen3 via llama.cpp, optional) ---
@@ -365,7 +628,7 @@ def find_free_port():
 
 
 def main():
-    global _model_path, _llm_model_path, _hotword_context
+    global _model_path, _llm_model_path, _hotword_context, STREAM_CHUNK_SEC
 
     # Prevent HF hub from trying to download/update models
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
@@ -375,9 +638,13 @@ def main():
     parser.add_argument("--port", type=int, default=0, help="0 = auto-assign")
     parser.add_argument("--hotwords-file", default="", help="Path to hotwords file (one per line)")
     parser.add_argument("--llm-model", default="", help="Path to GGUF LLM model for local chat completions")
+    parser.add_argument("--stream-chunk-sec", type=float, default=STREAM_CHUNK_SEC,
+                        help="Seconds of new audio between live partials on /ws/stream")
     args = parser.parse_args()
 
     _model_path = args.model_path
+    if args.stream_chunk_sec > 0:
+        STREAM_CHUNK_SEC = args.stream_chunk_sec
 
     if not Path(_model_path).exists():
         sys.exit(f"Model not found: {_model_path}")
