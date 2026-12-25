@@ -128,10 +128,13 @@ public enum ReviseOutputValidator {
             )
         }
 
-        let trimmedCandidate = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Invisible characters such as a zero-width space count as blank too.
+        let isBlankCandidate = candidate.trimmingCharacters(
+            in: .whitespacesAndNewlines.union(.controlCharacters)
+        ).isEmpty
 
         // 4. Empty candidate handling
-        if trimmedCandidate.isEmpty {
+        if isBlankCandidate {
             if !instructionAnalysis.allowsEmptyResult {
                 return rejectResult(
                     request: request,
@@ -143,12 +146,11 @@ public enum ReviseOutputValidator {
             }
         }
 
-        // The user asked for exactly this result, so the checks below that compare
-        // the candidate with the target (language, scope, protected facts) do not
-        // apply: a complete deletion always loses the script and every fact. A blank
-        // result for any other instruction still goes through all of them.
-        let isAuthorizedWholeDeletion = trimmedCandidate.isEmpty
-            && instructionAnalysis.isWholeTargetDeletion
+        // A blank candidate that gets here is exactly what the user asked for, so the
+        // checks below that compare it with the target (language, scope, protected
+        // facts) do not apply: a complete deletion always loses the script and every
+        // fact.
+        let isAuthorizedWholeDeletion = isBlankCandidate
         if isAuthorizedWholeDeletion {
             // Whitespace from the model must not be left behind in place of the text.
             candidate = ""

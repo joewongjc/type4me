@@ -5,12 +5,12 @@ public struct ReviseInstructionAnalysis: Equatable, Sendable {
     public let requiresMinimalChange: Bool
     public let allowsWholeRewrite: Bool
     public let allowsLanguageChange: Bool
-    /// The instruction mentions deleting everything somewhere, possibly about
-    /// only part of the text ("把逗号都删了").
-    public let allowsEmptyResult: Bool
     /// The instruction says nothing except to delete the whole target
-    /// ("整段删除", "请把这段话全都删掉"). Always implies `allowsEmptyResult`.
-    public let isWholeTargetDeletion: Bool
+    /// ("整段删除", "请把这段话全都删掉"). Only then may the result be empty.
+    public let allowsEmptyResult: Bool
+    /// The instruction deletes all of something, possibly only one kind of thing
+    /// ("把时间都删了"), so protected facts may disappear from the result.
+    public let allowsFactRemoval: Bool
     public let explicitOldLiterals: [String]
     public let explicitNewLiterals: [String]
     public let replacementAuthorization: ReviseReplacementAuthorization?
@@ -24,7 +24,7 @@ public struct ReviseInstructionAnalysis: Equatable, Sendable {
         allowsWholeRewrite: Bool,
         allowsLanguageChange: Bool,
         allowsEmptyResult: Bool,
-        isWholeTargetDeletion: Bool = false,
+        allowsFactRemoval: Bool = false,
         explicitOldLiterals: [String],
         explicitNewLiterals: [String],
         replacementAuthorization: ReviseReplacementAuthorization? = nil,
@@ -37,7 +37,7 @@ public struct ReviseInstructionAnalysis: Equatable, Sendable {
         self.allowsWholeRewrite = allowsWholeRewrite
         self.allowsLanguageChange = allowsLanguageChange
         self.allowsEmptyResult = allowsEmptyResult
-        self.isWholeTargetDeletion = isWholeTargetDeletion
+        self.allowsFactRemoval = allowsFactRemoval
         self.explicitOldLiterals = explicitOldLiterals
         self.explicitNewLiterals = explicitNewLiterals
         self.replacementAuthorization = replacementAuthorization
@@ -102,16 +102,16 @@ public enum ReviseInstructionAnalyzer {
             trimmed.range(of: pattern, options: .regularExpression) != nil
         }
 
-        // Entire delete
-        let entireDeletePatterns = [
+        // Delete all of something. This matches anywhere in the instruction, so it
+        // must not decide whether the whole text may disappear.
+        let deleteAllPatterns = [
             #"全都删掉"#, #"整段删除"#, #"全部清除"#, #"都删了"#,
             #"(?i)delete\s+all"#, #"(?i)clear\s+all"#, #"(?i)delete\s+everything"#,
         ]
-        let allowsEmptyResult = entireDeletePatterns.contains { pattern in
+        let allowsEmptyResult = isWholeDeletionCommand(trimmed)
+        let allowsFactRemoval = allowsEmptyResult || deleteAllPatterns.contains { pattern in
             trimmed.range(of: pattern, options: .regularExpression) != nil
         }
-
-        let isWholeTargetDeletion = allowsEmptyResult && isWholeDeletionCommand(trimmed)
 
         // 1. Precise explicit replace patterns: "把 X 改成/换成/改为 Y", "不是 X 是 Y", "X 拼成 Y"
         let replaceRegexPatterns = [
@@ -248,7 +248,7 @@ public enum ReviseInstructionAnalyzer {
             allowsWholeRewrite: allowsWholeRewrite,
             allowsLanguageChange: allowsLanguageChange,
             allowsEmptyResult: allowsEmptyResult,
-            isWholeTargetDeletion: isWholeTargetDeletion,
+            allowsFactRemoval: allowsFactRemoval,
             explicitOldLiterals: explicitOldLiterals,
             explicitNewLiterals: explicitNewLiterals,
             replacementAuthorization: replacementAuthorization,
@@ -266,8 +266,8 @@ public enum ReviseInstructionAnalyzer {
             in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "。，、,.!！…"))
         )
         let patterns = [
-            #"^(?:请|麻烦你?|帮我|给我|直接)*(?:(?:把|将)?[这那]一?[段些](?:话|文字|内容)?)?(?:全都删掉|整段删除|全部清除|(?:整段|全部|全)?都删了)(?:吧)?$"#,
-            #"(?i)^(?:please\s+)?(?:(?:delete|clear)\s+all(?:\s+of\s+(?:it|this|that)|\s+(?:the\s+)?text)?|delete\s+everything)(?:\s+please)?$"#,
+            #"^(?:请|麻烦你?|帮我|给我|直接)*(?:(?:把|将)?这一?[段些](?:话|文字|内容)?)?(?:(?:(?:整段|全部)?都|全都|全部|全|整段)(?:删除|删掉|删了)|全部(?:清除|清空)|(?:删除|删掉)全部(?:文字|内容)?)吧?$"#,
+            #"(?i)^(?:please\s+)?(?:delete|clear)\s+(?:all(?:\s+of\s+(?:it|this|that)|\s+(?:the\s+)?text)?|everything)(?:\s+please)?$"#,
         ]
         return patterns.contains { command.range(of: $0, options: .regularExpression) != nil }
     }

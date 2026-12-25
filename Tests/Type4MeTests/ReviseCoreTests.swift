@@ -787,6 +787,9 @@ final class ReviseCoreTests: XCTestCase {
         for instruction in [
             "整段删除", "整段删除。", "全都删掉", "全部清除", "都删了", "全部都删了吧",
             "请把这段话全都删掉。", "这些都删了", "Delete all.", "clear all", "please delete everything",
+            "全部删除。", "全部删掉", "全部删了", "全都删除", "全都删了", "都删除", "都删掉",
+            "全删除", "全删掉", "全删了", "整段删掉", "整段删了", "整段都删掉", "全部清空",
+            "删除全部", "删掉全部内容", "把这段话全部删掉吧", "clear everything",
         ] {
             for target in ["我想吃香蕉。", "我想香蕉", "今天开会，明天出差，后天再回公司。"] {
                 assertDeleted(
@@ -826,35 +829,66 @@ final class ReviseCoreTests: XCTestCase {
         }
     }
 
-    func testBlankResultIsRejectedWhenInstructionIsNotADeletion() {
-        for instruction in ["更简洁一点", "翻译成英文", "删掉最后一句", "删掉这句话"] {
-            for target in ["我想吃香蕉。", "吃香蕉"] {
-                for blank in ["", " \n"] {
-                    let result = validateDeletion(
-                        target: target, instruction: instruction, result: blank, intent: .rewrite
-                    )
+    /// Blank results must be judged by the instruction alone, whatever the
+    /// language and length of the text.
+    private let targetsOfEveryKind = [
+        "Hello, see you at noon, bye.", // English
+        "吃,香蕉", // up to three Chinese characters
+        "今天开会，明天出差。", // four or more Chinese characters
+    ]
+
+    private func assertBlankResultsRejected(
+        for instructions: [String], file: StaticString = #filePath, line: UInt = #line
+    ) {
+        for instruction in instructions {
+            for target in targetsOfEveryKind {
+                for blank in ["", " \n", "\u{200B}"] {
                     XCTAssertEqual(
-                        result.decision, .reject(.disallowedEmptyOutput), "\(instruction) / \(target)"
+                        validateDeletion(target: target, instruction: instruction, result: blank).decision,
+                        .reject(.disallowedEmptyOutput),
+                        "\(instruction) / \(target) / \(blank.debugDescription)", file: file, line: line
                     )
                 }
             }
         }
     }
 
+    func testBlankResultIsRejectedWhenInstructionIsNotADeletion() {
+        assertBlankResultsRejected(for: ["更简洁一点", "翻译成英文", "加上谢谢", "make it more formal"])
+    }
+
     func testBlankResultIsRejectedWhenOnlyPartOfTheTextWasToBeDeleted() {
-        for instruction in [
-            "把逗号都删了", "把第一句都删了", "不要都删了", "别全都删掉", "都删了？",
-            "整段删除然后写今天请假", "delete all commas", "don't delete everything",
-        ] {
-            XCTAssertFalse(
-                ReviseInstructionAnalyzer.analyze(instruction).isWholeTargetDeletion, instruction
-            )
-            let result = validateDeletion(target: "今天开会，明天出差。", instruction: instruction)
-            guard case .reject = result.decision else {
-                XCTFail("\(instruction): expected reject, got \(result.decision)")
-                continue
+        assertBlankResultsRejected(for: [
+            "把逗号都删了", "把逗号全部删除", "把第一句都删了", "删掉最后一句", "删除全部逗号",
+            "整段删除然后写今天请假", "delete all commas", "clear all the numbers",
+        ])
+    }
+
+    func testBlankResultIsRejectedWhenDeletionIsNegatedAskedOrUnclear() {
+        assertBlankResultsRejected(for: [
+            "不要都删了", "别全都删掉", "不要全部删除", "都删了？", "全部删掉吗", "don't delete everything",
+            "删掉这句话", "把这段删了", "把那些都删了", "删掉", "不要了",
+        ])
+    }
+
+    func testWholeDeletionIsAcceptedForTextOfEveryKind() {
+        for instruction in ["整段删除", "全部删除", "delete all"] {
+            for target in targetsOfEveryKind {
+                assertDeleted(
+                    validateDeletion(target: target, instruction: instruction), "\(instruction) / \(target)"
+                )
             }
         }
+    }
+
+    func testDeletingAllOfOneKindMayStillRemoveFacts() {
+        let result = validateDeletion(
+            target: "明天下午3点在公司开会。", instruction: "把时间都删了", result: "在公司开会。"
+        )
+        guard case .accept = result.decision else {
+            return XCTFail("Expected accept, got \(result.decision)")
+        }
+        XCTAssertEqual(result.candidateText, "在公司开会。")
     }
 
     func testEmptyModelResponseIsRejectedEvenForWholeDeletion() {
