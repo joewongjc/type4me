@@ -127,7 +127,10 @@ enum RecordingStartSource: String {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
 
-    override init() {
+    override convenience init() { self.init(session: RecognitionSession()) }
+
+    init(session: RecognitionSession) {
+        self.session = session
         super.init()
         appUpdater.isBusy = { [weak self] in
             guard let self else { return false }
@@ -159,7 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self?.performStandardRecordingAction(action)
     }
     private let hotkeyManager = HotkeyManager()
-    private let session = RecognitionSession()
+    private let session: RecognitionSession
     private var selectionAskFollowUpStartGate = SelectionAskFollowUpStartGate()
     private var recordingStartGate = RecordingStartGate()
     /// The start of a Revise that is still reading the text to change. The bar

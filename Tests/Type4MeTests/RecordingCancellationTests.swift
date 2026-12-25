@@ -429,7 +429,8 @@ final class RecordingCancellationTests: XCTestCase {
         return elapsed
     }
 
-    /// Whatever the cancelled recording waits for, the text so far has to do.
+    /// Whatever the cancelled recording waits for, the text so far has to do, and
+    /// the AI is not asked any more.
     func testNextRecordingEndsTheWaitOfACancelledOne() async throws {
         let stuckSender = Task<Void, Never> { try? await Task.sleep(for: .seconds(30)) }
         defer { stuckSender.cancel() }
@@ -444,9 +445,10 @@ final class RecordingCancellationTests: XCTestCase {
         ]
         try await inParallel(cases) { name, provider, client, sender, recordedFor, delay in
             let retryCount = OSAllocatedUnfairLock(initialState: 0)
+            let ai = CommandAIStub(reply: "polished")
             let session = try await self.makeSession(
                 client: client, retryCount: retryCount, provider: provider, audioSender: sender,
-                retryResult: "retried", audioEngine: MockAudioCaptureEngine(), recordedFor: recordedFor
+                retryResult: "retried", audioEngine: MockAudioCaptureEngine(), recordedFor: recordedFor, ai: ai
             )
             await session.ingestASREventForTesting(.transcript(Self.partial("text so far")))
             await session.abortInjection()
@@ -464,14 +466,18 @@ final class RecordingCancellationTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(300))
             let later = await session.state
             XCTAssertEqual(later, .recording, name)
+            let requests = await ai.texts.count
+            XCTAssertEqual(requests, 0, name)
             await session.cancelRecording()
         }
     }
 
     /// The next recording can be requested before the stop flow has even begun.
+    /// The AI is not even asked then.
     func testNextRecordingRequestedBeforeTheCancelledOneStops() async throws {
+        let ai = CommandAIStub(reply: "polished")
         let session = try await makeSession(
-            client: FinishingASRStub(), retryCount: OSAllocatedUnfairLock(initialState: 0), provider: .volcano
+            client: FinishingASRStub(), retryCount: OSAllocatedUnfairLock(initialState: 0), provider: .volcano, ai: ai
         )
         await session.ingestASREventForTesting(.transcript(Self.partial("text so far")))
         await session.abortInjection()
@@ -481,6 +487,37 @@ final class RecordingCancellationTests: XCTestCase {
         XCTAssertLessThan(ContinuousClock.now - start, .milliseconds(500))
         let text = await session.stoppedTextForTesting()
         XCTAssertEqual(text, "text so far")
+        // A request would run in a task of its own.
+        try await Task.sleep(for: .milliseconds(200))
+        let requests = await ai.texts.count
+        XCTAssertEqual(requests, 0)
+    }
+
+    /// The way through the app: a URL, the menu and shortcuts all request a
+    /// recording there.
+    @MainActor
+    func testAppEndsACancelledRecordingWhenTheNextOneIsRequested() async throws {
+        let session = try await makeSession(
+            client: FinishingASRStub(), retryCount: OSAllocatedUnfairLock(initialState: 0), provider: .volcano,
+            audioEngine: MockAudioCaptureEngine()
+        )
+        let app = AppDelegate(session: session)
+        await session.ingestASREventForTesting(.transcript(Self.partial("text so far")))
+        await session.abortInjection()
+        let stopTask = Task { await session.stopRecording() }
+        try await Task.sleep(for: .milliseconds(370))
+        await session.setInjectedASRClientForTesting(FinishingASRStub())
+
+        app.application(NSApplication.shared, open: [try XCTUnwrap(URL(string: "type4me://start"))])
+        XCTAssertEqual(app.appState.barPhase, .preparing)
+        // Otherwise it starts once the limit after Escape is reached, 2.6 s from now.
+        try await Task.sleep(for: .milliseconds(1000))
+        let state = await session.state
+        XCTAssertEqual(state, .recording)
+        let text = await session.stoppedTextForTesting()
+        XCTAssertEqual(text, "text so far")
+        await stopTask.value
+        await session.cancelRecording()
     }
 
     func testNextRecordingEndsTheRetryOfACancelledOne() async throws {
