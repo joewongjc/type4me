@@ -421,7 +421,9 @@ final class VoiceSession: ObservableObject {
                 try? await Task.sleep(for: .milliseconds(40))
             }
             let final = Date().addingTimeInterval(run.isStreaming ? 2 : 5)
-            while !run.latestIsFinal, !run.completed, run.asrError == nil, Date() < final {
+            // A final may only close a sentence; more words can still follow.
+            let finalEndsWait = run.client?.marksEverySentenceFinal != true
+            while !(finalEndsWait && run.latestIsFinal), !run.completed, run.asrError == nil, Date() < final {
                 try? await Task.sleep(for: .milliseconds(40))
             }
             await self?.complete(run)
