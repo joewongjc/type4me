@@ -772,12 +772,15 @@ final class RecordingCancellationTests: XCTestCase {
     /// the next recording is requested meanwhile.
     func testRecordingCancelledBeforeAnyTextIsStillKept() async throws {
         // All of them take longer than the limit after Escape.
-        let cases: [(String, Bool, Bool, Duration, Duration)] = [
-            ("never connected", false, false, .zero, .milliseconds(3300)),
-            ("no audio sent", true, true, .zero, .milliseconds(1000)),
-            ("part of the audio sent", true, false, .seconds(20), .milliseconds(300)),
+        let cases: [(String, Bool, Bool, Duration, Duration, TimeInterval)] = [
+            ("never connected", false, false, .zero, .milliseconds(3300), 1.1),
+            ("no audio sent", true, true, .zero, .milliseconds(1000), 1.1),
+            ("part of the audio sent", true, false, .seconds(20), .milliseconds(300), 1.1),
+            // Volcano ends every session with a last response. Without one it may not
+            // have heard everything, although all of the audio went out.
+            ("no last response", true, false, .zero, .milliseconds(300), 10),
         ]
-        for (name, connected, isStuck, endAudioTime, retryTime) in cases { for pressedAgain in [false, true] {
+        for (name, connected, isStuck, endAudioTime, retryTime, recordedFor) in cases { for pressedAgain in [false, true] {
             let message = "\(name), pressed again: \(pressedAgain)"
             let output = OutputStub()
             defer { output.remove() }
@@ -786,7 +789,7 @@ final class RecordingCancellationTests: XCTestCase {
             try await prepareStop(
                 of: session, client: FinishingASRStub(endAudioTime: endAudioTime), retryCount: retryCount,
                 provider: .volcano, audioSender: isStuck ? Self.stuckSender() : nil, connected: connected, retryResult: "recovered speech",
-                retryTime: retryTime, recordedFor: 1.1, capturesOutput: false
+                retryTime: retryTime, recordedFor: recordedFor, capturesOutput: false
             )
             await session.abortInjection()
             let stopTask = Task { await session.stopRecording() }
