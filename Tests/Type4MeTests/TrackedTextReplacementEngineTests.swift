@@ -104,7 +104,7 @@ final class TrackedTextReplacementEngineTests: XCTestCase {
     override func setUpWithError() throws {
         try super.setUpWithError()
         dummyElement = AXUIElementCreateSystemWide()
-        pasteboard = NSPasteboard.withUniqueName()
+        pasteboard = NSPasteboard(name: .init("Type4MeTests.replace.\(UUID().uuidString)"))
         pasteboard.clearContents()
         pasteboard.setString("original", forType: .string)
     }

@@ -88,7 +88,8 @@ static void keep_clipboard_private(void) {
         static NSPasteboard *pasteboard;
         static dispatch_once_t once;
         dispatch_once(&once, ^{
-            pasteboard = [NSPasteboard pasteboardWithUniqueName];
+            // pasteboardWithUniqueName is a time stamp: processes started together can share it.
+            pasteboard = [NSPasteboard pasteboardWithName:[@"Type4MeTests.general." stringByAppendingString:NSUUID.UUID.UUIDString]];
             atexit_b(^{ [pasteboard releaseGlobally]; });
         });
         return pasteboard;
