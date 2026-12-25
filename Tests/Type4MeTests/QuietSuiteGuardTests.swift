@@ -1,12 +1,15 @@
 import AppKit
+import AVFoundation
 import CoreAudio
+import Speech
 import TestBootstrap
 import XCTest
 @testable import Type4Me
 
 /// Fails every test that would have disturbed the user of this Mac: one that
 /// leaves a window on the screen, changes the general pasteboard, or tries to
-/// press keys, control other apps or change the volume.
+/// press keys, read or control other apps, come to the front, ask for a
+/// permission or change the volume.
 ///
 /// `TestBootstrap` prevents all of it and installs this guard before the first
 /// test. For windows it asks the window server, so it also catches those that
@@ -122,6 +125,37 @@ final class QuietSuiteGuardTests: XCTestCase {
             _ = AXUIElementSetAttributeValue(ownApp, "Test" as CFString, true as CFTypeRef)
         }
         await assertBlocked("perform Test") { _ = AXUIElementPerformAction(ownApp, "Test" as CFString) }
+        await assertBlocked("read Test") {
+            var value: CFTypeRef?
+            XCTAssertNotEqual(AXUIElementCopyAttributeValue(ownApp, "Test" as CFString, &value), .success)
+        }
+        await assertBlocked("read Test") {
+            var value: CFTypeRef?
+            let status = AXUIElementCopyParameterizedAttributeValue(ownApp, "Test" as CFString, 0 as CFNumber, &value)
+            XCTAssertNotEqual(status, .success)
+        }
+        await assertBlocked("read Test") {
+            var settable: DarwinBoolean = true
+            XCTAssertNotEqual(AXUIElementIsAttributeSettable(ownApp, "Test" as CFString, &settable), .success)
+        }
+        await assertBlocked("observe an app") {
+            var observer: AXObserver?
+            XCTAssertNotEqual(AXObserverCreate(getpid(), { _, _, _, _ in }, &observer), .success)
+            XCTAssertNil(observer)
+        }
+        await assertBlocked("Accessibility permission") { PermissionManager.promptAccessibilityPermission() }
+        await assertBlocked("microphone") {
+            let granted = await AVCaptureDevice.requestAccess(for: .audio)
+            XCTAssertFalse(granted)
+        }
+        await assertBlocked("Speech Recognition") {
+            let status = await withCheckedContinuation { continuation in
+                SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
+            }
+            XCTAssertEqual(status, .denied)
+        }
+        await assertBlocked("come to the front") { NSApplication.shared.activate(ignoringOtherApps: true) }
+        await assertBlocked("come to the front") { NSApplication.shared.activate() }
         await assertBlocked("audio device") {
             var address = AudioObjectPropertyAddress(), value: UInt32 = 0
             _ = AudioObjectSetPropertyData(AudioObjectID(kAudioObjectUnknown), &address, 0, nil, 4, &value)
@@ -142,7 +176,9 @@ final class QuietSuiteGuardTests: XCTestCase {
             let result = try? await AppleScriptRunner.runShell("/usr/bin/pmset -g batt")
             XCTAssertNil(result)
         }
-        // Tests may still run commands of their own.
+        // Tests may still ask whether a permission is there.
+        XCTAssertEqual(PermissionManager.accessibilityAccess(allAppsOption: nil) != .none, AXIsProcessTrusted())
+        // And run commands of their own.
         let echoed = try await AppleScriptRunner.runShell("echo open")
         XCTAssertEqual(echoed, "open")
         XCTAssertEqual(type4me_take_blocked_output(), [])

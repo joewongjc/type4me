@@ -1,13 +1,16 @@
 #import "TestBootstrap.h"
 #import "Replace.h"
 #import <AppKit/AppKit.h>
+#import <AVFoundation/AVFoundation.h>
 #import <CoreAudio/CoreAudio.h>
+#import <Speech/Speech.h>
 #import <dlfcn.h>
 
 // Tests share the Mac with its user, and the test process has the Accessibility
 // permission of whatever started it. A key press simulated by a test would
-// therefore reach the app the user is working in. Nothing below reaches the
-// system; each attempt is noted, and QuietSuiteGuard fails the test.
+// therefore reach the app the user is working in, and a test could read what
+// the user has selected there. Nothing below reaches the system; each attempt
+// is noted, and QuietSuiteGuard fails the test.
 
 static NSMutableArray<NSString *> *attempts;
 
@@ -30,6 +33,17 @@ NSArray<NSString *> *type4me_take_blocked_output(void) {
 
 // The app's code is linked into the test bundle together with this file, so its
 // calls go to these definitions instead of those in the system frameworks.
+
+/// The function of the system that a definition below stands in for.
+static void *in_system(const char *framework, const char *function) {
+    void *image = dlopen(framework, RTLD_LAZY);
+    void *address = image ? dlsym(image, function) : NULL;
+    if (address == NULL) {
+        fprintf(stderr, "Refusing to run tests: %s has no %s\n", framework, function);
+        abort();
+    }
+    return address;
+}
 
 static NSString *describe(CGEventRef event) {
     CGEventType type = event ? CGEventGetType(event) : kCGEventNull;
@@ -65,6 +79,52 @@ AXError AXUIElementPerformAction(AXUIElementRef element, CFStringRef action) {
     return kAXErrorCannotComplete;
 }
 
+// Reading is blocked as well. It would hand the user's own text to a test, and
+// make the result depend on the app in front: Type4Me presses Command-C only if
+// it cannot read the selected text.
+
+static AXError blocked_read(CFStringRef attribute) {
+    blocked([NSString stringWithFormat:@"read %@ of an app through Accessibility", attribute]);
+    return kAXErrorCannotComplete;
+}
+
+AXError AXUIElementCopyAttributeValue(AXUIElementRef element, CFStringRef attribute, CFTypeRef *value) {
+    *value = NULL;
+    return blocked_read(attribute);
+}
+
+AXError AXUIElementCopyParameterizedAttributeValue(AXUIElementRef element, CFStringRef attribute,
+                                                   CFTypeRef parameter, CFTypeRef *value) {
+    *value = NULL;
+    return blocked_read(attribute);
+}
+
+AXError AXUIElementIsAttributeSettable(AXUIElementRef element, CFStringRef attribute, Boolean *settable) {
+    *settable = false;
+    return blocked_read(attribute);
+}
+
+AXError AXObserverCreate(pid_t application, AXObserverCallback callback, AXObserverRef *observer) {
+    *observer = NULL;
+    blocked(@"observe an app through Accessibility");
+    return kAXErrorCannotComplete;
+}
+
+/// Only asking whether the permission is there shows no window.
+Boolean AXIsProcessTrustedWithOptions(CFDictionaryRef options) {
+    if ([((__bridge NSDictionary *)options)[(__bridge id)kAXTrustedCheckOptionPrompt] boolValue]) {
+        blocked(@"ask the user for the Accessibility permission");
+        return false;
+    }
+    static Boolean (*isTrusted)(CFDictionaryRef);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        isTrusted = in_system("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices",
+                              "AXIsProcessTrustedWithOptions");
+    });
+    return isTrusted(options);
+}
+
 OSStatus AudioObjectSetPropertyData(AudioObjectID object, const AudioObjectPropertyAddress *address,
                                     UInt32 qualifierSize, const void *qualifier, UInt32 size, const void *data) {
     if (object == kAudioObjectSystemObject && address->mSelector == kAudioHardwarePropertyProcessInputMute) {
@@ -72,10 +132,9 @@ OSStatus AudioObjectSetPropertyData(AudioObjectID object, const AudioObjectPrope
         static OSStatus (*set)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32, const void *);
         static dispatch_once_t once;
         dispatch_once(&once, ^{
-            void *framework = dlopen("/System/Library/Frameworks/CoreAudio.framework/CoreAudio", RTLD_LAZY);
-            set = framework ? dlsym(framework, "AudioObjectSetPropertyData") : NULL;
+            set = in_system("/System/Library/Frameworks/CoreAudio.framework/CoreAudio", "AudioObjectSetPropertyData");
         });
-        if (set) return set(object, address, qualifierSize, qualifier, size, data);
+        return set(object, address, qualifierSize, qualifier, size, data);
     }
     blocked(@"change a setting of an audio device, such as its volume");
     return kAudioHardwareIllegalOperationError;
@@ -145,11 +204,38 @@ static void keep_other_programs_alone(void) {
     });
 }
 
+#pragma mark - The user's attention
+
+static void ask_for_no_permission(void) {
+    replace(object_getClass(AVCaptureDevice.class), @selector(requestAccessForMediaType:completionHandler:),
+            ^(id self, AVMediaType type, void (^completion)(BOOL)) {
+        blocked(@"ask the user for access to the microphone or camera");
+        completion(NO);
+    });
+    replace(object_getClass(SFSpeechRecognizer.class), @selector(requestAuthorization:),
+            ^(id self, void (^completion)(SFSpeechRecognizerAuthorizationStatus)) {
+        blocked(@"ask the user for the Speech Recognition permission");
+        completion(SFSpeechRecognizerAuthorizationStatusDenied);
+    });
+}
+
+/// The user may be typing in another app.
+static void stay_in_the_background(void) {
+    replace(NSApplication.class, @selector(activateIgnoringOtherApps:), ^(id self, BOOL ignoringOtherApps) {
+        blocked(@"come to the front");
+    });
+    replace(NSApplication.class, @selector(activate), ^(id self) {
+        blocked(@"come to the front");
+    });
+}
+
 /// Runs when the test bundle is loaded, before any test.
 __attribute__((constructor))
 static void block_output(void) {
     @autoreleasepool {
         require_app_in_this_image();
         keep_other_programs_alone();
+        ask_for_no_permission();
+        stay_in_the_background();
     }
 }
