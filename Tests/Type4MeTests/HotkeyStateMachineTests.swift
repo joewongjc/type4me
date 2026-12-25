@@ -718,6 +718,73 @@ final class HotkeyStateMachineTests: XCTestCase {
         }
     }
 
+    /// After Escape the previous recording ends at any moment, which resets the
+    /// manager. A modifier-only shortcut that is being pressed then still counts.
+    func testModifierShortcutPressedWhileTheCancelledRecordingEndsStillStarts() throws {
+        // Taps are 0.05 s down and 0.05 s up. The reset comes before event `reset`.
+        let press = (ControlKeys.control, 0.05), release = (CGEventFlags(), 0.05)
+        for (style, events) in [
+            (ProcessingMode.HotkeyStyle.toggle, [press, release]), (.doubleTap, [press, release, press, release]),
+        ] {
+            for reset in 0...events.count {
+                let message = "\(style), reset before event \(reset)"
+                let keys = makeControlKeys(controlStyle: style)
+                var time = 0.0
+                keys.manager.now = { time }
+                try pressChord(keys)
+                XCTAssertFalse(try send(.keyDown, 53, ControlKeys.both, to: keys.manager))
+                _ = try send(.keyUp, 49, ControlKeys.both, to: keys.manager)
+                _ = try send(.flagsChanged, 56, ControlKeys.control, to: keys.manager)
+                _ = try send(.flagsChanged, 59, to: keys.manager)
+                for (index, (flags, wait)) in events.enumerated() {
+                    if index == reset { keys.manager.resetActiveState() }
+                    _ = try send(.flagsChanged, 59, flags, to: keys.manager)
+                    time += wait
+                }
+                XCTAssertEqual(keys.controlOnly.startCount, 1, message)
+                XCTAssertEqual(keys.controlOnly.stopCount, 0, message)
+            }
+        }
+    }
+
+    /// Held down, the shortcut starts once the short delay after the press is over.
+    func testHeldModifierShortcutPressedWhileTheCancelledRecordingEndsStillStarts() throws {
+        for releasesEarly in [false, true] {
+            let keys = makeControlKeys(controlStyle: .hold)
+            _ = try send(.flagsChanged, 59, ControlKeys.control, to: keys.manager)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            keys.manager.resetActiveState()
+            XCTAssertEqual(keys.controlOnly.startCount, 0)
+            if releasesEarly { _ = try send(.flagsChanged, 59, to: keys.manager) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            XCTAssertEqual(keys.controlOnly.startCount, releasesEarly ? 0 : 1)
+            if !releasesEarly { _ = try send(.flagsChanged, 59, to: keys.manager) }
+            XCTAssertEqual(keys.controlOnly.stopCount, releasesEarly ? 0 : 1)
+        }
+    }
+
+    /// While a recording started with a shortcut ends by itself, the key that was
+    /// pressed to stop it does not start another one.
+    func testModifierShortcutPressedToStopARecordingThatEndsStartsNothing() throws {
+        for style in [ProcessingMode.HotkeyStyle.toggle, .doubleTap] {
+            let keys = makeControlKeys(controlStyle: style)
+            keys.manager.now = { 0 }
+            let taps = style == .toggle ? 1 : 2
+            for _ in 0..<taps { try tapControl(keys) }
+            XCTAssertEqual(keys.controlOnly.startCount, 1)
+
+            for _ in 1..<taps { try tapControl(keys) }
+            _ = try send(.flagsChanged, 59, ControlKeys.control, to: keys.manager)
+            keys.manager.resetActiveState()
+            _ = try send(.flagsChanged, 59, to: keys.manager)
+            XCTAssertEqual(keys.controlOnly.startCount, 1, "\(style)")
+            XCTAssertEqual(keys.controlOnly.stopCount, 0, "\(style)")
+
+            for _ in 0..<taps { try tapControl(keys) }
+            XCTAssertEqual(keys.controlOnly.startCount, 2, "\(style)")
+        }
+    }
+
     /// The previous recording can end while the next shortcut is being pressed.
     func testShortcutBeingPressedWhileThePreviousRecordingEnds() throws {
         let keys = makeControlKeys()
@@ -728,7 +795,7 @@ final class HotkeyStateMachineTests: XCTestCase {
             makeToggleBinding(keyCode: 56, modifiers: .maskControl, counters: controlShift),
         ]
         keys.manager.registerBindings(bindings)
-        for reset in [{ keys.manager.resetActiveState() }, { keys.manager.registerBindings(bindings) }] {
+        for (reset, keepsPress) in [({ keys.manager.resetActiveState() }, true), ({ keys.manager.registerBindings(bindings) }, false)] {
             controlShift.reset()
             _ = try send(.flagsChanged, 59, ControlKeys.control, to: keys.manager)
             reset()
@@ -739,12 +806,13 @@ final class HotkeyStateMachineTests: XCTestCase {
             XCTAssertEqual(controlOnly.startCount, 0)
             keys.manager.resetActiveState()
 
-            // Shift is already down as well: only the regular key is missing.
+            // Shift is already down as well. New bindings forget the press.
             _ = try send(.flagsChanged, 59, ControlKeys.control, to: keys.manager)
             _ = try send(.flagsChanged, 56, ControlKeys.both, to: keys.manager)
             reset()
             _ = try send(.flagsChanged, 56, ControlKeys.control, to: keys.manager)
             _ = try send(.flagsChanged, 59, to: keys.manager)
+            XCTAssertEqual(controlShift.startCount, keepsPress ? 2 : 1)
             XCTAssertEqual(controlOnly.startCount, 0)
             keys.manager.resetActiveState()
         }

@@ -490,14 +490,23 @@ final class HotkeyManager: NSObject {
 
     /// Reset all active recording/hold state. Called when session ends (completed/error/finalized)
     /// to ensure hotkeys and ESC don't remain stuck.
+    ///
+    /// Without a shortcut's recording to end, a modifier-only shortcut that is being
+    /// pressed right now belongs to the next recording: after Escape the previous one
+    /// can end at any moment. That press still counts.
     func resetActiveState() {
+        let endsRecording = activeRecordingBindingId != nil
         clearActiveRecordingState()
         for key in wasModifierDown.keys { wasModifierDown[key] = false }
         for key in holdState.keys { holdState[key] = false }
         holdSafetyTimers.values.forEach { $0.invalidate() }
         holdSafetyTimers = [:]
+        if endsRecording {
+            clearDoubleTapState()
+        } else if case .candidate = gestureState {
+            return
+        }
         cancelCandidateTimer()
-        clearDoubleTapState()
         resetModifierGesture()
     }
 
