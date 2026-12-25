@@ -57,6 +57,26 @@ final class VocabularyStore: ObservableObject {
         return true
     }
 
+    /// Adds the new words as one block at the top, in the order given, and
+    /// saves once. Returns how many were added.
+    @discardableResult
+    func addHotwords(_ words: [String]) -> Int {
+        let added = newHotwords(in: words)
+        guard !added.isEmpty else { return 0 }
+        hotwords.insert(contentsOf: added, at: 0)
+        persist()
+        return added.count
+    }
+
+    /// The words `addHotwords` would add: trimmed, without blanks, words
+    /// already in the list, or repeats. The first spelling of a repeat wins.
+    func newHotwords(in words: [String]) -> [String] {
+        var seen = Set(hotwords.map { $0.lowercased() })
+        return words
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
+    }
+
     func deleteHotwords(at offsets: IndexSet) {
         hotwords.remove(atOffsets: offsets)
         persist()
