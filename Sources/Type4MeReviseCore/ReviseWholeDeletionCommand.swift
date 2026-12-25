@@ -14,6 +14,9 @@ import Foundation
 /// Speech recognition usually removes fillers, so that first example may arrive as
 /// "把这些都删了". A word that needs a noun after it ("这些", "这段", "把全部",
 /// "删除全部", "delete all") therefore only counts together with that noun.
+///
+/// A word in front of the command may be the object, too: "OK 都删了" can ask for every
+/// "OK" to go. If the text contains such a word, it needs a pause: "OK，都删了".
 enum ReviseWholeDeletionCommand {
     enum Match {
         case none
@@ -32,8 +35,34 @@ enum ReviseWholeDeletionCommand {
             return ReviseVagueDeletion.matches(simplified, targetText: targetText) ? .vague : .none
         }
         let namesParagraph = normalized.contains("段") || normalized.contains("paragraph")
-        return namesParagraph && hasSeveralParagraphs(targetText) ? .oneOfSeveralParagraphs : .wholeTarget
+        if namesParagraph, hasSeveralParagraphs(targetText) { return .oneOfSeveralParagraphs }
+        if opensWithWord(of: targetText, in: simplified) {
+            return ReviseVagueDeletion.matches(simplified, targetText: targetText) ? .vague : .none
+        }
+        return .wholeTarget
     }
+
+    /// Whether a word between the last pause and the command is in the text.
+    private static func opensWithWord(of targetText: String, in command: String) -> Bool {
+        let word = "(?:\(openingWords.joined(separator: "|")))"
+        guard let opening = command.range(
+            of: "^(?:\(word)(?:ay|的|[你您])?[\\s，,。.]*)+", options: .regularExpression
+        ) else { return false }
+        let target = ReviseVagueDeletion.simplified(targetText)
+        var rest = command[opening]
+        if let pause = rest.lastIndex(where: { "，,。.".contains($0) }) { rest = rest[pause...].dropFirst() }
+        while let next = rest.range(of: word, options: .regularExpression) {
+            if target.contains(rest[next]) { return true }
+            rest = rest[next.upperBound...]
+        }
+        return false
+    }
+
+    /// Every word the patterns below allow in front of a command, without "你", "的" or
+    /// the end of "okay". A new one must be added here as well.
+    static let openingWords = [
+        "嗯", "呃", "好", "算了", "对", "那就", "那", "直接", "请", "麻烦", "帮我", "帮忙", "给我", "ok", "please", "just",
+    ]
 
     /// Removes spaces between Chinese characters, and "那" or "直接" in front of the command.
     /// If the text contains that word, it may be what is to be deleted: "直接都删了".

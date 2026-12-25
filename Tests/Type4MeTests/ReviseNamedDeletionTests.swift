@@ -220,6 +220,79 @@ final class ReviseNamedDeletionTests: XCTestCase {
         }
     }
 
+    func testOKWithoutAPauseIsNotWholeDeletionIfTheTextContainsIt() {
+        let with = ["OK，我们明天开会，OK？", "这个 OK，那个也 OK", "这个ok的", "Okay，我们明天开会", "Ok, see you."]
+        let without = ["今天开会，明天出差。", "See you at noon, bye."]
+        for instruction in ["OK 都删了", "OK 全都删掉", "ok 全部删除", "Okay 都删了", "OK 那就都删了", "嗯，OK 都删了", "OK delete everything"] {
+            for target in with {
+                XCTAssertEqual(analysis(instruction, target).unclearDeletion, .unclearDeletion, "\(instruction) / \(target)")
+                XCTAssertEqual(validate(instruction, target, ""), .reject(.unclearDeletion), "\(instruction) / \(target)")
+            }
+            guard instruction != "嗯，OK 都删了" else { continue } // Only one filler is allowed
+            for target in without {
+                XCTAssertTrue(analysis(instruction, target).allowsEmptyResult, "\(instruction) / \(target)")
+            }
+        }
+        for instruction in ["ok，全部删除", "OK，都删了", "OK, 全都删掉", "Okay，都删了", "OK, delete everything"] {
+            for target in with + without {
+                XCTAssertTrue(analysis(instruction, target).allowsEmptyResult, "\(instruction) / \(target)")
+            }
+        }
+    }
+
+    /// The same rule for every word that may stand in front of a command.
+    func testAnOpeningWordOfTheTextNeedsAPause() {
+        for word in ReviseWholeDeletionCommand.openingWords {
+            let target = "今天\(word)开会。"
+            for spoken in [word, word.uppercased(), word + "你", word + "您", word + "的", word + "ay"] {
+                for space in ["", " "] {
+                    for command in ["都删了", "全部删除", "删除全文", "delete everything"] {
+                        for opening in ["", "OK, "] {
+                            let instruction = opening + spoken + space + command
+                            XCTAssertFalse(analysis(instruction, target).allowsEmptyResult, "\(instruction) / \(target)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func testAnOpeningWordOfTheTextIsFoundBehindOthers() {
+        for (instruction, target) in [
+            ("请全部删除", "请明天把文件发给大家。"),
+            ("请你全部删除", "请您明天来一趟。"),
+            ("麻烦你全部删掉", "麻烦把文件发一下。"),
+            ("帮我全部删掉", "你帮我看一下。"),
+            ("请帮我全部删掉", "你帮我看一下。"),
+            ("麻烦您给我都删了", "明天把文件发给我。"),
+            ("那就都删了", "那就明天见。"),
+            ("那就请都删了", "那就明天见。"),
+            ("那就直接都删了", "那就明天见。"),
+            ("OK 请帮忙全部删掉", "这个 OK。"),
+            ("請全部刪除", "请明天来。"),
+            ("please delete everything", "Please call me tomorrow."),
+            ("OK, please just delete everything", "It is just a test."),
+            ("ok please delete everything", "That is OK."),
+        ] {
+            XCTAssertEqual(analysis(instruction, target).unclearDeletion, .unclearDeletion, "\(instruction) / \(target)")
+            XCTAssertTrue(analysis(instruction, "今天开会，明天出差。").allowsEmptyResult, instruction)
+        }
+        // A pause separates the word from the command.
+        for (instruction, target) in [
+            ("嗯，都删了", "嗯，今天嗯开会。"),
+            ("好的，全部删除", "好的，明天见。"),
+            ("算了，全都删掉", "这件事算了。"),
+            ("对，全部删除", "对，明天开会。"),
+            ("麻烦你，全部删除", "麻烦你明天来。"),
+            ("Please, delete everything", "Please call me tomorrow."),
+            ("全部删除，谢谢", "谢谢，请明天来。"),
+        ] {
+            XCTAssertTrue(analysis(instruction, target).allowsEmptyResult, "\(instruction) / \(target)")
+        }
+        // The hint about paragraphs is more precise.
+        XCTAssertEqual(analysis("请把整段删除", "请明天来。\n后天回。").unclearDeletion, .severalParagraphs)
+    }
+
     func testEnglishParagraphIsWholeDeletionOnlyForASingleParagraph() {
         for instruction in ["delete this paragraph", "Delete the whole paragraph.", "please remove the entire paragraph"] {
             XCTAssertTrue(analysis(instruction, "See you at noon, bye.").allowsEmptyResult, instruction)
