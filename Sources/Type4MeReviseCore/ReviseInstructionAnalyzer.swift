@@ -5,8 +5,8 @@ public struct ReviseInstructionAnalysis: Equatable, Sendable {
     public let requiresMinimalChange: Bool
     public let allowsWholeRewrite: Bool
     public let allowsLanguageChange: Bool
-    /// The instruction says nothing except to delete the whole target
-    /// ("整段删除", "请把这段话全都删掉"). Only then may the result be empty.
+    /// The instruction says nothing except to delete the whole target ("整段删除",
+    /// "请把这段话全都删掉"). Only then may the result be empty, and then it has to be.
     public let allowsEmptyResult: Bool
     /// The instruction deletes all of something, possibly only one kind of thing
     /// ("把时间都删了"), so protected facts may disappear from the result.
@@ -108,8 +108,8 @@ public enum ReviseInstructionAnalyzer {
             #"全都删掉"#, #"整段删除"#, #"全部清除"#, #"都删了"#,
             #"(?i)delete\s+all"#, #"(?i)clear\s+all"#, #"(?i)delete\s+everything"#,
         ]
-        let allowsEmptyResult = isWholeDeletionCommand(trimmed)
-        let allowsFactRemoval = allowsEmptyResult || deleteAllPatterns.contains { pattern in
+        let allowsEmptyResult = ReviseWholeDeletionCommand.matches(trimmed, targetText: targetText)
+        let allowsFactRemoval = deleteAllPatterns.contains { pattern in
             trimmed.range(of: pattern, options: .regularExpression) != nil
         }
 
@@ -256,42 +256,6 @@ public enum ReviseInstructionAnalyzer {
             ordinalReferences: ordinals,
             hasExternalActionTail: hasExternalActionTail
         )
-    }
-
-    /// Commands that delete the whole target, matched exactly.
-    private static let wholeDeletionCommands = [
-        #"^(?:(?:(?:整段|全部)?都|全都|全部|全|整段)(?:删除|删掉|删了)|全部(?:清除|清空)|(?:删除|删掉)全部(?:文字|内容)?)$"#,
-        #"(?i)^(?:delete|clear)\s+(?:all(?:\s+of\s+(?:it|this|that)|\s+(?:the\s+)?text)?|everything)$"#,
-    ]
-
-    /// Fillers and courtesies that spoken commands carry around them. "这段话" and
-    /// "这些" are the only references allowed: "刚才说的" or "它们" may mean
-    /// something else than the whole target.
-    private static let courtesies = [
-        #"^(?:嗯|呃|请你?|麻烦[你您]?|帮我|给我|直接|(?:把|将)?这一?[段些](?:话|文字|内容)?)"#,
-        #"(?:吧|了|啦|啊|呀|好吗|可以吗|谢谢[你您]?|麻烦[你您]?)$"#,
-        #"(?i)^please\b"#,
-        #"(?i)\b(?:please|thanks|thank\s+you)$"#,
-    ]
-
-    /// Whether the instruction consists of a whole-deletion command and nothing but
-    /// courtesies around it. What is left after removing them has to be exactly a
-    /// command, so "不要都删了", "把逗号都删了" and "全都删掉然后写你好" do not count.
-    private static func isWholeDeletionCommand(_ instruction: String) -> Bool {
-        let ignorable = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
-        var command = instruction.trimmingCharacters(in: ignorable)
-        // Compare before every removal: the "了" of "都删了" belongs to the command.
-        while !command.isEmpty {
-            if wholeDeletionCommands.contains(where: { command.range(of: $0, options: .regularExpression) != nil }) {
-                return true
-            }
-            guard let courtesy = courtesies.lazy
-                .compactMap({ command.range(of: $0, options: .regularExpression) }).first
-            else { return false }
-            command.removeSubrange(courtesy)
-            command = command.trimmingCharacters(in: ignorable)
-        }
-        return false
     }
 
     /// Streaming ASR commonly appends sentence punctuation to a short command,

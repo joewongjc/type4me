@@ -790,6 +790,12 @@ final class ReviseCoreTests: XCTestCase {
             "全部删除。", "全部删掉", "全部删了", "全都删除", "全都删了", "都删除", "都删掉",
             "全删除", "全删掉", "全删了", "整段删掉", "整段删了", "整段都删掉", "全部清空",
             "删除全部", "删掉全部内容", "把这段话全部删掉吧", "clear everything",
+            "把整段删除", "把整段都删掉", "把整段话删掉", "整段话都删了", "删除整段", "把全部删掉",
+            "把全部内容删掉", "所有内容都删掉", "删除所有内容", "全文删除", "删除全文", "全部删除掉",
+            "清空", "清空全部", "清除全部", "全部清掉", "全清空", "全都清空", "把这些内容全部清空",
+            "全部刪除", "整段刪除", "把這段話都刪掉",
+            "delete it all", "delete the whole thing", "delete the entire text", "delete all of the text",
+            "delete all of this", "remove everything", "erase everything",
         ] {
             for target in ["我想吃香蕉。", "我想香蕉", "今天开会，明天出差，后天再回公司。"] {
                 assertDeleted(
@@ -873,11 +879,13 @@ final class ReviseCoreTests: XCTestCase {
 
     func testWholeDeletionIsAcceptedWithCourtesies() {
         for instruction in [
-            "全都删掉，谢谢", "全都删掉，谢谢。", "请帮我全都删掉吧，谢谢你！", "麻烦你全部删除",
-            "麻烦，全部删掉，好吗？", "给我都删了", "都删了吧", "都删了啊", "都删了呀", "全部删除了",
-            "全都删掉，可以吗？", "嗯，全删了吧。", "把这些全都删掉，谢谢", "请把这段话全部删掉好吗",
-            "整段删除，麻烦你了", " 整段删除 ！",
-            "Please delete all.", "Delete everything, thanks!", "delete all, thank you", "Clear all please, thank you.",
+            "全都删掉，谢谢", "全都删掉，谢谢。", "请帮我全都删掉吧，谢谢你！", "麻烦你全部删除", "请您全部删除",
+            "麻烦，全部删掉，好吗？", "给我都删了", "都删了吧", "都删了啊", "都删了呀", "帮忙全部删掉",
+            "全都删掉，可以吗？", "全都删掉行吗？", "全部删掉吧，好吗？谢谢。", "嗯，全删了吧。",
+            "把这些全都删掉，谢谢", "请把这段话全部删掉好吗", "整段删除，麻烦你了", " 整段删除 ！",
+            "删除全部，谢谢", "清空吧", "算了，都删了", "好，全部删除", "那就都删了吧", "請幫我全部刪掉，謝謝",
+            "Please delete all.", "Delete everything, thanks!", "delete all, thank you", "Clear all, please, thank you.",
+            "delete everything please", "just delete everything", "okay delete everything", "ok, delete all",
         ] {
             for target in targetsOfEveryKind {
                 assertDeleted(
@@ -893,13 +901,108 @@ final class ReviseCoreTests: XCTestCase {
             "把刚才说的都删了", "把它们都删了", "请把它们全都删掉，谢谢", "把那段话全都删掉吧", "麻烦删掉这句话，谢谢",
             // Negations
             "不要全都删掉", "别全删了", "请不要全都删掉，谢谢", "请别全删了", "全都删掉不好吗", "全都删掉不可以吗",
-            "please don't delete everything, thanks", "delete all, no thanks",
-            // Further requests
+            "不，全部删除", "全部删除，算了", "please don't delete everything, thanks", "delete all, no thanks",
+            // Further requests, or a sentence that may go on
             "全都删掉然后写你好", "请全都删掉，然后写谢谢", "全都删掉，写上谢谢", "全部删除，再翻译成英文，谢谢",
-            "delete all and write thank you", "delete everything but the date, thanks",
+            "全部删除，留第一句", "全部删除，", "delete all and write thank you",
+            "delete everything but the date, thanks", "delete all ...",
             // Courtesies alone
             "谢谢", "请帮我，谢谢", "把这些", "please", "。",
         ])
+    }
+
+    func testDeletingAFillerOrCourtesyWordIsNotWholeDeletion() {
+        assertBlankResultsRejected(for: [
+            "把这些嗯都删了", "把这些嗯全部删掉", "请把这些呃都删了", "把这些嗯、呃都删了", "这些嗯都删了吧",
+            "把这段话嗯都删了", "把这一段嗯都删了", "把这些“嗯”都删了", "嗯都删了", "呃都删了", "嗯、呃都删了",
+            "嗯，呃，都删了", "把这些嗯，都删了",
+            "把这些请都删了", "把这些“请”都删了", "把这些直接都删了", "把这些麻烦都删了", "把这些“麻烦你”全部删掉",
+            "把这些谢谢都删了", "把谢谢都删了",
+            "删除全部谢谢", "删除全部“谢谢”", "删掉全部吧", "删掉全部啊", "删除全部“了”", "删除全部好吗", "全都删掉谢谢",
+            "delete all thanks", "delete all \"thanks\"", "delete all please", "delete all \"thank you\"",
+            "clear all \"please\"",
+        ])
+    }
+
+    func testDeletingAPunctuationMarkIsNotWholeDeletion() {
+        assertBlankResultsRejected(for: [
+            "，都删了", "这些，都删了", "把这些，都删了", "把这些、都删了", "把这些！全部删掉", "把这些“”都删了",
+            "把这些()都删了", "把这些《》都删了", "把这些——都删了", "把这些#都删了", "把这些*都删了",
+            "把这些/全部删掉", "把这些@全部删除", "删除全部，", "删除全部“，”", "删除全部#", "删掉全部*",
+            "“全部删除”", "都删了……",
+            "delete all *", "delete all \".\"", "delete all #", "delete all -", "clear all /", "delete all,",
+        ])
+    }
+
+    func testQuestionsAreNotWholeDeletion() {
+        assertBlankResultsRejected(for: [
+            "都删了？", "全删了？", "全部删了？", "全都删掉了？", "全部删除了？", "整段都删了？", "这段话都删了？",
+            "这些都删了？", "嗯？都删了？", "都删了啊？", "都删了吧？", "给我全删了？", "全部删除？", "删除全部？",
+            "都删了吗？", "全部删掉吗", "全都删掉，谢谢？", "都删了?",
+            "Delete everything?", "Delete all?", "delete all of this?",
+        ])
+    }
+
+    func testStatementsAreNotWholeDeletion() {
+        assertBlankResultsRejected(for: ["全部删除了。", "这段全部删除了。", "全都删掉了", "全部清空了。"])
+    }
+
+    func testParagraphCommandsDoNotDeleteSeveralParagraphs() {
+        let paragraphs = "今天开会。\n明天出差。\n后天回公司。"
+        for instruction in [
+            "把这一段都删了", "这一段全部删除", "把这段话全都删掉", "这段都删了吧", "整段删除", "把整段删掉", "删除整段",
+            "把這段話都刪掉",
+        ] {
+            for scope in [ReviseScopeDescriptor(kind: .whole), ReviseScopeDescriptor(kind: .paragraph, ordinal: 2)] {
+                XCTAssertEqual(
+                    validateDeletion(target: paragraphs, instruction: instruction, scope: scope).decision,
+                    .reject(.disallowedEmptyOutput), instruction
+                )
+            }
+            // A line break around a single paragraph does not make it several.
+            assertDeleted(validateDeletion(target: "今天开会。\n", instruction: instruction), instruction)
+        }
+        for instruction in ["全部删除", "都删了", "把这些都删了", "清空", "删除全文"] {
+            assertDeleted(validateDeletion(target: paragraphs, instruction: instruction), instruction)
+        }
+    }
+
+    func testWholeDeletionRejectsAnythingButABlankResult() {
+        for result in ["已删除", "（空）", "[已清空]", "今天开会。"] {
+            for target in ["今天开会，明天出差。", "明天下午3点开会，预算500元。"] {
+                XCTAssertEqual(
+                    validateDeletion(target: target, instruction: "全部删除", result: result).decision,
+                    .reject(.intentMismatch), "\(result) / \(target)"
+                )
+            }
+        }
+        assertDeleted(validateDeletion(target: "今天开会。", instruction: "全部删除", result: "。"), "punctuation")
+    }
+
+    func testPunctuationAloneDoesNotReplaceTheText() {
+        for instruction in ["make it more formal", "更简洁一点", "把逗号都删了"] {
+            for target in targetsOfEveryKind {
+                for result in [".", "。", "……", "\"\""] {
+                    XCTAssertEqual(
+                        validateDeletion(target: target, instruction: instruction, result: result).decision,
+                        .reject(.disallowedEmptyOutput), "\(instruction) / \(target) / \(result)"
+                    )
+                }
+            }
+        }
+    }
+
+    func testPunctuationIsKeptWhenItIsTheReplacementOrTheTextHasNothingElse() {
+        for (target, instruction, result) in [("句号", "把句号改成？", "？"), ("……", "改短一点", "…")] {
+            let validation = validateDeletion(
+                target: target, instruction: instruction, result: result, intent: .replace
+            )
+            guard case .accept = validation.decision else {
+                XCTFail("\(instruction): expected accept, got \(validation.decision)")
+                continue
+            }
+            XCTAssertEqual(validation.candidateText, result)
+        }
     }
 
     func testWholeDeletionIsAcceptedForTextOfEveryKind() {
@@ -952,16 +1055,16 @@ final class ReviseCoreTests: XCTestCase {
     }
 
     func testLanguageChangeIsStillRejected() {
-        for instruction in ["更简洁一点", "整段删除"] {
+        for (instruction, rejection) in [
+            ("更简洁一点", ReviseRejection.languageChangedWithoutAuthorization), ("整段删除", .intentMismatch),
+        ] {
             let result = validateDeletion(
                 target: "我今天想吃香蕉和苹果。",
                 instruction: instruction,
                 result: "I want to eat bananas and apples today.",
                 intent: .rewrite
             )
-            XCTAssertEqual(
-                result.decision, .reject(.languageChangedWithoutAuthorization), instruction
-            )
+            XCTAssertEqual(result.decision, .reject(rejection), instruction)
         }
     }
 }

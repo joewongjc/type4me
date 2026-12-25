@@ -128,22 +128,22 @@ public enum ReviseOutputValidator {
             )
         }
 
-        // Invisible characters such as a zero-width space count as blank too.
-        let isBlankCandidate = candidate.trimmingCharacters(
-            in: .whitespacesAndNewlines.union(.controlCharacters)
-        ).isEmpty
-
-        // 4. Empty candidate handling
-        if isBlankCandidate {
-            if !instructionAnalysis.allowsEmptyResult {
-                return rejectResult(
-                    request: request,
-                    response: response,
-                    rejection: .disallowedEmptyOutput,
-                    scopeKind: response.scope.kind,
-                    warnings: warnings
-                )
-            }
+        // 4. Empty candidate handling. Punctuation alone counts as blank, unless the
+        // instruction names it as the replacement or the target has nothing else.
+        let isBlankCandidate = consists(of: blankCharacters, candidate)
+            || (!hasDeterministicLocalCandidate
+                && consists(of: blankCharacters.union(.punctuationCharacters), candidate)
+                && !consists(of: blankCharacters.union(.punctuationCharacters), request.targetText))
+        if isBlankCandidate != instructionAnalysis.allowsEmptyResult {
+            // Either the text would be lost without being asked for, or the model
+            // answers a deletion with something like "已删除" that must not be inserted.
+            return rejectResult(
+                request: request,
+                response: response,
+                rejection: isBlankCandidate ? .disallowedEmptyOutput : .intentMismatch,
+                scopeKind: response.scope.kind,
+                warnings: warnings
+            )
         }
 
         // A blank candidate that gets here is exactly what the user asked for, so the
@@ -359,6 +359,13 @@ public enum ReviseOutputValidator {
             decision: .accept(warnings: warnings),
             trace: trace
         )
+    }
+
+    /// Whitespace and invisible characters such as a zero-width space.
+    private static let blankCharacters = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
+
+    private static func consists(of characters: CharacterSet, _ text: String) -> Bool {
+        text.unicodeScalars.allSatisfy(characters.contains)
     }
 
     private static func candidateByApplyingLocalReplacement(
