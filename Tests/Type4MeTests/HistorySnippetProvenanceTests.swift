@@ -63,6 +63,8 @@ final class HistorySnippetProvenanceTests: XCTestCase {
         var handle: OpaquePointer?
         XCTAssertEqual(sqlite3_open(path, &handle), SQLITE_OK)
         defer { sqlite3_close(handle) }
+        // A store that was just opened may still be reading in the background.
+        sqlite3_busy_timeout(handle, 5_000)
         try body(handle)
     }
 

@@ -12,7 +12,10 @@ actor HistoryStore: SyncDatabaseHost {
 
     var db: OpaquePointer?
 
-    init(path: String? = nil) {
+    init(
+        path: String? = nil,
+        resolveBundleId: @escaping @Sendable (String) -> String? = InstalledAppIndex.bundleId(forAppName:)
+    ) {
         let dbPath: String
         if let path {
             dbPath = path
@@ -211,7 +214,7 @@ actor HistoryStore: SyncDatabaseHost {
             Task { [weak self] in
                 await self?.backfillHistoricalLLMUsageIfNeeded()
                 await self?.recalculateZeroCostRecordsIfNeeded()
-                await self?.backfillTargetAppsFromTraces()
+                await self?.backfillTargetAppsFromTraces(resolveBundleId: resolveBundleId)
             }
         } else if let db {
             sqlite3_close_v2(db)
