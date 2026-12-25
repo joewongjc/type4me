@@ -2016,14 +2016,14 @@ final class AppState {
         DebugFileLogger.log("floating bar: release → hidden \(elapsedMs)ms (path=\(stopRecordingPath), revealed=\(revealedStr), outcome=\(outcome))")
     }
 
-    func showError(_ message: String) {
+    func showError(_ message: String, for duration: Duration = .seconds(1.8)) {
         feedbackMessage = message
         audioLevel.current = 0
         recordingStartDate = nil
         pinsTranscriptPopup = false
         barPhase = .error
         onShowPanel?()
-        scheduleAutoHide(for: .error, delay: .seconds(1.8))
+        scheduleAutoHide(for: .error, delay: duration)
     }
 
     /// Reuses the existing floating-bar completion presentation for a brief,
@@ -2135,7 +2135,15 @@ final class AppState {
         default:
             msg = L("修改失败，已保留原文本", "Revision failed, original kept")
         }
-        showError(msg)
+        showError(msg, for: Self.reviseErrorDuration(failure))
+    }
+
+    /// Hints that tell the user what to say instead take longer to read.
+    static func reviseErrorDuration(_ failure: ReviseFailure) -> Duration {
+        switch failure {
+        case .severalParagraphs, .unclearDeletion: .seconds(3)
+        default: .seconds(1.8)
+        }
     }
 
     func performReviseUndo() {

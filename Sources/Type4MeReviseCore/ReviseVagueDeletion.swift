@@ -7,13 +7,16 @@ import Foundation
 /// instructions are therefore never sent to it. A wrong match only costs the user a
 /// more precise instruction, but every edit that names something ("把逗号都删了",
 /// "全部删除，留第一句", "把这些嗯都删了") must still reach the model: an instruction
-/// matches only if it consists of the words below and nothing else.
+/// matches only if it consists of the words below and nothing else, and does not name
+/// a word of the text ("删掉谢谢", "把那个删掉").
 enum ReviseVagueDeletion {
     static func matches(_ simplifiedInstruction: String, targetText: String) -> Bool {
         let segments = segments(of: unquoted(simplifiedInstruction))
         guard segments.contains(where: { segment in deletionVerbs.contains { segment.contains($0) } }) else {
             return false
         }
+        let target = simplified(targetText)
+        guard !segments.contains(where: { namesWord(of: target, in: $0) }) else { return false }
         // "这句话" is a precise reference only if there is another sentence.
         let core = ReviseScopeResolver.hasSeveralSentences(targetText) ? chineseCore : chineseCore.union(sentences)
         return segments.allSatisfy { segment in
@@ -31,8 +34,12 @@ enum ReviseVagueDeletion {
         guard !answer.isEmpty else { // Only symbols, such as "👍"
             return !targetText.contains(candidate.trimmingCharacters(in: .whitespacesAndNewlines))
         }
-        // The text or the instruction may really be about these words.
-        guard !targetText.lowercased().contains(answer), !instruction.contains(answer) else { return false }
+        // The text or the instruction may really be about these words: deleting "嗯" from
+        // "好的，嗯，没问题。" leaves "好的，没问题。".
+        let target = withoutSymbols(targetText)
+        guard !instruction.contains(answer),
+              !segments(of: answer).allSatisfy({ target.contains(withoutSymbols($0)) })
+        else { return false }
         return segments(of: simplified(answer)).allSatisfy { segment in
             consists(segment, of: [answerWords]) || words(of: segment).allSatisfy(englishAnswerWords.contains)
         }
@@ -42,6 +49,43 @@ enum ReviseVagueDeletion {
     static func simplified(_ text: String) -> String {
         (text.applyingTransform(StringTransform("Hant-Hans"), reverse: false) ?? text).lowercased()
     }
+
+    // MARK: - Words of the text
+
+    /// Whether the instruction is "把 X 删掉", "删掉 X" or "remove X" and X is in the text.
+    private static func namesWord(of target: String, in instruction: String) -> Bool {
+        let verb = "(?>(?:删除掉?|删掉|删|去掉|清掉|清除)(?:了|一下)?)"
+        let courtesy = "(?:请[你您]?|帮我|帮忙|给我|麻烦[你您]?|那就|再|直接)*"
+        let particle = "(?:吧|啊|呀|啦|好吗|可以吗|行吗)?"
+        let chinese = [
+            "^\(courtesy)(?:把|将)(.+?)(?:都|全都|全部)?\(verb)\(particle)$",
+            "^\(courtesy)\(verb)(.+?)\(particle)$",
+        ]
+        let english = #"^(?:please\s+)?(?:delete|remove|erase|clear)\s+(?:the\s+)?(.+)$"#
+        for pattern in chinese + [english] {
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                  let match = regex.firstMatch(
+                      in: instruction, range: NSRange(instruction.startIndex..., in: instruction)
+                  ),
+                  let range = Range(match.range(at: 1), in: instruction)
+            else { continue }
+            let word = instruction[range].trimmingCharacters(in: .whitespaces)
+            guard !word.isEmpty, !neverNamesWord.contains(word) else { continue }
+            let found = pattern == english
+                ? target.range(
+                    of: "\\b\(NSRegularExpression.escapedPattern(for: word))\\b", options: .regularExpression
+                ) != nil
+                : target.contains(word)
+            if found { return true }
+        }
+        return false
+    }
+
+    /// These mean the text itself, even if it happens to contain them.
+    private static let neverNamesWord: Set<String> = [
+        "这些", "那些", "这一些", "那一些", "这段", "那段", "这一段", "那一段", "整段", "全", "都", "全都", "全部", "所有",
+        "all", "everything", "it", "this", "that", "these", "those",
+    ]
 
     // MARK: - Vocabulary
 
@@ -118,6 +162,10 @@ enum ReviseVagueDeletion {
         .union(.punctuationCharacters).union(.symbols).union(.controlCharacters)
 
     // MARK: - Matching
+
+    private static func withoutSymbols(_ text: String) -> String {
+        String(String.UnicodeScalarView(text.lowercased().unicodeScalars.filter { !ignoredAroundAnswers.contains($0) }))
+    }
 
     private static func unquoted(_ text: String) -> String {
         for (open, close) in [("“", "”"), ("\"", "\""), ("「", "」")]

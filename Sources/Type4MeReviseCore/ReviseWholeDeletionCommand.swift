@@ -27,11 +27,31 @@ enum ReviseWholeDeletionCommand {
     static func match(_ instruction: String, targetText: String) -> Match {
         let command = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
         let simplified = ReviseVagueDeletion.simplified(command)
-        guard patterns.contains(where: { simplified.range(of: $0, options: .regularExpression) != nil }) else {
+        let normalized = normalized(simplified, targetText: targetText)
+        guard patterns.contains(where: { normalized.range(of: $0, options: .regularExpression) != nil }) else {
             return ReviseVagueDeletion.matches(simplified, targetText: targetText) ? .vague : .none
         }
-        return simplified.contains("段") && hasSeveralParagraphs(targetText) ? .oneOfSeveralParagraphs : .wholeTarget
+        let namesParagraph = normalized.contains("段") || normalized.contains("paragraph")
+        return namesParagraph && hasSeveralParagraphs(targetText) ? .oneOfSeveralParagraphs : .wholeTarget
     }
+
+    /// Removes spaces between Chinese characters, and "那" or "直接" in front of the command.
+    /// If the text contains that word, it may be what is to be deleted: "直接都删了".
+    private static func normalized(_ command: String, targetText: String) -> String {
+        var command = command.replacingOccurrences(
+            of: #"(?<=\p{Han})[ \u3000]+(?=\p{Han})"#, with: "", options: .regularExpression
+        )
+        let target = ReviseVagueDeletion.simplified(targetText)
+        for word in ["那", "直接"] where !target.contains(word) {
+            command = command.replacingOccurrences(
+                of: "^(\(filler)(?:那就)?)\(word)(?!就)(?:\\s*[，,]\\s*)?", with: "$1", options: .regularExpression
+            )
+        }
+        return command
+    }
+
+    /// A filler without a pause may be the word to delete: "嗯都删了".
+    private static let filler = #"(?:(?:嗯|呃|好的?|算了|对|ok(?:ay)?)\s*[，,。.]\s*|ok(?:ay)?\s+)?"#
 
     private static func hasSeveralParagraphs(_ text: String) -> Bool {
         text.trimmingCharacters(in: .whitespacesAndNewlines).rangeOfCharacter(from: .newlines) != nil
@@ -57,8 +77,6 @@ enum ReviseWholeDeletionCommand {
         // 删除全部内容, 清空全文, 删掉这段话
         let verbFirst = "(?:删除|删掉|清空|清除)(?:\(whole)|\(paragraph))"
 
-        // A filler without a pause may be the word to delete: "嗯都删了".
-        let filler = #"(?:(?:嗯|呃|好的?|算了)\s*[，,。.]\s*)?(?:那就)?"#
         let courtesy = #"(?:请[你您]?)?(?:麻烦[你您]?(?:\s*[，,]\s*)?)?(?:帮我|帮忙|给我)?"#
         // A question mark is only fine after an explicit request: "都删了？" asks.
         let request = "(?:好吗|可以吗|行吗)[？?]?"
@@ -68,7 +86,7 @@ enum ReviseWholeDeletionCommand {
         // No comma or ellipsis: the sentence may go on.
         let end = #"\s*[。.！!]?"#
 
-        return "^\(filler)\(courtesy)"
+        return "^\(filler)(?:那就)?\(courtesy)"
             + "(?:\(verbLast)[吧啊呀啦]?(?:(?:\(pause))?\(request))?|\(verbFirst)(?:\(pause)\(request))?)"
             + "\(thanks)\(end)$"
     }()
@@ -76,7 +94,7 @@ enum ReviseWholeDeletionCommand {
     private static let english: String = {
         let opening = #"(?:(?:ok|okay)(?:\s*[,，]\s*|\s+))?(?:please(?:\s*[,，]\s*|\s+))?(?:just\s+)?"#
         let everything = #"(?:delete|clear|remove|erase)\s+(?:everything|it\s+all|all\s+of\s+(?:it|this)"#
-            + #"|all\s+(?:of\s+)?(?:the\s+)?text|the\s+(?:whole|entire)\s+(?:thing|text))"#
+            + #"|all\s+(?:of\s+)?(?:the\s+)?text|the\s+(?:whole|entire)\s+(?:thing|text|paragraph)|this\s+paragraph)"#
         let pause = #"\s*[,.!，。！]\s*"#
         let courtesy = #"(?:please|thanks|thank\s+you)"#
 

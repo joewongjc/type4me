@@ -993,13 +993,13 @@ final class ReviseCoreTests: XCTestCase {
         "把它删掉", "把刚才说的都删了", "删掉我刚才说的", "把这个删掉", "把这段话里的都删了", "把都删了",
         "删除全部", "把全部删掉", "删除所有", "删除全部，谢谢", "删除全部谢谢", "全都删掉谢谢", "把这些，都删了",
         // Without an object, or with words in between
-        "删掉", "删了吧", "不要了", "全都不要了", "这段不要了", "全部给我删掉", "OK，全部删除", "整段全部删除", "全部 删除",
+        "删掉", "删了吧", "不要了", "全都不要了", "这段不要了", "全部给我删掉", "整段全部删除",
         // Questions, statements and negations
         "都删了？", "都删了吗", "全部删除？", "是不是都删了", "能不能全部删掉", "全部删除了。", "这些已经都删了", "“全部删除”", "全部删除，",
         "不要全都删掉", "别全删了", "先别删", "不，全部删除", "全部删除，算了", "全都删掉不好吗",
         // English
         "Delete all.", "clear all", "delete all, thanks", "delete all thanks", "delete it", "Remove this.", "delete the",
-        "Delete everything?", "can you delete everything", "don’t delete everything", "delete this paragraph",
+        "Delete everything?", "can you delete everything", "don’t delete everything", "delete the paragraph",
     ]
 
     func testVagueDeletionNeverChangesTheText() {

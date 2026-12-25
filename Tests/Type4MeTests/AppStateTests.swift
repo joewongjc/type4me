@@ -837,6 +837,7 @@ final class AppStateTests: XCTestCase {
             appState.showReviseError(ReviseFailure(rejection))
             XCTAssertEqual(appState.barPhase, .error)
             XCTAssertEqual(appState.feedbackMessage, message)
+            XCTAssertEqual(AppState.reviseErrorDuration(ReviseFailure(rejection)), .seconds(3))
         }
     }
 
