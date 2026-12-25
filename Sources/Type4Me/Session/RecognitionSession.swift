@@ -1150,6 +1150,9 @@ actor RecognitionSession {
     /// The next recording was requested while this cancelled one is still being
     /// finished, so it settles for the text there is.
     private var finishesCancelledEarly = false
+    /// The recording is being recognized again and there is no text from before.
+    /// The limit after Escape does not apply then: it would lose the recording.
+    private var isRetryingWithoutText = false
     /// Continuation resumed when a final (isFinal) transcript arrives during stop.
     private var finalTranscriptCont: CheckedContinuation<String?, Never>?
     /// Continuation resumed when first non-empty streaming text arrives (for short-recording wait).
@@ -1951,7 +1954,8 @@ actor RecognitionSession {
 
     /// A streaming provider has delivered most of the text by now, so a cancelled
     /// recording makes do with that instead of holding up the next one. Batch
-    /// providers have no text before their upload is done and are not limited.
+    /// providers have no text before their upload is done and are not limited, and
+    /// neither is the retry of a recording that has no text yet.
     private func startCancelledWaitLimit() {
         guard cancelledWaitTask == nil, state == .recording || state == .finishing,
               ASRProviderRegistry.capabilities(for: activeProvider, config: currentConfig).isStreaming
@@ -1965,7 +1969,7 @@ actor RecognitionSession {
     }
 
     private func endCancelledWait(generation: UInt64) {
-        guard sessionGeneration == generation, state == .finishing else { return }
+        guard sessionGeneration == generation, state == .finishing, !isRetryingWithoutText else { return }
         DebugFileLogger.log("stop: cancelled, no longer waiting for text")
         stopWaitingForText()
     }
@@ -2006,6 +2010,7 @@ actor RecognitionSession {
         cancelledWaitTask = nil
         cancelledWaitExpired = false
         finishesCancelledEarly = false
+        isRetryingWithoutText = false
         lastSpokenText = ""
     }
 
@@ -2330,14 +2335,12 @@ actor RecognitionSession {
                 // Phase 1. endAudio runs alongside the wait: some clients only
                 // return from it once they have a result.
                 DebugFileLogger.log("stop: short recording (\(String(format: "%.1f", duration))s) with no streaming text, sending endAudio and waiting for text")
-                let endAudioFailed = OSAllocatedUnfairLock(initialState: false)
+                let endAudioSent = OSAllocatedUnfairLock<Bool?>(initialState: nil)
                 let endAudioTask = asrClient.map { client in
                     Task {
                         let sent = await withTimeout(.seconds(3), endsWithCancelledWait: true) { try await client.endAudio() }
-                        if !sent {
-                            endAudioFailed.withLock { $0 = true }
-                            resumeFirstStreamingText(false)
-                        }
+                        endAudioSent.withLock { $0 = sent }
+                        if !sent { resumeFirstStreamingText(false) }
                     }
                 }
                 let gotText = await awaitFirstStreamingText(timeout: .milliseconds(tuning.shortRecordingFirstTextWaitMs))
@@ -2348,9 +2351,14 @@ actor RecognitionSession {
                     return
                 }
                 // A broken connection says nothing about silence: leave that to
-                // the batch fallback instead of dropping the recording.
+                // the batch fallback instead of dropping the recording. After Escape
+                // the wait can end while the end packet is still on its way.
+                let endAudioFailed = switch endAudioSent.withLock({ $0 }) {
+                case let sent?: !sent
+                case nil: completionIntent == .cancelled
+                }
                 shortRecordingConnectionFailed = !gotText
-                    && (endAudioFailed.withLock { $0 } || lastStreamingError != nil || uploadFailureFlag?.failed == true)
+                    && (endAudioFailed || lastStreamingError != nil || uploadFailureFlag?.failed == true)
 
                 // Text that the provider has cleared since is still kept below.
                 let keepsEarlierText = finishesCancelledEarly && !lastSpokenText.isEmpty
@@ -2437,6 +2445,7 @@ actor RecognitionSession {
         // For streaming providers we wait for the precise isFinal signal rather than
         // draining the entire event stream, so we can fire LLM sooner.
         var asrTeardownClean = !shortRecordingConnectionFailed
+        var endAudioFailed = shortRecordingConnectionFailed
         if let client = asrClient {
             // Batch clients upload the whole recording here; their HTTP timeout is 120s.
             let endAudioTimeout: Duration = providerIsStreaming
@@ -2448,6 +2457,7 @@ actor RecognitionSession {
             if !endAudioOK {
                 DebugFileLogger.log("endAudio timeout or failed")
                 asrTeardownClean = false
+                endAudioFailed = true
             }
 
             // The wait ends as soon as the final arrives, so a long limit costs
@@ -2534,7 +2544,9 @@ actor RecognitionSession {
 
         // Preserve recovery for interrupted uploads, explicit errors and missing
         // results. A cancelled stream is the exception: whoever pressed Escape
-        // wants to move on, so the text received so far has to do.
+        // wants to move on, so the text received so far has to do. Without any text
+        // the recording would be lost, so it is recognized again unless the server
+        // had all of it and found nothing.
         // Audio dropped when the upload window closed never reached the server, so
         // even a final transcript is missing its tail (issue #428).
         let uploadFailed = uploadFailureFlag?.failed == true || !audioUploadDrained || neverConnected
@@ -2544,7 +2556,9 @@ actor RecognitionSession {
             asrTeardownClean: asrTeardownClean && !lastResponseMissing,
             streamingError: lastStreamingError
         )
+        let mayHaveMissedSpeech = uploadFailed || endAudioFailed || lastStreamingError != nil || lastResponseMissing
         let skipsCancelledRetry = completionIntent == .cancelled && providerIsStreaming
+            && (!lastSpokenText.isEmpty || !mayHaveMissedSpeech)
         let needsBatchFallback = streamingFailed
             && (uploadFailed || lastStreamingError != nil || lastResponseMissing || !hasUsableStreamingResult)
             && !skipsCancelledRetry
@@ -2564,6 +2578,10 @@ actor RecognitionSession {
             #endif
             if !fullAudio.isEmpty, let config = currentConfig {
                 onASREvent?(.processingResult(text: partialText.isEmpty ? L("重新识别中...", "Retrying recognition...") : partialText))
+                if providerIsStreaming, lastSpokenText.isEmpty {
+                    isRetryingWithoutText = true
+                    cancelledWaitExpired = false
+                }
                 let batchText = await attemptBatchFallback(
                     audio: fullAudio, config: config, options: currentRequestOptions, provider: activeProvider
                 )
@@ -2571,6 +2589,7 @@ actor RecognitionSession {
                     DebugFileLogger.log("stopRecording: zombie after batch fallback, bailing")
                     return
                 }
+                isRetryingWithoutText = false
                 if let batchText {
                     currentTranscript = RecognitionTranscript(
                         confirmedSegments: [batchText],
@@ -4676,7 +4695,7 @@ actor RecognitionSession {
     }
 
     /// Waits up to 90 s, even if the retry is stuck in a call that ignores
-    /// cancellation, or until the limit after Escape.
+    /// cancellation, or until the limit after Escape if there is text already.
     private func retryResult(of task: Task<String?, Never>) async -> String? {
         let result = OSAllocatedUnfairLock<String?>(initialState: nil)
         let finished = await withTimeout(.seconds(90), endsWithCancelledWait: true) {
