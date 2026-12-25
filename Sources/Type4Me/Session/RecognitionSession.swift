@@ -290,14 +290,18 @@ actor RecognitionSession {
 
     init(
         audioEngine: any AudioCapturing = AudioCaptureEngine(),
+        injectionEngine: TextInjectionEngine = TextInjectionEngine(),
+        historyStore: HistoryStore = .shared,
         intelliSenseSettingsLoader: (@Sendable () async -> IntelliSenseSettings)? = nil
     ) {
         self.audioEngine = audioEngine
+        self.injectionEngine = injectionEngine
+        self.historyStore = historyStore
         self.intelliSenseSettingsLoader = intelliSenseSettingsLoader ?? { await IntelliSenseSettingsStore.shared.load() }
     }
 
-    private let injectionEngine = TextInjectionEngine()
-    let historyStore = HistoryStore.shared
+    private let injectionEngine: TextInjectionEngine
+    let historyStore: HistoryStore
     private var asrClient: (any SpeechRecognizer)?
     private var llmClientCache = LLMClientCache()
     private(set) var recordingPurpose: RecordingPurpose = .input(.direct)
@@ -548,6 +552,7 @@ actor RecognitionSession {
         audioSender: Task<Void, Never>? = nil,
         connected: Bool = true,
         recordedFor: TimeInterval = 10,
+        capturesOutput: Bool = true,
         batchFallback: @escaping @Sendable () async -> String?
     ) async {
         sessionGeneration &+= 1
@@ -570,7 +575,7 @@ actor RecognitionSession {
         audioChunkSenderTask = audioSender
         recordedAudioForTesting = Data(repeating: 0, count: 320_000)
         batchFallbackForTesting = batchFallback
-        capturesTextOutputForTesting = true
+        capturesTextOutputForTesting = capturesOutput
         capturedTextOutputForTesting = nil
         guard connected else { return }
         let events = await client.events
@@ -1055,6 +1060,11 @@ actor RecognitionSession {
     private var cancelledWaitExpired = false
     /// Ends the waits of the stop flow that are running when the limit is reached.
     private var cancelledWaitAborts: [UUID: @Sendable () -> Void] = [:]
+    /// The next recording was requested while this cancelled one is still being
+    /// finished, so it settles for the text there is.
+    private var finishesCancelledEarly = false
+    /// Ends the waits for the AI that are running at that moment.
+    private var llmWaitAborts: [UUID: @Sendable () -> Void] = [:]
     /// Continuation resumed when a final (isFinal) transcript arrives during stop.
     private var finalTranscriptCont: CheckedContinuation<String?, Never>?
     /// Continuation resumed when first non-empty streaming text arrives (for short-recording wait).
@@ -1865,10 +1875,34 @@ actor RecognitionSession {
         cancelledWaitAborts.values.forEach { $0() }
     }
 
+    /// The next recording was requested. A dictation cancelled before is not worth
+    /// waiting for: what a streaming provider has recognized so far is kept, and
+    /// the AI is skipped. A recording without any text yet waits as before, because
+    /// it would be lost: always so with a batch provider until its upload is done.
+    func finishCancelledRecordingEarly() {
+        guard usesClipboardOutputPolicy, completionIntent == .cancelled, !finishesCancelledEarly,
+              state == .recording || state == .finishing || state == .postProcessing
+        else { return }
+        DebugFileLogger.log("stop: cancelled, next recording requested in state=\(state)")
+        finishesCancelledEarly = true
+        llmWaitAborts.values.forEach { $0() }
+        settleForTextSoFar()
+    }
+
+    private func settleForTextSoFar() {
+        guard finishesCancelledEarly, !cancelledWaitExpired, !lastSpokenText.isEmpty,
+              state == .recording || state == .finishing,
+              ASRProviderRegistry.capabilities(for: activeProvider, config: currentConfig).isStreaming
+        else { return }
+        DebugFileLogger.log("stop: cancelled, settling for the text so far")
+        stopWaitingForText()
+    }
+
     private func resetCancelledWait() {
         cancelledWaitTask?.cancel()
         cancelledWaitTask = nil
         cancelledWaitExpired = false
+        finishesCancelledEarly = false
         lastSpokenText = ""
     }
 
@@ -2215,7 +2249,9 @@ actor RecognitionSession {
                 shortRecordingConnectionFailed = !gotText
                     && (endAudioFailed.withLock { $0 } || lastStreamingError != nil || uploadFailureFlag?.failed == true)
 
-                if !gotText && !shortRecordingConnectionFailed {
+                // Text that the provider has cleared since is still kept below.
+                let keepsEarlierText = finishesCancelledEarly && !lastSpokenText.isEmpty
+                if !gotText && !shortRecordingConnectionFailed && !keepsEarlierText {
                     // The server found no text, or stayed silent — likely not real speech, fast exit
                     DebugFileLogger.log("stop: no text for short recording (streamCompleted=\(asrStreamCompleted)), fast exit +\(ContinuousClock.now - stopT0)")
                     if let client = asrClient {
@@ -2445,7 +2481,7 @@ actor RecognitionSession {
             historyASRDurationSeconds = max(0, Date().timeIntervalSince(asrFinishingStartedAt))
         }
         // Also after a retry: Escape can have ended it.
-        if streamingFailed, completionIntent == .cancelled, providerIsStreaming,
+        if streamingFailed || finishesCancelledEarly, completionIntent == .cancelled, providerIsStreaming,
            currentTranscript.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             // Whitespace-only provider updates must use the empty-result cleanup
             // too, without sending blank text to the LLM, clipboard or history.
@@ -2476,7 +2512,7 @@ actor RecognitionSession {
         // The final transcript is available after teardown and any batch fallback.
         let canFireLLMAtStop = providerIsStreaming && !refreshesIntelliSenseAtProcessing
         var finalLLMTask: Task<TimedLLMResult, Never>?
-        if needsLLM && canFireLLMAtStop {
+        if needsLLM && canFireLLMAtStop && !finishesCancelledEarly {
             var finalASRText = effectiveText
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             finalASRText = SnippetStorage.applyEffective(to: finalASRText, bundleId: targetBundleId)
@@ -2625,24 +2661,7 @@ actor RecognitionSession {
                 state = .postProcessing
                 DebugFileLogger.log("stop: awaiting final LLM result +\(ContinuousClock.now - stopT0)")
 
-                // Timeout: don't wait more than 15s for LLM
-                let finalOutcome: TimedLLMResult = await withCheckedContinuation { continuation in
-                    let finished = OSAllocatedUnfairLock(initialState: false)
-                    Task {
-                        let result = await finalTask.value
-                        if finished.withLock({ let old = $0; $0 = true; return !old }) {
-                            continuation.resume(returning: result)
-                        }
-                    }
-                    Task {
-                        try? await Task.sleep(for: .seconds(15))
-                        if finished.withLock({ let old = $0; $0 = true; return !old }) {
-                            finalTask.cancel()
-                            DebugFileLogger.log("stop: final LLM timeout after 15s, falling back to raw text")
-                            continuation.resume(returning: TimedLLMResult(text: nil, durationSeconds: 15))
-                        }
-                    }
-                }
+                let finalOutcome = await llmResult(of: finalTask, name: "stop: final LLM")
                 guard sessionGeneration == myGeneration else { return }
                 historyLLMDurationSeconds = finalOutcome.durationSeconds
                 let finalResult = finalOutcome.text
@@ -2740,47 +2759,31 @@ actor RecognitionSession {
                     let skipsCancelledRequest = cancellationSkipsLLM
 
                     let requestStartedAt = Date()
-                    let llmOutcome: TimedLLMResult = await withCheckedContinuation { continuation in
-                        let finished = OSAllocatedUnfairLock(initialState: false)
-                        let llmTask = Task {
-                            if skipsCancelledRequest { return TimedLLMResult(text: nil, durationSeconds: 0) }
-                            do {
-                                let result = try await client.process(
-                                    text: textForLLM,
-                                    prompt: prompt,
-                                    config: llmConfig,
-                                    inputBoundary: inputBoundary,
-                                    invocationContext: self.currentMode.id == ProcessingMode.macActionId
-                                        ? LLMInvocationContext(featureSource: .macAction, modeName: self.currentMode.name)
-                                        : .dictation(modeName: self.currentMode.name)
-                                )
-                                return TimedLLMResult(
-                                    text: result.isEmpty ? nil : result,
-                                    durationSeconds: max(0, Date().timeIntervalSince(requestStartedAt))
-                                )
-                            } catch {
-                                DebugFileLogger.log("stop: sync LLM FAILED: \(error)")
-                                return TimedLLMResult(
-                                    text: nil,
-                                    durationSeconds: max(0, Date().timeIntervalSince(requestStartedAt))
-                                )
-                            }
-                        }
-                        Task {
-                            let result = await llmTask.value
-                            if finished.withLock({ let old = $0; $0 = true; return !old }) {
-                                continuation.resume(returning: result)
-                            }
-                        }
-                        Task {
-                            try? await Task.sleep(for: .seconds(15))
-                            if finished.withLock({ let old = $0; $0 = true; return !old }) {
-                                llmTask.cancel()
-                                DebugFileLogger.log("stop: sync LLM timeout after 15s, falling back to raw text")
-                                continuation.resume(returning: TimedLLMResult(text: nil, durationSeconds: 15))
-                            }
+                    let llmTask = Task {
+                        if skipsCancelledRequest { return TimedLLMResult(text: nil, durationSeconds: 0) }
+                        do {
+                            let result = try await client.process(
+                                text: textForLLM,
+                                prompt: prompt,
+                                config: llmConfig,
+                                inputBoundary: inputBoundary,
+                                invocationContext: self.currentMode.id == ProcessingMode.macActionId
+                                    ? LLMInvocationContext(featureSource: .macAction, modeName: self.currentMode.name)
+                                    : .dictation(modeName: self.currentMode.name)
+                            )
+                            return TimedLLMResult(
+                                text: result.isEmpty ? nil : result,
+                                durationSeconds: max(0, Date().timeIntervalSince(requestStartedAt))
+                            )
+                        } catch {
+                            DebugFileLogger.log("stop: sync LLM FAILED: \(error)")
+                            return TimedLLMResult(
+                                text: nil,
+                                durationSeconds: max(0, Date().timeIntervalSince(requestStartedAt))
+                            )
                         }
                     }
+                    let llmOutcome = await llmResult(of: llmTask, name: "stop: sync LLM")
                     guard sessionGeneration == myGeneration else { return }
                     historyLLMDurationSeconds = llmOutcome.durationSeconds
                     let llmResult = llmOutcome.text
@@ -3522,6 +3525,7 @@ actor RecognitionSession {
                 finalTranscriptTimeoutTask = nil
                 cont.resume(returning: transcript.displayText)
             }
+            settleForTextSoFar()
             logger.info("Transcript updated: \(transcript.displayText)")
 
         case .error(let error):
@@ -3717,7 +3721,7 @@ actor RecognitionSession {
         // (especially the tail audio from flushRemaining). Since it's detached,
         // this wait does NOT block the actor.
         guard let senderTask = audioChunkSenderTask else { return true }
-        let drained = await withTimeout(timeout) {
+        let drained = await withTimeout(timeout, endsWithCancelledWait: true) {
             await senderTask.value
         }
         if !drained {
@@ -3760,7 +3764,7 @@ actor RecognitionSession {
     private var cancellationSkipsLLM: Bool {
         usesClipboardOutputPolicy
             && completionIntent == .cancelled
-            && !clipboardOutputPolicy.processesCancelledResult
+            && (finishesCancelledEarly || !clipboardOutputPolicy.processesCancelledResult)
     }
 
 
@@ -4085,48 +4089,65 @@ actor RecognitionSession {
         runtime: ResolvedLLMRuntime
     ) async -> TimedLLMResult {
         let requestStartedAt = Date()
+        let retryTask = Task {
+            do {
+                let result = try await runtime.client.process(
+                    text: text,
+                    prompt: prompt,
+                    config: runtime.config,
+                    inputBoundary: .inline,
+                    invocationContext: .dictation(modeName: self.currentMode.name)
+                )
+                DebugFileLogger.log(
+                    "translation retry response chars=\(result.count) model=\(runtime.config.model)"
+                )
+                return TimedLLMResult(
+                    text: result,
+                    durationSeconds: max(0, Date().timeIntervalSince(requestStartedAt))
+                )
+            } catch {
+                DebugFileLogger.log("translation retry failed error=\(error)")
+                return TimedLLMResult(
+                    text: nil,
+                    durationSeconds: max(0, Date().timeIntervalSince(requestStartedAt))
+                )
+            }
+        }
+        return await llmResult(of: retryTask, name: "translation retry")
+    }
+
+    /// Waits up to 15 s for the AI. A cancelled recording that has to finish early
+    /// does not wait: it continues with the raw text.
+    private func llmResult(
+        of task: Task<TimedLLMResult, Never>, name: String
+    ) async -> TimedLLMResult {
+        let startedAt = Date()
+        if finishesCancelledEarly {
+            task.cancel()
+            return TimedLLMResult(text: nil, durationSeconds: 0)
+        }
+        let id = UUID()
+        defer { llmWaitAborts[id] = nil }
         return await withCheckedContinuation { continuation in
             let finished = OSAllocatedUnfairLock(initialState: false)
-            let retryTask = Task {
-                do {
-                    let result = try await runtime.client.process(
-                        text: text,
-                        prompt: prompt,
-                        config: runtime.config,
-                        inputBoundary: .inline,
-                        invocationContext: .dictation(modeName: self.currentMode.name)
-                    )
-                    DebugFileLogger.log(
-                        "translation retry response chars=\(result.count) model=\(runtime.config.model)"
-                    )
-                    return TimedLLMResult(
-                        text: result,
-                        durationSeconds: max(0, Date().timeIntervalSince(requestStartedAt))
-                    )
-                } catch {
-                    DebugFileLogger.log("translation retry failed error=\(error)")
-                    return TimedLLMResult(
-                        text: nil,
-                        durationSeconds: max(0, Date().timeIntervalSince(requestStartedAt))
-                    )
-                }
+            let giveUp: @Sendable (String) -> Void = { reason in
+                guard finished.withLock({ let old = $0; $0 = true; return !old }) else { return }
+                task.cancel()
+                DebugFileLogger.log("\(name) \(reason), falling back to raw text")
+                continuation.resume(returning: TimedLLMResult(
+                    text: nil, durationSeconds: max(0, Date().timeIntervalSince(startedAt))
+                ))
             }
+            llmWaitAborts[id] = { giveUp("no longer awaited") }
             Task {
-                let result = await retryTask.value
+                let result = await task.value
                 if finished.withLock({ let old = $0; $0 = true; return !old }) {
                     continuation.resume(returning: result)
                 }
             }
             Task {
                 try? await Task.sleep(for: .seconds(15))
-                if finished.withLock({ let old = $0; $0 = true; return !old }) {
-                    retryTask.cancel()
-                    DebugFileLogger.log("translation retry timeout after 15s")
-                    continuation.resume(returning: TimedLLMResult(
-                        text: nil,
-                        durationSeconds: 15
-                    ))
-                }
+                giveUp("timeout after 15s")
             }
         }
     }

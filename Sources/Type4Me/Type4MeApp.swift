@@ -828,6 +828,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Keep the existing session as the only recording owner and wait
             // for its previous teardown before starting a new capture.
             let awaitIdleT0 = ContinuousClock.now
+            await self.session.finishCancelledRecordingEarly()
             let ready = await self.session.awaitIdle()
             let awaitIdleDuration = ContinuousClock.now - awaitIdleT0
             if !ready {
