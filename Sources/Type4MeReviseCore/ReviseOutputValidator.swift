@@ -143,6 +143,17 @@ public enum ReviseOutputValidator {
             }
         }
 
+        // The user asked for exactly this result, so the checks below that compare
+        // the candidate with the target (language, scope, protected facts) do not
+        // apply: a complete deletion always loses the script and every fact. A blank
+        // result for any other instruction still goes through all of them.
+        let isAuthorizedWholeDeletion = trimmedCandidate.isEmpty
+            && instructionAnalysis.isWholeTargetDeletion
+        if isAuthorizedWholeDeletion {
+            // Whitespace from the model must not be left behind in place of the text.
+            candidate = ""
+        }
+
         // 5. Single line constraint
         if request.controlKind == .singleLine {
             if candidate.contains("\n") || candidate.contains("\r") {
@@ -201,7 +212,9 @@ public enum ReviseOutputValidator {
         }
 
         // 9. Language change check
-        if !instructionAnalysis.allowsLanguageChange && response.intent != .translate {
+        if !isAuthorizedWholeDeletion
+            && !instructionAnalysis.allowsLanguageChange
+            && response.intent != .translate {
             if didChangePrimaryScript(target: request.targetText, candidate: candidate) {
                 return rejectResult(
                     request: request,
@@ -213,9 +226,11 @@ public enum ReviseOutputValidator {
             }
         }
 
-        // 10. Model scope resolution. A deterministic local range takes
-        // precedence, so model scope is advisory in that case.
-        let scopeResolution = ReviseScopeResolver.resolve(scope: response.scope, targetText: request.targetText)
+        // 10. Model scope resolution. A deterministic local range or an explicit
+        // whole deletion takes precedence, so model scope is advisory in that case.
+        let scopeResolution = isAuthorizedWholeDeletion
+            ? .whole
+            : ReviseScopeResolver.resolve(scope: response.scope, targetText: request.targetText)
         if localAuthRanges == nil {
             if case .ambiguous(let failure) = scopeResolution {
                 let rejection: ReviseRejection
@@ -294,14 +309,16 @@ public enum ReviseOutputValidator {
         }
 
         // 12. Protected facts validation
-        let factsResult = ReviseProtectedFactAnalyzer.validateFacts(
-            target: request.targetText,
-            candidate: candidate,
-            instruction: request.instruction,
-            analysis: instructionAnalysis,
-            scopeResolution: scopeResolution,
-            authorizedRanges: localAuthRanges
-        )
+        let factsResult: Result<Void, ReviseRejection> = isAuthorizedWholeDeletion
+            ? .success(())
+            : ReviseProtectedFactAnalyzer.validateFacts(
+                target: request.targetText,
+                candidate: candidate,
+                instruction: request.instruction,
+                analysis: instructionAnalysis,
+                scopeResolution: scopeResolution,
+                authorizedRanges: localAuthRanges
+            )
         if case .failure(let rejection) = factsResult {
             return rejectResult(
                 request: request,

@@ -741,4 +741,147 @@ final class ReviseCoreTests: XCTestCase {
         XCTAssertEqual(res.candidateText, "明天下午 2 点开会，讨论这个项目的进度")
         XCTAssertTrue(warnings.contains(.modelOutputIgnoredForLocalReplacement))
     }
+
+    // MARK: - Whole Deletion
+
+    private func validateDeletion(
+        target: String,
+        instruction: String,
+        result: String = "",
+        intent: ReviseIntent = .delete,
+        scope: ReviseScopeDescriptor = ReviseScopeDescriptor(kind: .whole)
+    ) -> ReviseProcessingResult {
+        ReviseOutputValidator.validate(
+            request: ReviseRequest(
+                targetText: target,
+                instruction: instruction,
+                controlKind: .multiLine,
+                sourceLanguage: ReviseLanguageProfile.detect(in: target),
+                sourceModeKind: .direct
+            ),
+            response: ReviseModelResponse(
+                intent: intent,
+                scope: scope,
+                ambiguous: false,
+                externalActionRequested: false,
+                result: result
+            ),
+            candidateTransform: { TextOutputFormatter.format($0) }
+        )
+    }
+
+    private func assertDeleted(
+        _ result: ReviseProcessingResult,
+        _ message: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        guard case .accept = result.decision else {
+            XCTFail("\(message): expected accept, got \(result.decision)", file: file, line: line)
+            return
+        }
+        XCTAssertEqual(result.candidateText, "", message, file: file, line: line)
+    }
+
+    func testWholeDeletionIsAcceptedForFourOrMoreHanCharacters() {
+        for instruction in [
+            "整段删除", "整段删除。", "全都删掉", "全部清除", "都删了", "全部都删了吧",
+            "请把这段话全都删掉。", "这些都删了", "Delete all.", "clear all", "please delete everything",
+        ] {
+            for target in ["我想吃香蕉。", "我想香蕉", "今天开会，明天出差，后天再回公司。"] {
+                assertDeleted(
+                    validateDeletion(target: target, instruction: instruction),
+                    "\(instruction) / \(target)"
+                )
+            }
+        }
+    }
+
+    func testWholeDeletionIsAcceptedForTextWithFactsAndNegations() {
+        for target in [
+            "明天下午3点开会，预算 500 元。",
+            "出门的时候不要忘了带伞。",
+            "这家店的面特别好吃。",
+        ] {
+            assertDeleted(validateDeletion(target: target, instruction: "整段删除。"), target)
+        }
+    }
+
+    func testWholeDeletionDoesNotDependOnModelScopeOrLeaveWhitespace() {
+        for scope in [
+            ReviseScopeDescriptor(kind: .semantic),
+            ReviseScopeDescriptor(kind: .paragraph, ordinal: 1),
+            ReviseScopeDescriptor(kind: .literal, selector: "整段"),
+        ] {
+            assertDeleted(
+                validateDeletion(target: "明天下午3点开会。", instruction: "整段删除", result: " \n", scope: scope),
+                "\(scope.kind)"
+            )
+        }
+    }
+
+    func testWholeDeletionKeepsWorkingForThreeHanCharacters() {
+        for instruction in ["整段删除", "全都删掉"] {
+            assertDeleted(validateDeletion(target: "吃香蕉", instruction: instruction), instruction)
+        }
+    }
+
+    func testBlankResultIsRejectedWhenInstructionIsNotADeletion() {
+        for instruction in ["更简洁一点", "翻译成英文", "删掉最后一句", "删掉这句话"] {
+            for target in ["我想吃香蕉。", "吃香蕉"] {
+                for blank in ["", " \n"] {
+                    let result = validateDeletion(
+                        target: target, instruction: instruction, result: blank, intent: .rewrite
+                    )
+                    XCTAssertEqual(
+                        result.decision, .reject(.disallowedEmptyOutput), "\(instruction) / \(target)"
+                    )
+                }
+            }
+        }
+    }
+
+    func testBlankResultIsRejectedWhenOnlyPartOfTheTextWasToBeDeleted() {
+        for instruction in [
+            "把逗号都删了", "把第一句都删了", "不要都删了", "别全都删掉", "都删了？",
+            "整段删除然后写今天请假", "delete all commas", "don't delete everything",
+        ] {
+            XCTAssertFalse(
+                ReviseInstructionAnalyzer.analyze(instruction).isWholeTargetDeletion, instruction
+            )
+            let result = validateDeletion(target: "今天开会，明天出差。", instruction: instruction)
+            guard case .reject = result.decision else {
+                XCTFail("\(instruction): expected reject, got \(result.decision)")
+                continue
+            }
+        }
+    }
+
+    func testEmptyModelResponseIsRejectedEvenForWholeDeletion() {
+        let result = ReviseOutputValidator.validate(
+            request: ReviseRequest(
+                targetText: "我想吃香蕉。",
+                instruction: "整段删除",
+                controlKind: .multiLine,
+                sourceLanguage: ReviseLanguageProfile.detect(in: "我想吃香蕉。"),
+                sourceModeKind: .direct
+            ),
+            rawModelResponse: ""
+        )
+        XCTAssertEqual(result.decision, .reject(.emptyOutput))
+    }
+
+    func testLanguageChangeIsStillRejected() {
+        for instruction in ["更简洁一点", "整段删除"] {
+            let result = validateDeletion(
+                target: "我今天想吃香蕉和苹果。",
+                instruction: instruction,
+                result: "I want to eat bananas and apples today.",
+                intent: .rewrite
+            )
+            XCTAssertEqual(
+                result.decision, .reject(.languageChangedWithoutAuthorization), instruction
+            )
+        }
+    }
 }

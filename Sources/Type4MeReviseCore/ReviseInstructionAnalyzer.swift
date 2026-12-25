@@ -5,7 +5,12 @@ public struct ReviseInstructionAnalysis: Equatable, Sendable {
     public let requiresMinimalChange: Bool
     public let allowsWholeRewrite: Bool
     public let allowsLanguageChange: Bool
+    /// The instruction mentions deleting everything somewhere, possibly about
+    /// only part of the text ("把逗号都删了").
     public let allowsEmptyResult: Bool
+    /// The instruction says nothing except to delete the whole target
+    /// ("整段删除", "请把这段话全都删掉"). Always implies `allowsEmptyResult`.
+    public let isWholeTargetDeletion: Bool
     public let explicitOldLiterals: [String]
     public let explicitNewLiterals: [String]
     public let replacementAuthorization: ReviseReplacementAuthorization?
@@ -19,6 +24,7 @@ public struct ReviseInstructionAnalysis: Equatable, Sendable {
         allowsWholeRewrite: Bool,
         allowsLanguageChange: Bool,
         allowsEmptyResult: Bool,
+        isWholeTargetDeletion: Bool = false,
         explicitOldLiterals: [String],
         explicitNewLiterals: [String],
         replacementAuthorization: ReviseReplacementAuthorization? = nil,
@@ -31,6 +37,7 @@ public struct ReviseInstructionAnalysis: Equatable, Sendable {
         self.allowsWholeRewrite = allowsWholeRewrite
         self.allowsLanguageChange = allowsLanguageChange
         self.allowsEmptyResult = allowsEmptyResult
+        self.isWholeTargetDeletion = isWholeTargetDeletion
         self.explicitOldLiterals = explicitOldLiterals
         self.explicitNewLiterals = explicitNewLiterals
         self.replacementAuthorization = replacementAuthorization
@@ -103,6 +110,8 @@ public enum ReviseInstructionAnalyzer {
         let allowsEmptyResult = entireDeletePatterns.contains { pattern in
             trimmed.range(of: pattern, options: .regularExpression) != nil
         }
+
+        let isWholeTargetDeletion = allowsEmptyResult && isWholeDeletionCommand(trimmed)
 
         // 1. Precise explicit replace patterns: "把 X 改成/换成/改为 Y", "不是 X 是 Y", "X 拼成 Y"
         let replaceRegexPatterns = [
@@ -239,6 +248,7 @@ public enum ReviseInstructionAnalyzer {
             allowsWholeRewrite: allowsWholeRewrite,
             allowsLanguageChange: allowsLanguageChange,
             allowsEmptyResult: allowsEmptyResult,
+            isWholeTargetDeletion: isWholeTargetDeletion,
             explicitOldLiterals: explicitOldLiterals,
             explicitNewLiterals: explicitNewLiterals,
             replacementAuthorization: replacementAuthorization,
@@ -246,6 +256,20 @@ public enum ReviseInstructionAnalyzer {
             ordinalReferences: ordinals,
             hasExternalActionTail: hasExternalActionTail
         )
+    }
+
+    /// Matches the complete instruction, so a phrase such as "都删了" inside
+    /// "把逗号都删了" or "不要都删了" does not count as deleting the whole target.
+    /// A question mark is deliberately not stripped: "都删了？" is not a command.
+    private static func isWholeDeletionCommand(_ instruction: String) -> Bool {
+        let command = instruction.trimmingCharacters(
+            in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "。，、,.!！…"))
+        )
+        let patterns = [
+            #"^(?:请|麻烦你?|帮我|给我|直接)*(?:(?:把|将)?[这那]一?[段些](?:话|文字|内容)?)?(?:全都删掉|整段删除|全部清除|(?:整段|全部|全)?都删了)(?:吧)?$"#,
+            #"(?i)^(?:please\s+)?(?:(?:delete|clear)\s+all(?:\s+of\s+(?:it|this|that)|\s+(?:the\s+)?text)?|delete\s+everything)(?:\s+please)?$"#,
+        ]
+        return patterns.contains { command.range(of: $0, options: .regularExpression) != nil }
     }
 
     /// Streaming ASR commonly appends sentence punctuation to a short command,
