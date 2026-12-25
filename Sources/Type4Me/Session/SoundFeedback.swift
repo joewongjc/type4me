@@ -427,7 +427,8 @@ enum SoundFeedback {
             }
             guard let activePlayer = player else {
                 NSLog("[SoundFeedback] %@ no player, no fallback", label)
-                NSSound.beep()
+                // Tests never warm up the players, so every sound would end here.
+                if !AppDataLocation.isRunningTests { NSSound.beep() }
                 return
             }
             // If another sound is currently playing, allow it to finish gracefully
