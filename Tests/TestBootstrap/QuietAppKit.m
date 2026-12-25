@@ -1,6 +1,6 @@
 #import "TestBootstrap.h"
+#import "Replace.h"
 #import <AppKit/AppKit.h>
-#import <objc/runtime.h>
 
 // The suite runs on a Mac someone is using. Tests exercise the real window
 // controllers, so the windows are kept off screen here, below all of them,
@@ -13,8 +13,7 @@ static void set_visible(NSWindow *window, BOOL visible) {
     objc_setAssociatedObject(window, &visibleKey, visible ? @YES : nil, OBJC_ASSOCIATION_RETAIN);
 }
 
-/// Replaces a method the class has or inherits and returns the original.
-static IMP replace(Class cls, SEL selector, id block) {
+IMP replace(Class cls, SEL selector, id block) {
     Method method = class_getInstanceMethod(cls, selector);
     if (method == NULL) {
         fprintf(stderr, "Refusing to run tests: %s has no %s to intercept\n",

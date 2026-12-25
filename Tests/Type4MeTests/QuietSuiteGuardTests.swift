@@ -67,6 +67,32 @@ final class QuietSuiteGuardTests: XCTestCase {
         XCTAssertTrue(NSPasteboard.general === NSPasteboard.general)
     }
 
+    /// Several checkouts are often tested at once on one Mac, and the shared
+    /// settings of `xctest` once held those of an installed app.
+    func testSettingsAndDataArePrivateToTheTestProcess() throws {
+        let key = "quietSuiteGuard.\(UUID())"
+        UserDefaults.standard.set("test", forKey: key)
+        defer { UserDefaults.standard.removeObject(forKey: key) }
+        XCTAssertEqual(UserDefaults.standard.string(forKey: key), "test")
+        XCTAssertNil(CFPreferencesCopyAppValue(key as CFString, kCFPreferencesCurrentApplication))
+
+        let suite = try XCTUnwrap(UserDefaults(suiteName: key))
+        suite.set("test", forKey: key)
+        XCTAssertEqual(suite.persistentDomain(forName: key)?[key] as? String, "test")
+        XCTAssertNil(CFPreferencesCopyAppValue(key as CFString, key as CFString))
+        suite.removePersistentDomain(forName: key)
+        XCTAssertNil(suite.object(forKey: key))
+        // Not XCTAssertNil, which would print the user's settings.
+        let appSettings = UserDefaults(suiteName: "com.type4me.app")?.persistentDomain(forName: "com.type4me.app")
+        XCTAssertTrue(appSettings == nil, "Tests can read the installed app's settings")
+
+        let temporary = FileManager.default.temporaryDirectory.path
+        for directory in [AppDataLocation.profileDirectory, AppDataLocation.runtimeDirectory, DataBackupManager.backupRoot] {
+            XCTAssertTrue(directory.path.hasPrefix(temporary), directory.path)
+            XCTAssertTrue(directory.path.contains("Type4MeTests-\(getpid())-"), directory.path)
+        }
+    }
+
     func testOrderedInWindowsReportVisibleButStayOffScreen() {
         // Would be next to invisible if this ever regressed.
         let window = NSPanel(
