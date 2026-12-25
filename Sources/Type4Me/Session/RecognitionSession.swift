@@ -292,14 +292,19 @@ actor RecognitionSession {
         audioEngine: any AudioCapturing = AudioCaptureEngine(),
         injectionEngine: TextInjectionEngine = TextInjectionEngine(),
         historyStore: HistoryStore = .shared,
-        intelliSenseSettingsLoader: (@Sendable () async -> IntelliSenseSettings)? = nil
+        intelliSenseSettingsLoader: (@Sendable () async -> IntelliSenseSettings)? = nil,
+        capturePromptContext: @escaping PromptContextCapture = { await PromptContext.capture(requirements: $0) }
     ) {
         self.audioEngine = audioEngine
         self.injectionEngine = injectionEngine
         self.historyStore = historyStore
+        self.capturePromptContext = capturePromptContext
         self.intelliSenseSettingsLoader = intelliSenseSettingsLoader ?? { await IntelliSenseSettingsStore.shared.load() }
     }
 
+    typealias PromptContextCapture = @Sendable (PromptContext.CaptureRequirements) async -> PromptContext
+    /// Reading the selection can send Command+C to the frontmost app; tests replace it.
+    private let capturePromptContext: PromptContextCapture
     private let injectionEngine: TextInjectionEngine
     let historyStore: HistoryStore
     private var asrClient: (any SpeechRecognizer)?
@@ -905,7 +910,7 @@ actor RecognitionSession {
                 + "total=\(combinedRequirements.logDescription)"
         )
 
-        let task = Task.detached {
+        let task = Task.detached { [capturePromptContext] in
             let previousResult = await previousTask?.value
             let base: PromptContext
             if previousPending?.generation == generation, let previousResult {
@@ -915,7 +920,7 @@ actor RecognitionSession {
             }
 
             let captureStartedAt = ContinuousClock.now
-            let addition = await PromptContext.capture(requirements: missing)
+            let addition = await capturePromptContext(missing)
             DebugFileLogger.log(
                 "prompt context capture completed requirements=\(missing.logDescription) "
                     + "duration=\(ContinuousClock.now - captureStartedAt)"

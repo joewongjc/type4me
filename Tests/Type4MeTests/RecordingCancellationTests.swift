@@ -721,15 +721,13 @@ final class RecordingCancellationTests: XCTestCase {
             defer { for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: path + suffix) } }
             let history = HistoryStore(path: path)
             let typed = OSAllocatedUnfairLock(initialState: 0)
-            let session = RecognitionSession(
-                audioEngine: MockAudioCaptureEngine(),
+            let session = Self.isolatedSession(
                 injectionEngine: TextInjectionEngine(
                     pasteboard: pasteboard, frontmostApplication: { nil },
                     insertIntoOwnView: { _ in typed.withLock { $0 += 1 }; return true },
                     postKeyPair: { _, _ in typed.withLock { $0 += 1 }; return true }
                 ),
-                historyStore: history,
-                intelliSenseSettingsLoader: { IntelliSenseSettings() }
+                historyStore: history
             )
             try await self.prepareStop(
                 of: session, client: FinishingASRStub(), retryCount: OSAllocatedUnfairLock(initialState: 0),
@@ -887,9 +885,11 @@ final class RecordingCancellationTests: XCTestCase {
     /// which was then never recorded.
     @MainActor
     func testAskAnythingQuestionRecordsRightAfterACancelledRecording() async throws {
+        let selectionRead = expectation(description: "selection read by the stand-in")
         let session = try await makeSession(
             client: FinishingASRStub(), retryCount: OSAllocatedUnfairLock(initialState: 0), provider: .volcano,
-            policy: .cancelRawTranscript, audioEngine: MockAudioCaptureEngine()
+            policy: .cancelRawTranscript, audioEngine: MockAudioCaptureEngine(),
+            onSelectionRead: { selectionRead.fulfill() }
         )
         let database = FileManager.default.temporaryDirectory.appendingPathComponent("ask-\(UUID().uuidString).db")
         defer { try? FileManager.default.removeItem(at: database) }
@@ -923,6 +923,7 @@ final class RecordingCancellationTests: XCTestCase {
         ))
         await session.setInjectedASRClientForTesting(FinishingASRStub())
         await session.startRecording(mode: .selectionAsk, requestID: bar.app.recordingRequestID)
+        await fulfillment(of: [selectionRead], timeout: 2)
         try await Task.sleep(for: .milliseconds(100))
 
         XCTAssertEqual(bar.app.barPhase, .recording)
@@ -1378,7 +1379,7 @@ final class RecordingCancellationTests: XCTestCase {
     func testCommandsWorkAgainAfterEscape() async throws {
         for command in Command.allCases {
             let field = await useScriptedTextField("明天下午三点开会。")
-            let session = RecognitionSession(audioEngine: MockAudioCaptureEngine())
+            let session = Self.isolatedSession()
             let ai = CommandAIStub(reply: command.reply)
             await session.setInjectedLLMClientForTesting(ai)
             let bar = await BarStub()
@@ -1481,7 +1482,7 @@ final class RecordingCancellationTests: XCTestCase {
             _ = await useScriptedTextField("明天下午三点开会。")
             let engine = MockAudioCaptureEngine()
             if microphoneFails { engine.startError = AudioCaptureError.converterCreationFailed }
-            let session = RecognitionSession(audioEngine: engine)
+            let session = Self.isolatedSession(audioEngine: engine)
             let failed = expectation(description: "start failed")
             await session.setOnASREvent { event in
                 if case .error = event { failed.fulfill() }
@@ -1520,7 +1521,7 @@ final class RecordingCancellationTests: XCTestCase {
     /// Escape before the recording is ready cancels the start instead.
     func testCancellingTheStartOfAReviseReleasesIt() async throws {
         _ = await useScriptedTextField("明天下午三点开会。")
-        let session = RecognitionSession(audioEngine: MockAudioCaptureEngine())
+        let session = Self.isolatedSession()
         await session.setInjectedASRClientForTesting(FinishingASRStub())
         let prepared = try await ReviseCoordinator.shared.prepareForRecording().get()
         let starting = expectation(description: "starting")
@@ -1611,7 +1612,7 @@ final class RecordingCancellationTests: XCTestCase {
         for style in [ProcessingMode.HotkeyStyle.toggle, .hold] {
             for delay in [0, 22, 60] {
                 let message = "\(style) \(delay) ms"
-                let session = RecognitionSession(audioEngine: MockAudioCaptureEngine())
+                let session = Self.isolatedSession()
                 await session.setInjectedASRClientForTesting(FinishingASRStub())
                 let shortcut = ShortcutStub(session: session, style: style)
                 await shortcut.bar.follow(session)
@@ -1716,6 +1717,27 @@ final class RecordingCancellationTests: XCTestCase {
         RecognitionTranscript(confirmedSegments: [], partialText: text, authoritativeText: "", isFinal: false)
     }
 
+    /// Neither reads the selection of the frontmost app, which can send Command+C to
+    /// it, nor types into it or changes the user's clipboard.
+    private static func isolatedSession(
+        audioEngine: MockAudioCaptureEngine = MockAudioCaptureEngine(),
+        injectionEngine: TextInjectionEngine = unusedInjection,
+        historyStore: HistoryStore = .shared,
+        onSelectionRead: @escaping @Sendable () -> Void = {}
+    ) -> RecognitionSession {
+        RecognitionSession(
+            audioEngine: audioEngine, injectionEngine: injectionEngine, historyStore: historyStore,
+            intelliSenseSettingsLoader: { IntelliSenseSettings() },
+            capturePromptContext: { _ in onSelectionRead(); return .empty }
+        )
+    }
+
+    private static let unusedInjection = TextInjectionEngine(
+        pasteboard: NSPasteboard(name: .init("Type4MeTests.unused")), frontmostApplication: { nil },
+        insertIntoOwnView: { _ in XCTFail("must not type"); return true },
+        postKeyPair: { _, _ in XCTFail("must not send keys"); return true }
+    )
+
     private func makeSession(
         client: FinishingASRStub,
         retryCount: OSAllocatedUnfairLock<Int>,
@@ -1730,9 +1752,10 @@ final class RecordingCancellationTests: XCTestCase {
         onRetry: @escaping @Sendable () -> Void = {},
         audioEngine: MockAudioCaptureEngine? = nil,
         recordedFor: TimeInterval = 10,
-        ai: CommandAIStub? = nil
+        ai: CommandAIStub? = nil,
+        onSelectionRead: @escaping @Sendable () -> Void = {}
     ) async throws -> RecognitionSession {
-        let session = audioEngine.map { RecognitionSession(audioEngine: $0) } ?? RecognitionSession()
+        let session = Self.isolatedSession(audioEngine: audioEngine ?? MockAudioCaptureEngine(), onSelectionRead: onSelectionRead)
         try await prepareStop(
             of: session, client: client, retryCount: retryCount, provider: provider,
             recognitionMode: recognitionMode, policy: policy, uploadFailed: uploadFailed, audioSender: audioSender,
