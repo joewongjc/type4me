@@ -866,8 +866,39 @@ final class ReviseCoreTests: XCTestCase {
 
     func testBlankResultIsRejectedWhenDeletionIsNegatedAskedOrUnclear() {
         assertBlankResultsRejected(for: [
-            "不要都删了", "别全都删掉", "不要全部删除", "都删了？", "全部删掉吗", "don't delete everything",
+            "不要都删了", "别全都删掉", "不要全部删除", "全部删掉吗", "don't delete everything",
             "删掉这句话", "把这段删了", "把那些都删了", "删掉", "不要了",
+        ])
+    }
+
+    func testWholeDeletionIsAcceptedWithCourtesies() {
+        for instruction in [
+            "全都删掉，谢谢", "全都删掉，谢谢。", "请帮我全都删掉吧，谢谢你！", "麻烦你全部删除",
+            "麻烦，全部删掉，好吗？", "给我都删了", "都删了吧", "都删了啊", "都删了呀", "全部删除了",
+            "全都删掉，可以吗？", "嗯，全删了吧。", "把这些全都删掉，谢谢", "请把这段话全部删掉好吗",
+            "整段删除，麻烦你了", " 整段删除 ！",
+            "Please delete all.", "Delete everything, thanks!", "delete all, thank you", "Clear all please, thank you.",
+        ] {
+            for target in targetsOfEveryKind {
+                assertDeleted(
+                    validateDeletion(target: target, instruction: instruction), "\(instruction) / \(target)"
+                )
+            }
+        }
+    }
+
+    func testCourtesiesDoNotTurnOtherInstructionsIntoWholeDeletion() {
+        assertBlankResultsRejected(for: [
+            // References that may mean something else
+            "把刚才说的都删了", "把它们都删了", "请把它们全都删掉，谢谢", "把那段话全都删掉吧", "麻烦删掉这句话，谢谢",
+            // Negations
+            "不要全都删掉", "别全删了", "请不要全都删掉，谢谢", "请别全删了", "全都删掉不好吗", "全都删掉不可以吗",
+            "please don't delete everything, thanks", "delete all, no thanks",
+            // Further requests
+            "全都删掉然后写你好", "请全都删掉，然后写谢谢", "全都删掉，写上谢谢", "全部删除，再翻译成英文，谢谢",
+            "delete all and write thank you", "delete everything but the date, thanks",
+            // Courtesies alone
+            "谢谢", "请帮我，谢谢", "把这些", "please", "。",
         ])
     }
 
@@ -889,6 +920,21 @@ final class ReviseCoreTests: XCTestCase {
             return XCTFail("Expected accept, got \(result.decision)")
         }
         XCTAssertEqual(result.candidateText, "在公司开会。")
+    }
+
+    func testWholeDeletionDiffDoesNotDependOnTheTimeBudget() {
+        let target = "今天开会，明天出差。"
+        guard case .success(let diff) = ReviseDiffCalculator.computeDiff(
+            target: target, result: "", budget: .zero
+        ) else {
+            return XCTFail("Expected a diff")
+        }
+        XCTAssertEqual(diff.hunks.count, 1)
+        XCTAssertEqual(diff.hunks.first?.sourceCharacterRange, 0..<target.count)
+        XCTAssertEqual(diff.hunks.first?.removedText, target)
+        XCTAssertEqual(diff.removedCharacterCount, target.count)
+        XCTAssertEqual(diff.insertedCharacterCount, 0)
+        XCTAssertEqual(diff.changeRatio, 1)
     }
 
     func testEmptyModelResponseIsRejectedEvenForWholeDeletion() {
