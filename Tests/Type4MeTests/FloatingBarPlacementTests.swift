@@ -839,6 +839,7 @@ final class FloatingBarPlacementTests: XCTestCase {
     func testFloatingBarControllerShowAndHideResetsHandleHover() {
         let appState = AppState()
         let controller = FloatingBarController(state: appState)
+        defer { controller.panel.orderOut(nil) }
 
         controller.chrome.setHovering(true)
         XCTAssertTrue(controller.chrome.isHandleVisible)
@@ -857,6 +858,7 @@ final class FloatingBarPlacementTests: XCTestCase {
     func testHoverPersistsAcrossRecordingProcessingDonePhases() {
         let appState = AppState()
         let controller = FloatingBarController(state: appState)
+        defer { controller.panel.orderOut(nil) }
 
         // 1. Start recording and show panel
         appState.barPhase = .preparing
@@ -888,6 +890,7 @@ final class FloatingBarPlacementTests: XCTestCase {
     func testNewSessionFromHiddenStateDoesNotShowHandleWithoutHover() {
         let appState = AppState()
         let controller = FloatingBarController(state: appState)
+        defer { controller.panel.orderOut(nil) }
 
         // Simulate a previous session where user had hovered and finished
         controller.chrome.setHovering(true)

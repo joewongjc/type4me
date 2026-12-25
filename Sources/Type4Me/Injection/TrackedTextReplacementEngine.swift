@@ -68,9 +68,14 @@ enum TrackedTextReplacementFailure: String, Error, Sendable {
 
 final class TrackedTextReplacementEngine: Sendable {
     let accessibilityClient: ReviseAccessibilityClient
+    nonisolated(unsafe) private let pasteboard: NSPasteboard
 
-    init(accessibilityClient: ReviseAccessibilityClient = SystemReviseAccessibilityClient.shared) {
+    init(
+        accessibilityClient: ReviseAccessibilityClient = SystemReviseAccessibilityClient.shared,
+        pasteboard: NSPasteboard = .general
+    ) {
         self.accessibilityClient = accessibilityClient
+        self.pasteboard = pasteboard
     }
 
     func replace(_ request: TrackedTextReplacementRequest) async -> Result<TrackedTextReplacementSuccess, TrackedTextReplacementFailure> {
@@ -178,8 +183,8 @@ final class TrackedTextReplacementEngine: Sendable {
             }
         } else if requiresFallback {
             // Transient paste
-            let savedClipboard = ClipboardSnapshot.capture()
-            let pb = NSPasteboard.general
+            let savedClipboard = ClipboardSnapshot.capture(from: pasteboard)
+            let pb = pasteboard
             pb.clearContents()
             pb.setString(request.replacementText, forType: .string)
             pb.setData(Data(), forType: PasteboardHistoryPolicy.transientType)
@@ -191,14 +196,14 @@ final class TrackedTextReplacementEngine: Sendable {
                 try accessibilityClient.paste()
                 usleep(100_000)
             } catch {
-                savedClipboard.restore(expectedChangeCount: postWriteChangeCount)
+                savedClipboard.restore(to: pb, expectedChangeCount: postWriteChangeCount)
                 restoreOriginalSelection()
                 return .failure(.partialFailure)
             }
 
             // Restore clipboard
             usleep(200_000)
-            savedClipboard.restore(expectedChangeCount: postWriteChangeCount)
+            savedClipboard.restore(to: pb, expectedChangeCount: postWriteChangeCount)
         }
 
         // 3. Post-write verification
