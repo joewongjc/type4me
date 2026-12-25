@@ -180,12 +180,12 @@ final class ModeStorageTests: XCTestCase {
             "tf_agentModeSeeded",
             "tf_shortTextExemptionMigrated",
         ]
-        let previousValues = Dictionary(uniqueKeysWithValues: preferenceKeys.map {
-            ($0, UserDefaults.standard.object(forKey: $0))
+        let previousValues = Dictionary(uniqueKeysWithValues: preferenceKeys.compactMap { key in
+            UserDefaults.standard.object(forKey: key).map { (key, $0) }
         })
         defer {
             for key in preferenceKeys {
-                if let value = previousValues[key] as? Any {
+                if let value = previousValues[key] {
                     UserDefaults.standard.set(value, forKey: key)
                 } else {
                     UserDefaults.standard.removeObject(forKey: key)
