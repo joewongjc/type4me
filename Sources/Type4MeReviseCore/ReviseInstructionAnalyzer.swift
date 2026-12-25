@@ -8,8 +8,10 @@ public struct ReviseInstructionAnalysis: Equatable, Sendable {
     /// The instruction says nothing except to delete the whole target ("整段删除",
     /// "请把这段话全都删掉"). Only then may the result be empty, and then it has to be.
     public let allowsEmptyResult: Bool
-    /// The instruction deletes "整段" or "这段话", but the target has several paragraphs.
-    public let deletesOneOfSeveralParagraphs: Bool
+    /// Set if the instruction only asks to delete, but not clearly the whole target
+    /// ("整段删除" with several paragraphs, "把这些都删了", "全部删除？"). No model
+    /// answer may replace the text then, so the model need not be asked.
+    public let unclearDeletion: ReviseRejection?
     /// The instruction deletes all of something, possibly only one kind of thing
     /// ("把时间都删了"), so protected facts may disappear from the result.
     public let allowsFactRemoval: Bool
@@ -26,7 +28,7 @@ public struct ReviseInstructionAnalysis: Equatable, Sendable {
         allowsWholeRewrite: Bool,
         allowsLanguageChange: Bool,
         allowsEmptyResult: Bool,
-        deletesOneOfSeveralParagraphs: Bool = false,
+        unclearDeletion: ReviseRejection? = nil,
         allowsFactRemoval: Bool = false,
         explicitOldLiterals: [String],
         explicitNewLiterals: [String],
@@ -40,7 +42,7 @@ public struct ReviseInstructionAnalysis: Equatable, Sendable {
         self.allowsWholeRewrite = allowsWholeRewrite
         self.allowsLanguageChange = allowsLanguageChange
         self.allowsEmptyResult = allowsEmptyResult
-        self.deletesOneOfSeveralParagraphs = deletesOneOfSeveralParagraphs
+        self.unclearDeletion = unclearDeletion
         self.allowsFactRemoval = allowsFactRemoval
         self.explicitOldLiterals = explicitOldLiterals
         self.explicitNewLiterals = explicitNewLiterals
@@ -113,6 +115,11 @@ public enum ReviseInstructionAnalyzer {
             #"(?i)delete\s+all"#, #"(?i)clear\s+all"#, #"(?i)delete\s+everything"#,
         ]
         let wholeDeletion = ReviseWholeDeletionCommand.match(trimmed, targetText: targetText)
+        let unclearDeletion: ReviseRejection? = switch wholeDeletion {
+        case .none, .wholeTarget: nil
+        case .oneOfSeveralParagraphs: .severalParagraphs
+        case .vague: .unclearDeletion
+        }
         let allowsFactRemoval = deleteAllPatterns.contains { pattern in
             trimmed.range(of: pattern, options: .regularExpression) != nil
         }
@@ -252,7 +259,7 @@ public enum ReviseInstructionAnalyzer {
             allowsWholeRewrite: allowsWholeRewrite,
             allowsLanguageChange: allowsLanguageChange,
             allowsEmptyResult: wholeDeletion == .wholeTarget,
-            deletesOneOfSeveralParagraphs: wholeDeletion == .oneOfSeveralParagraphs,
+            unclearDeletion: unclearDeletion,
             allowsFactRemoval: allowsFactRemoval,
             explicitOldLiterals: explicitOldLiterals,
             explicitNewLiterals: explicitNewLiterals,

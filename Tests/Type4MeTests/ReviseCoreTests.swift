@@ -851,10 +851,10 @@ final class ReviseCoreTests: XCTestCase {
         for instruction in instructions {
             for target in targetsOfEveryKind {
                 for blank in ["", " \n", "\u{200B}"] {
-                    XCTAssertEqual(
-                        validateDeletion(target: target, instruction: instruction, result: blank).decision,
-                        .reject(.disallowedEmptyOutput),
-                        "\(instruction) / \(target) / \(blank.debugDescription)", file: file, line: line
+                    let decision = validateDeletion(target: target, instruction: instruction, result: blank).decision
+                    XCTAssertTrue(
+                        [.reject(.disallowedEmptyOutput), .reject(.unclearDeletion)].contains(decision),
+                        "\(instruction) / \(target) / \(blank.debugDescription): \(decision)", file: file, line: line
                     )
                 }
             }
@@ -972,13 +972,12 @@ final class ReviseCoreTests: XCTestCase {
                     .reject(.severalParagraphs), instruction
                 )
             }
-            // The model may ask back instead. The hint helps then, too.
-            XCTAssertEqual(
-                validateDeletion(
-                    target: paragraphs, instruction: instruction, result: paragraphs, ambiguous: true
-                ).decision,
-                .reject(.severalParagraphs), instruction
-            )
+            for result in ["", "已删除", "好的", "今天开会。\n明天出差。", paragraphs] {
+                XCTAssertEqual(
+                    validateDeletion(target: paragraphs, instruction: instruction, result: result).decision,
+                    .reject(.severalParagraphs), "\(instruction) / \(result)"
+                )
+            }
             // A line break around a single paragraph does not make it several.
             assertDeleted(validateDeletion(target: "今天开会。\n", instruction: instruction), instruction)
         }
@@ -987,20 +986,121 @@ final class ReviseCoreTests: XCTestCase {
         }
     }
 
-    func testSeveralParagraphsHintIsOnlyForWholeDeletion() {
-        let paragraphs = "今天开会。\n明天出差。"
-        for instruction in ["把这段话翻译成英文", "把第二段都删了", "整段删除然后写你好", "不要整段删除", "整段删除？"] {
-            XCTAssertEqual(
-                validateDeletion(target: paragraphs, instruction: instruction).decision,
-                .reject(.disallowedEmptyOutput), instruction
-            )
-            XCTAssertEqual(
-                validateDeletion(
-                    target: paragraphs, instruction: instruction, result: paragraphs, ambiguous: true
-                ).decision,
-                .reject(.modelAmbiguous), instruction
-            )
+    /// Instructions that only ask to delete, but not clearly the whole text.
+    private let vagueDeletions = [
+        // References and words that miss their noun
+        "把这些都删了", "這些全部刪掉", "把这段都删了", "把这段删了", "删掉这段", "把那段话全都删掉吧", "把那些都删了", "把它们都删了",
+        "把它删掉", "把刚才说的都删了", "删掉我刚才说的", "把这个删掉", "把这段话里的都删了", "把都删了",
+        "删除全部", "把全部删掉", "删除所有", "删除全部，谢谢", "删除全部谢谢", "全都删掉谢谢", "把这些，都删了",
+        // Without an object, or with words in between
+        "删掉", "删了吧", "不要了", "全都不要了", "这段不要了", "全部给我删掉", "OK，全部删除", "整段全部删除", "全部 删除",
+        // Questions, statements and negations
+        "都删了？", "都删了吗", "全部删除？", "是不是都删了", "能不能全部删掉", "全部删除了。", "这些已经都删了", "“全部删除”", "全部删除，",
+        "不要全都删掉", "别全删了", "先别删", "不，全部删除", "全部删除，算了", "全都删掉不好吗",
+        // English
+        "Delete all.", "clear all", "delete all, thanks", "delete all thanks", "delete it", "Remove this.", "delete the",
+        "Delete everything?", "can you delete everything", "don’t delete everything", "delete this paragraph",
+    ]
+
+    func testVagueDeletionNeverChangesTheText() {
+        for target in targetsOfEveryKind + ["今天开会。\n明天出差。\n后天回公司。", "明天下午3点开会，不要迟到。"] {
+            for instruction in vagueDeletions {
+                XCTAssertEqual(
+                    ReviseInstructionAnalyzer.analyze(instruction, targetText: target).unclearDeletion,
+                    .unclearDeletion, instruction
+                )
+                for result in ["", "已删除", "好的", "已清空", "今天开会。", target] {
+                    XCTAssertEqual(
+                        validateDeletion(target: target, instruction: instruction, result: result).decision,
+                        .reject(.unclearDeletion), "\(instruction) / \(target) / \(result)"
+                    )
+                }
+            }
         }
+    }
+
+    func testInstructionsThatNameSomethingStillReachTheModel() {
+        for target in targetsOfEveryKind + ["今天开会。\n明天出差。"] {
+            for instruction in [
+                "把逗号都删了", "把这些嗯都删了", "嗯都删了", "把这些请都删了", "把谢谢都删了", "把这些“嗯”都删了", "把这些#都删了",
+                "把多余的都删了", "把重复的删掉", "其他的都删掉", "把后面的都删了", "只留第一句，其他都删了", "删掉第二段", "删掉最后一段",
+                "把第二段都删了", "把这段话的标点删掉", "把这段话删掉一半", "把这段话里的数字都删了", "把“都”字删掉", "把就删掉",
+                "全部删除，留第一句", "全都删掉然后写你好", "整段删除然后写今天请假", "把这段话翻译成英文", "这段话太长了", "更简洁一点",
+                "把删除改成清空", "全部", "谢谢", "delete all commas", "delete the last sentence", "delete all \"thanks\"",
+                "delete everything but the date, thanks", "make it clearer", "clean it up", "don't change it",
+            ] {
+                XCTAssertNil(
+                    ReviseInstructionAnalyzer.analyze(instruction, targetText: target).unclearDeletion,
+                    "\(instruction) / \(target)"
+                )
+            }
+        }
+        for instruction in ["整段删除", "全部删除", "把这段话删掉", "delete everything"] {
+            XCTAssertNil(ReviseInstructionAnalyzer.analyze(instruction, targetText: "今天开会。").unclearDeletion)
+        }
+    }
+
+    /// "这句话" says what to delete only if there is another sentence.
+    func testDeletingThisSentenceIsUnclearForASingleSentence() {
+        for instruction in ["删掉这句话", "把这句话删了", "麻烦删掉这句话，谢谢"] {
+            for result in ["", "已删除", "今天开会。"] {
+                XCTAssertEqual(
+                    validateDeletion(target: "今天开会，明天出差。", instruction: instruction, result: result).decision,
+                    .reject(.unclearDeletion)
+                )
+            }
+            let sentences = "今天开会。明天出差。"
+            guard case .accept = validateDeletion(
+                target: sentences, instruction: instruction, result: "今天开会。"
+            ).decision else { return XCTFail(instruction) }
+            for result in ["", "已删除", "好的，已删除。"] {
+                guard case .reject = validateDeletion(
+                    target: sentences, instruction: instruction, result: result
+                ).decision else { return XCTFail("\(instruction) / \(result)") }
+            }
+        }
+    }
+
+    func testAcknowledgementDoesNotReplaceTheTextOfAnyDeletion() {
+        for instruction in ["把逗号都删了", "删掉最后一句", "把这些嗯都删了", "全都删掉然后写你好", "delete all commas"] {
+            for result in [
+                "已删除", "已删除。", "（已删除）", "已经全部删除", "好的", "好的，已删除", "已清空", "內容已清空", "已为您删除全部内容", "删除成功",
+                "（空）", "✅ 已删除", "👍",
+            ] {
+                XCTAssertEqual(
+                    validateDeletion(target: "今天开会，明天出差。", instruction: instruction, result: result).decision,
+                    .reject(.answerOrExplanation), "\(instruction) / \(result)"
+                )
+            }
+            for result in ["Deleted.", "OK", "All text has been deleted."] {
+                XCTAssertEqual(
+                    validateDeletion(target: "See you at noon, bye.", instruction: instruction, result: result).decision,
+                    .reject(.answerOrExplanation), "\(instruction) / \(result)"
+                )
+            }
+        }
+    }
+
+    func testWordsOfAnAcknowledgementAreKeptWhenTheyAreMeant() {
+        for (target, instruction, result) in [
+            ("嗯，好的。", "把嗯删掉", "好的。"),
+            ("附件已删除，谢谢。", "把谢谢删了", "附件已删除。"),
+            ("今天开会。", "全都删掉然后写已完成", "已完成"),
+            ("开会👍", "把文字删掉，只留表情", "👍"),
+            ("行，就这样办。", "改短一点", "好的"),
+        ] {
+            let validation = validateDeletion(target: target, instruction: instruction, result: result, intent: .rewrite)
+            guard case .accept = validation.decision else {
+                XCTFail("\(instruction): expected accept, got \(validation.decision)")
+                continue
+            }
+        }
+    }
+
+    func testVagueDeletionOfALongInstructionIsJudgedQuickly() {
+        let start = ContinuousClock.now
+        XCTAssertFalse(ReviseVagueDeletion.matches(String(repeating: "全都", count: 1_000) + "删x", targetText: "今天"))
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(2))
     }
 
     func testPromptAllowsAnEmptyResultOnlyForWholeDeletion() {

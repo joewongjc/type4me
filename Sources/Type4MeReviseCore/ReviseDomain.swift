@@ -155,6 +155,7 @@ public enum ReviseRejection: String, Error, Codable, Equatable, Sendable {
     case emptyOutput
     case disallowedEmptyOutput
     case severalParagraphs
+    case unclearDeletion
     case malformedJSON
     case schemaVersionMismatch
     case modelAmbiguous
@@ -221,6 +222,7 @@ public enum ReviseFailure: String, Error, Codable, Sendable {
     case responseTooLarge
     case diffBudgetExceeded
     case severalParagraphs
+    case unclearDeletion
 
     public init(_ rejection: ReviseRejection) {
         switch rejection {
@@ -235,6 +237,7 @@ public enum ReviseFailure: String, Error, Codable, Sendable {
         case .responseTooLarge: self = .responseTooLarge
         case .diffBudgetExceeded: self = .diffBudgetExceeded
         case .severalParagraphs: self = .severalParagraphs
+        case .unclearDeletion: self = .unclearDeletion
         default: self = .validationRejected
         }
     }

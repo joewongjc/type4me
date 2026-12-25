@@ -665,6 +665,12 @@ actor RecognitionSession {
         injectedLLMClient = client
     }
 
+    func completeReviseForTesting(prepared: RevisePreparedTarget, instruction: String) async {
+        await completeRevise(
+            prepared: prepared, rawInstruction: instruction, asrDuration: nil, myGeneration: sessionGeneration
+        )
+    }
+
     /// Exercise finishTextOutput's LLM budget and cancel handling without touching
     /// microphone, network ASR, AX, clipboard, or shared history.
     func processLLMPostProcessingForTesting(
@@ -4740,6 +4746,18 @@ actor RecognitionSession {
            ReviseSensitiveTextScanner.containsSensitiveContent(trimmedInstruction) {
             await ReviseCoordinator.shared.cancel(transactionID: prepared.transactionID)
             onASREvent?(.reviseFailed(.sensitive))
+            cleanupSessionAfterRevise(myGeneration: myGeneration)
+            return
+        }
+
+        // Do not ask the model to guess what an unclear deletion means: its answer,
+        // even "已删除", would replace the text.
+        if let rejection = ReviseInstructionAnalyzer.analyze(
+            trimmedInstruction, targetText: prepared.currentText
+        ).unclearDeletion {
+            await ReviseCoordinator.shared.cancel(transactionID: prepared.transactionID)
+            DebugFileLogger.log("revise_diag: tx=\(prepared.transactionID.uuidString.prefix(8)) instLen=\(trimmedInstruction.count) targetLen=\(prepared.currentText.count) decision=reject rejection=\(rejection.rawValue) model=skipped")
+            onASREvent?(.reviseFailed(ReviseFailure(rejection)))
             cleanupSessionAfterRevise(myGeneration: myGeneration)
             return
         }

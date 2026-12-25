@@ -20,14 +20,15 @@ enum ReviseWholeDeletionCommand {
         case wholeTarget
         /// "这段话" or "整段" was said, but the target has several paragraphs.
         case oneOfSeveralParagraphs
+        /// A deletion that leaves open what to delete. See `ReviseVagueDeletion`.
+        case vague
     }
 
     static func match(_ instruction: String, targetText: String) -> Match {
         let command = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Speech recognition may return Traditional Chinese.
-        let simplified = command.applyingTransform(StringTransform("Hant-Hans"), reverse: false) ?? command
+        let simplified = ReviseVagueDeletion.simplified(command)
         guard patterns.contains(where: { simplified.range(of: $0, options: .regularExpression) != nil }) else {
-            return .none
+            return ReviseVagueDeletion.matches(simplified, targetText: targetText) ? .vague : .none
         }
         return simplified.contains("段") && hasSeveralParagraphs(targetText) ? .oneOfSeveralParagraphs : .wholeTarget
     }

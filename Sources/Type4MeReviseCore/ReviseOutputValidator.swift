@@ -47,6 +47,18 @@ public enum ReviseOutputValidator {
         let instructionAnalysis = ReviseInstructionAnalyzer.analyze(request.instruction, targetText: request.targetText)
         var warnings: [ReviseValidationWarning] = []
 
+        // The app does not ask the model in this case. Whatever it answered must not
+        // replace the text.
+        if let rejection = instructionAnalysis.unclearDeletion {
+            return rejectResult(
+                request: request,
+                response: response,
+                rejection: rejection,
+                scopeKind: response.scope.kind,
+                warnings: warnings
+            )
+        }
+
         // Resolve deterministic local replacements before trusting any model
         // metadata or output. If the instruction and target identify exactly one
         // slot, the locally constructed candidate is safer and more reliable than
@@ -102,7 +114,7 @@ public enum ReviseOutputValidator {
             return rejectResult(
                 request: request,
                 response: response,
-                rejection: instructionAnalysis.deletesOneOfSeveralParagraphs ? .severalParagraphs : .modelAmbiguous,
+                rejection: .modelAmbiguous,
                 scopeKind: response.scope.kind,
                 warnings: warnings
             )
@@ -140,8 +152,7 @@ public enum ReviseOutputValidator {
             return rejectResult(
                 request: request,
                 response: response,
-                rejection: !isBlankCandidate ? .intentMismatch
-                    : instructionAnalysis.deletesOneOfSeveralParagraphs ? .severalParagraphs : .disallowedEmptyOutput,
+                rejection: isBlankCandidate ? .disallowedEmptyOutput : .intentMismatch,
                 scopeKind: response.scope.kind,
                 warnings: warnings
             )
@@ -195,7 +206,10 @@ public enum ReviseOutputValidator {
         }
 
         // 8. Answer / explanation / execution claims
-        if looksLikeAnswerOrExplanation(target: request.targetText, candidate: candidate) {
+        if looksLikeAnswerOrExplanation(target: request.targetText, candidate: candidate)
+            || (!hasDeterministicLocalCandidate && !isAuthorizedWholeDeletion && ReviseVagueDeletion.isAcknowledgement(
+                candidate, instruction: request.instruction, targetText: request.targetText
+            )) {
             return rejectResult(
                 request: request,
                 response: response,

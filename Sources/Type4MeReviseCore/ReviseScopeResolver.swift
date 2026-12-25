@@ -100,6 +100,10 @@ public enum ReviseScopeResolver {
         return matches
     }
 
+    static func hasSeveralSentences(_ text: String) -> Bool {
+        extractSentences(in: text).filter { text[$0].contains(where: { $0.isLetter || $0.isNumber }) }.count > 1
+    }
+
     private static func extractSentences(in text: String) -> [Range<String.Index>] {
         var ranges: [Range<String.Index>] = []
         let pattern = #"[^。！？!?.…\n]+[。！？!?.…\n]*"#
