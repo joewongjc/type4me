@@ -66,6 +66,8 @@ actor DeepgramASRClient: SpeechRecognizer {
         category: "DeepgramASRClient"
     )
 
+    nonisolated var marksEverySentenceFinal: Bool { true }
+
     private var webSocketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var session: URLSession?
