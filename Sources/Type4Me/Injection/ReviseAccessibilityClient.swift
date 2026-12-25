@@ -40,6 +40,12 @@ protocol ReviseAccessibilityClient: Sendable {
 final class SystemReviseAccessibilityClient: ReviseAccessibilityClient, @unchecked Sendable {
     static let shared = SystemReviseAccessibilityClient()
 
+    private let sendKeys: TextInjectionEngine.KeySender
+
+    init(sendKeys: @escaping TextInjectionEngine.KeySender = TextInjectionEngine.sendToSystem) {
+        self.sendKeys = sendKeys
+    }
+
     func focusedControl() throws -> ReviseFocusedControlSnapshot {
         let frontmostApp = NSWorkspace.shared.frontmostApplication
         let frontmostBundleID = frontmostApp?.bundleIdentifier
@@ -188,17 +194,15 @@ final class SystemReviseAccessibilityClient: ReviseAccessibilityClient, @uncheck
     }
 
     func pressDelete() throws {
-        try post(TextInjectionEngine.keyPair(51)) // Delete
+        guard TextInjectionEngine.pressKey(51, send: sendKeys) else { // Delete
+            throw ReviseAccessibilityError.actionFailed
+        }
     }
 
     func paste() throws {
-        try post(TextInjectionEngine.keyPair(9, flags: .maskCommand)) // Cmd+V
-    }
-
-    private func post(_ key: (down: CGEvent, up: CGEvent)?) throws {
-        guard let key else { throw ReviseAccessibilityError.actionFailed }
-        key.down.post(tap: .cghidEventTap)
-        key.up.post(tap: .cghidEventTap)
+        guard TextInjectionEngine.pressKey(9, flags: .maskCommand, send: sendKeys) else { // Cmd+V
+            throw ReviseAccessibilityError.actionFailed
+        }
     }
 
     private func enableEnhancedAX(for app: NSRunningApplication) {

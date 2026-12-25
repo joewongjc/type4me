@@ -206,10 +206,8 @@ struct PromptContext: Sendable {
     }
 
     @MainActor
-    private static func postCopyShortcut() {
-        guard let key = TextInjectionEngine.keyPair(0x08, flags: .maskCommand) else { return }
-        key.down.post(tap: .cghidEventTap)
-        key.up.post(tap: .cghidEventTap)
+    static func postCopyShortcut(send: TextInjectionEngine.KeySender = TextInjectionEngine.sendToSystem) {
+        TextInjectionEngine.pressKey(0x08, flags: .maskCommand, send: send)
     }
 
     private struct PasteboardSnapshot {
