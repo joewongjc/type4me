@@ -527,6 +527,8 @@ struct VocabularyTab: View {
             hotwordAddControl
                 .zIndex(3)
 
+            VolcHotwordLimitNotice(hotwords: hotwords)
+
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 0) {
                     WrappingHStack(spacing: 6) {

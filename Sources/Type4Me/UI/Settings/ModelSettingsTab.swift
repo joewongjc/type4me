@@ -63,6 +63,7 @@ struct ModelSettingsTab: View, SettingsCardHelpers {
                             )
                             .id(selectedASRProvider)
                         case .llm:
+                            LLMProcessingSettingsSection()
                             LLMProviderDetailView(
                                 provider: selectedLLMProvider,
                                 isDefault: selectedLLMProvider == defaultLLMProvider,

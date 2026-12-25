@@ -16,7 +16,7 @@ enum SyncedPreferences {
         "tf_clipboardOutputPolicy", "tf_cjkSpacingMode", "tf_stripTrailingPunctuation", "tf_useCornerQuotes",
         // Models
         "tf_selectedASRProvider", "tf_selectedLLMProvider", "tf_disableThinking",
-        "tf_disableThinking_openrouter", "tf_asrBiasSettings", "tf_volcRecognitionProfile",
+        "tf_disableThinking_openrouter", "tf_llmPostProcessTimeout", "tf_asrBiasSettings", "tf_volcRecognitionProfile",
         "tf_volcTuning", "tf_bypassProxy", "tf_pricingAutoSync",
         // Appearance
         "tf_language", "tf_settingsTheme", "tf_showDockIcon", "tf_visualStyle", "tf_recordingTheme",

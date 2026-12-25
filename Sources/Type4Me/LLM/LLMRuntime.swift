@@ -59,7 +59,8 @@ enum LLMRuntime {
             apiKey: config.apiKey,
             model: config.model,
             baseURL: config.baseURL,
-            bypassProxy: bypassProxy
+            bypassProxy: bypassProxy,
+            timeoutSeconds: LLMPostProcessTimeout.seconds()
         )
         let resolution = cache.resolve(key: key, makeClient: makeClient)
         return ResolvedLLMRuntimeCacheEntry(

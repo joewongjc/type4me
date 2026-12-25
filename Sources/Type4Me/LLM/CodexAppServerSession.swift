@@ -5,7 +5,7 @@ import Foundation
 /// short text transformation.
 actor CodexAppServerSession {
     private static let maximumTurnsPerThread = 8
-    private static let timeout: Duration = .seconds(14)
+    private static var timeout: Duration { LLMPostProcessTimeout.codexInferenceDuration }
 
     private let executable: URL
     private let workspace: URL

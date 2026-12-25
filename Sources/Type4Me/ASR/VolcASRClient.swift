@@ -241,27 +241,19 @@ actor VolcASRClient: SpeechRecognizer {
             }
         }
 
-        // Send full_client_request (no compression, plain JSON)
+        // Send full_client_request (gzipped JSON)
         let profile = VolcRecognitionProfileStore.load()
         let tuning = profile.effectiveSettings
         var options = options
         options.contextHistoryLength = tuning.contextHistoryLength
         let payload = VolcProtocol.buildClientRequest(uid: volcConfig.uid, options: options, tuning: tuning)
         DebugFileLogger.log("volc recognition preset=\(profile.preset.rawValue) \(tuning.logSummary)")
-        let hasBoostingTable = !(options.boostingTableID ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let inlineHotwordCount = hasBoostingTable ? 0 : VolcProtocol.inlineHotwords(options.hotwords).count
         DebugFileLogger.log(
-            "volc hotwords field=\(hasBoostingTable ? "corpus.boosting_table_id" : "corpus.context") inline=\(inlineHotwordCount) configured=\(options.hotwords.count)"
+            "volc hotwords \(VolcProtocol.hotwordLogSummary(options: options, twoPass: tuning.enableNonstream))"
         )
 
-        let header = VolcHeader(
-            messageType: .fullClientRequest,
-            flags: .noSequence,
-            serialization: .json,
-            compression: .none
-        )
-        let message = VolcProtocol.encodeMessage(header: header, payload: payload)
+        let message = VolcProtocol.encodeFullClientRequest(payload: payload)
+        DebugFileLogger.log("volc first request json=\(payload.count) sent=\(message.count) bytes")
 
         let session = URLSession(configuration: options.urlSessionConfiguration)
         let task = session.webSocketTask(with: request)

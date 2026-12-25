@@ -110,7 +110,8 @@ enum VolcReplaySweep {
         sample: \(sampleID)
         audio: \(audioURL.lastPathComponent) (\(String(format: "%.2f", Double(pcm.count) / bytesPerSecond)) s)
         resource: \(config.resourceId)
-        hotwords: \(options.boostingTableID.map { _ in "boosting table" } ?? "\(VolcProtocol.inlineHotwords(options.hotwords).count) inline")
+        hotwords (two-pass on): \(VolcProtocol.hotwordLogSummary(options: options, twoPass: true))
+        hotwords (two-pass off): \(VolcProtocol.hotwordLogSummary(options: options, twoPass: false))
         original: \(originalText)
 
         """
@@ -193,10 +194,7 @@ enum VolcReplaySweep {
         var options = options
         options.contextHistoryLength = variant.tuning.contextHistoryLength
         let payload = VolcProtocol.buildClientRequest(uid: config.uid, options: options, tuning: variant.tuning)
-        let initMessage = VolcProtocol.encodeMessage(
-            header: VolcHeader(messageType: .fullClientRequest, flags: .noSequence, serialization: .json, compression: .none),
-            payload: payload
-        )
+        let initMessage = VolcProtocol.encodeFullClientRequest(payload: payload)
 
         let session = URLSession(configuration: options.urlSessionConfiguration)
         let task = session.webSocketTask(with: request)

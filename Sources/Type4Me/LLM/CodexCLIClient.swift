@@ -138,7 +138,10 @@ actor CodexCLIClient: LLMClient {
 
         try process.run()
         logger.info("Codex CLI started model=\(model)")
-        let status = try await CodexCLIProcessRunner.waitForExit(process, timeout: .seconds(14))
+        let status = try await CodexCLIProcessRunner.waitForExit(
+            process,
+            timeout: LLMPostProcessTimeout.codexInferenceDuration
+        )
         try errorHandle.synchronize()
 
         guard status == 0 else {

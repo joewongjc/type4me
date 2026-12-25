@@ -25,6 +25,12 @@ enum ASRBiasSettingsStorage {
         return settings.sanitized
     }
 
+    /// The saved table lives in the user's Volcano account. Bailian reads the same
+    /// request option as one of its own tables and rejects an ID it does not know.
+    static func boostingTableID(for provider: ASRProvider) -> String? {
+        provider == .volcano ? load().boostingTableID : nil
+    }
+
     static func save(_ settings: ASRBiasSettings) {
         guard let data = try? JSONEncoder().encode(settings.sanitized) else { return }
         UserDefaults.standard.set(data, forKey: key)
