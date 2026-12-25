@@ -1,6 +1,6 @@
 # Type4Me for iPhone Privacy Policy / 隐私政策
 
-Last updated: October 27, 2026 · 更新日期：2026 年 10 月 27 日
+Last updated: December 22, 2026 · 更新日期：2026 年 12 月 22 日
 
 [English](#english) · [中文](#中文)
 
@@ -20,7 +20,7 @@ These services handle the data under their own privacy policies and your agreeme
 ### What stays on your iPhone
 
 - Your dictation history, hotwords, snippets and modes are stored only on this iPhone.
-- API keys are stored in the iOS Keychain.
+- API keys are stored in the iOS Keychain. If you turn on Record in Keyboard, the keyboard gets its own copy there, deleted when you turn it off or withdraw your permission.
 - A diagnostics log of session events (not your dictated text) is kept on this iPhone. It is shared only if you copy it yourself.
 
 ### What Type4Me does not do
@@ -37,7 +37,7 @@ To tell you when a newer version is out, Type4Me reads a small public file (`upd
 
 - **Microphone**: to record your speech while you hold to talk.
 - **Camera**: only to scan the QR code shown by Type4Me on your Mac to import your setup.
-- **Keyboard Full Access**: lets the keyboard talk to the Type4Me app, which does the recording. iOS requires it for this.
+- **Keyboard Full Access**: lets the keyboard talk to the Type4Me app, which does the recording. With Record in Keyboard on, the keyboard itself records and sends to the same services. iOS requires it for both.
 
 ### Deleting your data
 
@@ -67,7 +67,7 @@ Type4Me 只把数据发给你自己配置的第三方服务（使用你自己的
 ### 哪些数据只留在你的 iPhone 上
 
 - 听写历史、热词、片段替换和模式只保存在这台 iPhone 上。
-- API Key 保存在 iOS 钥匙串里。
+- API Key 保存在 iOS 钥匙串里。打开「键盘内录音」后，钥匙串里会另存一份给键盘用，关闭开关或撤回授权时删除。
 - 诊断记录只记录会话事件（不含你说的内容），保存在本机，只有你自己复制时才会分享出去。
 
 ### Type4Me 不做的事
@@ -84,7 +84,7 @@ Type4Me 只把数据发给你自己配置的第三方服务（使用你自己的
 
 - **麦克风**：在你按住说话时录音。
 - **相机**：只用于扫描 Mac 版 Type4Me 显示的二维码，导入配置。
-- **键盘完全访问**：让键盘和负责录音的 Type4Me App 通信，iOS 要求打开这一项才能做到。
+- **键盘完全访问**：让键盘和负责录音的 Type4Me App 通信；打开「键盘内录音」后，由键盘自己录音并发给同样的服务。iOS 要求打开这一项才能做到。
 
 ### 删除数据
 

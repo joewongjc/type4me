@@ -121,5 +121,17 @@ enum DebugFileLogger {
 
 /// Stable per-install user ID some providers ask for (Volcengine).
 enum ASRIdentityStore {
-    static func loadOrCreateUID() -> String { AppSettings.asrUID }
+    private static let key = "asrUID"
+
+    static func loadOrCreateUID() -> String {
+        if let saved = UserDefaults.standard.string(forKey: key) { return saved }
+        let uid = UUID().uuidString
+        use(uid)
+        return uid
+    }
+
+    /// The keyboard goes by the app's ID instead of making up its own.
+    static func use(_ uid: String) {
+        UserDefaults.standard.set(uid, forKey: key)
+    }
 }

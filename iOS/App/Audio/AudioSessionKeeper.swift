@@ -127,6 +127,18 @@ final class AudioSessionKeeper {
         )
     }
 
+    /// Takes the session back after something else interrupted it.
+    func resume() -> Bool {
+        do {
+            try AVAudioSession.sharedInstance().setActive(true)
+            try startSilence()
+            busyInterruption = nil
+            return true
+        } catch {
+            return false
+        }
+    }
+
     func deactivate() {
         player.stop()
         engine.stop()

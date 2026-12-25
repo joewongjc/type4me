@@ -454,6 +454,7 @@ struct LLMSettingsView: View {
         do {
             try ConfigStore.save(endpoint, as: .llm)
             model.configVersion += 1
+            model.askKeyboardConsentIfNeeded()
             model.log.add(L("已手动保存处理模型：\(preset.name)", "Text model saved by hand: \(preset.name)"))
             dismiss()
         } catch {
@@ -571,25 +572,6 @@ struct ConnectionTestCard: View {
     private var detailColor: Color {
         if case .failed = state { return T4.recording }
         return T4.secondary
-    }
-}
-
-enum ConnectionTest {
-    enum State: Equatable {
-        case idle
-        case testing
-        case passed(ms: Int)
-        case failed(String)
-    }
-
-    static func llm(_ config: LLMEndpointConfig) async -> State {
-        let started = Date()
-        do {
-            _ = try await ChatClient(config: config).complete(system: nil, user: L("回复“好”。", "Reply with “OK”."), timeout: 10)
-            return .passed(ms: Int(Date().timeIntervalSince(started) * 1000))
-        } catch {
-            return .failed(error.localizedDescription)
-        }
     }
 }
 

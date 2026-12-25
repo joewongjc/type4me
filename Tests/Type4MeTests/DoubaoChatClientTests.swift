@@ -71,7 +71,7 @@ final class DoubaoChatClientTests: XCTestCase {
     /// part of this package, so their source is read instead.
     func testPhoneAppsUseTheSameDefaultVoicePolishPrompt() throws {
         let copies = [
-            ("iOS/App/Pipeline/ModePrompts.swift", "static let formalWritingTemplate = #\"\"\"\n", "\"\"\"#"),
+            ("iOS/Speech/ModePrompts.swift", "static let formalWritingTemplate = #\"\"\"\n", "\"\"\"#"),
             ("Android/app/src/main/java/com/type4me/android/pipeline/Prompts.kt",
              "val polishTemplate = \"\"\"\n", "\"\"\".trimIndent()"),
         ]

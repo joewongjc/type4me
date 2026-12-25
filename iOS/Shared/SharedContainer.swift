@@ -60,6 +60,14 @@ enum SharedSettings {
         static let fullWidthPunctuation = "fullWidthPunctuation"
         static let intelliSenseContext = "intelliSenseContext"
         static let keyboardClipboard = "keyboardClipboard"
+        static let keyboardRecording = "keyboardRecording"
+    }
+
+    /// Experimental: dictate in the keyboard alone, recording through a
+    /// hidden web view, without the app. Off by default.
+    static var keyboardRecording: Bool {
+        get { SharedContainer.defaults?.bool(forKey: Key.keyboardRecording) ?? false }
+        set { SharedContainer.defaults?.set(newValue, forKey: Key.keyboardRecording) }
     }
 
     /// The keyboard offers what was just copied. Off by default: until the

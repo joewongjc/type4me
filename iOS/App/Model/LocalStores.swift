@@ -1,22 +1,5 @@
 import Foundation
 
-struct HistoryEntry: Codable, Identifiable, Equatable {
-    var id = UUID()
-    var date = Date()
-    var mode: DictationMode
-    var rawText: String
-    var finalText: String
-    /// Inserted into the text field, or only copied because the field changed.
-    var delivered: Delivery
-    var note: String?
-
-    enum Delivery: String, Codable {
-        case inserted
-        case copied
-        case failed
-    }
-}
-
 /// Recent dictations, kept on this device only.
 @MainActor
 final class HistoryStore: ObservableObject {
@@ -38,6 +21,18 @@ final class HistoryStore: ObservableObject {
 
     func add(_ entry: HistoryEntry) {
         entries.insert(entry, at: 0)
+        if entries.count > limit { entries.removeLast(entries.count - limit) }
+        persist()
+    }
+
+    /// Entries the keyboard made while the app wasn't running, each put
+    /// where its date belongs.
+    func merge(_ new: [HistoryEntry]) {
+        let new = new.filter { entry in !entries.contains { $0.id == entry.id } }
+        guard !new.isEmpty else { return }
+        for entry in new {
+            entries.insert(entry, at: entries.firstIndex { $0.date <= entry.date } ?? entries.count)
+        }
         if entries.count > limit { entries.removeLast(entries.count - limit) }
         persist()
     }
@@ -145,13 +140,5 @@ enum AppSettings {
     static var onboardingCompleted: Bool {
         get { UserDefaults.standard.bool(forKey: Key.onboarded) }
         set { UserDefaults.standard.set(newValue, forKey: Key.onboarded) }
-    }
-
-    /// Stable per-install ID sent to Volcengine as `user.uid`.
-    static var asrUID: String {
-        if let saved = UserDefaults.standard.string(forKey: "asrUID") { return saved }
-        let uid = UUID().uuidString
-        UserDefaults.standard.set(uid, forKey: "asrUID")
-        return uid
     }
 }

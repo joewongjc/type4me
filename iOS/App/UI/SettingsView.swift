@@ -31,6 +31,7 @@ struct SettingsView: View {
     @State private var keyHaptics = SharedSettings.keyHaptics
     @State private var keySounds = SharedSettings.keySounds
     @State private var keyboardClipboard = SharedSettings.keyboardClipboard
+    @State private var keyboardRecording = SharedSettings.keyboardRecording
     @State private var intelliSenseContext = SharedSettings.intelliSenseContext
     @State private var confirmClear = false
     @State private var confirmClearHistory = false
@@ -166,6 +167,18 @@ struct SettingsView: View {
             }
 
             Section {
+                Toggle(L("键盘内录音", "Record in Keyboard"), isOn: $keyboardRecording)
+                    .onChange(of: keyboardRecording) { _, on in model.setKeyboardRecording(on) }
+            } header: {
+                Text(L("实验功能", "Experimental"))
+            } footer: {
+                Text(L(
+                    "直接在键盘里听写，不用跳转，也不用开启语音会话。录音时会暂停其他 App 的视频和声音。",
+                    "Dictate right in the keyboard, with no app switching or voice session. Recording pauses video and audio in other apps."
+                ))
+            }
+
+            Section {
                 Picker(L("闲置多久后结束", "End After Idle"), selection: $timeout) {
                     Text(L("15 分钟", "15 min")).tag(15)
                     Text(L("1 小时", "1 hour")).tag(60)
@@ -232,9 +245,9 @@ struct SettingsView: View {
         .id(model.configVersion)
         .onChange(of: timeout) { _, value in AppSettings.sessionTimeoutMinutes = value }
         .onChange(of: language) { _, value in model.setLanguage(AppLanguage(rawValue: value)) }
-        .onChange(of: cjkSpacing) { _, value in TextOutputSettings.cjkSpacing = value }
-        .onChange(of: trailingPunctuation) { _, value in TextOutputSettings.trailingPunctuation = value }
-        .onChange(of: cornerQuotes) { _, value in TextOutputSettings.cornerQuotes = value }
+        .onChange(of: cjkSpacing) { _, value in TextOutputSettings.cjkSpacing = value; KeyboardSetupMirror.refresh() }
+        .onChange(of: trailingPunctuation) { _, value in TextOutputSettings.trailingPunctuation = value; KeyboardSetupMirror.refresh() }
+        .onChange(of: cornerQuotes) { _, value in TextOutputSettings.cornerQuotes = value; KeyboardSetupMirror.refresh() }
         .alert(L("清空全部历史？", "Clear all history?"), isPresented: $confirmClearHistory) {
             Button(L("取消", "Cancel"), role: .cancel) {}
             Button(L("清空", "Clear"), role: .destructive) { history.clear() }

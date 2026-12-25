@@ -233,6 +233,7 @@ struct KeyboardRootView: View {
 
     private var micCaption: String {
         switch model.phase {
+        case .recording where model.captureNotice != nil && model.holdZone == .none: return model.captureNotice ?? ""
         case .recording(locked: true): return L("已锁定 · 点光球或完成结束", "Locked · Tap the orb or Done")
         case .recording:
             switch model.holdZone {
@@ -247,7 +248,7 @@ struct KeyboardRootView: View {
         // it keeps the words on screen and the step is named here.
         case .processing: return model.liveText.isEmpty ? " " : model.processingLabel
         case .idle:
-            switch model.liveness {
+            switch model.micState {
             case .ready:
                 switch model.correction {
                 case .armed: return L("按住说出正确内容", "Hold and say what it should be")
@@ -280,8 +281,8 @@ struct KeyboardRootView: View {
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(KB.ink)
             Text(L(
-                "设置 › 通用 › 键盘 › 键盘 › Type4Me › 允许完全访问。\n键盘要通过它和 Type4Me App 通信，由 App 录音和识别。",
-                "Settings › General › Keyboard › Keyboards › Type4Me › Allow Full Access.\nThe keyboard needs it to talk to the Type4Me app, which does the recording and recognition."
+                "设置 › 通用 › 键盘 › 键盘 › Type4Me › 允许完全访问。\n键盘要通过它和 Type4Me App 通信、联网识别。",
+                "Settings › General › Keyboard › Keyboards › Type4Me › Allow Full Access.\nThe keyboard needs it to talk to the Type4Me app and to reach your speech service."
             ))
                 .font(.system(size: 13))
                 .foregroundStyle(KB.secondary)
@@ -814,11 +815,11 @@ struct MicButton: View {
             Color.clear
                 .frame(width: Self.size, height: Self.size)
                 .glassEffect(
-                    model.liveness == .needsApp ? .regular.interactive() : .regular.tint(KB.mic).interactive(),
+                    model.micState == .needsApp ? .regular.interactive() : .regular.tint(KB.mic).interactive(),
                     in: Circle()
                 )
                 .overlay(
-                    Circle().strokeBorder(KB.ink.opacity(model.liveness == .needsApp ? 0.45 : 0), lineWidth: 1.5)
+                    Circle().strokeBorder(KB.ink.opacity(model.micState == .needsApp ? 0.45 : 0), lineWidth: 1.5)
                 )
                 .scaleEffect(showsOrb ? 0.7 : 1)
                 .opacity(showsOrb ? 0 : 1)
@@ -898,9 +899,9 @@ struct MicButton: View {
         } else if lockZone {
             glassBadge(Image(systemName: "lock.fill").font(.system(size: 20, weight: .semibold)))
         } else if !showsOrb {
-            Image(systemName: model.liveness == .needsApp ? "mic" : (model.correction == .none ? "mic.fill" : "pencil"))
+            Image(systemName: model.micState == .needsApp ? "mic" : (model.correction == .none ? "mic.fill" : "pencil"))
                 .font(.system(size: 30, weight: .semibold))
-                .foregroundStyle(model.liveness == .needsApp ? KB.ink : KB.micGlyph)
+                .foregroundStyle(model.micState == .needsApp ? KB.ink : KB.micGlyph)
                 .transition(.scale(scale: 0.6).combined(with: .opacity))
         }
     }
