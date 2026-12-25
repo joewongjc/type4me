@@ -5,39 +5,52 @@ import XCTest
 /// Fails every test that would have disturbed the user of this Mac: one that
 /// leaves a window on the screen or changes the general pasteboard.
 ///
-/// `TestBootstrap` prevents both and installs this observer before the first
+/// `TestBootstrap` prevents both and installs this guard before the first
 /// test. For windows it asks the window server, so it also catches those that
 /// reach the screen in a way `TestBootstrap` does not intercept. The general
 /// pasteboard is private to the test process, so copying something while the
 /// suite runs does not fail a test.
 @objc(Type4MeQuietSuiteGuard)
-final class QuietSuiteGuard: NSObject, XCTestObservation {
+final class QuietSuiteGuard: NSObject {
     nonisolated(unsafe) private(set) static var isInstalled = false
 
+    /// Wraps `invokeTest`, which returns after `tearDown()` but while failures
+    /// still count for the test. Teardown blocks run before `tearDown()`, and
+    /// an observer hears of the end of a test too late to fail it.
     @objc static func install() {
-        XCTestObservationCenter.shared.addTestObserver(QuietSuiteGuard())
+        let selector = NSSelectorFromString("invokeTest")
+        guard let method = class_getInstanceMethod(XCTestCase.self, selector) else {
+            fatalError("XCTestCase has no invokeTest to wrap")
+        }
+        typealias InvokeTest = @convention(c) (XCTestCase, Selector) -> Void
+        let invokeTest = unsafeBitCast(method_getImplementation(method), to: InvokeTest.self)
+        let guarded: @convention(block) (XCTestCase) -> Void = { testCase in
+            if pasteboardChangeCount == nil {
+                pasteboardChangeCount = NSPasteboard.general.changeCount
+            }
+            invokeTest(testCase, selector)
+            check()
+        }
+        method_setImplementation(method, imp_implementationWithBlock(guarded))
         isInstalled = true
     }
 
-    func testCaseWillStart(_ testCase: XCTestCase) {
-        if Self.pasteboardChangeCount == nil {
-            Self.pasteboardChangeCount = NSPasteboard.general.changeCount
-        }
-        // Failures can no longer be recorded once the test has finished.
-        testCase.addTeardownBlock {
-            // Windows ordered in just now are not on screen before this.
-            CATransaction.flush()
-            // Blame a window that stays only on the test that opened it.
-            let windows = Self.onScreenWindows().filter { Self.reported.insert($0.key).inserted }
-            XCTAssertTrue(windows.isEmpty, "The test left windows on the user's screen: \(windows.values.sorted())")
+    private static func check() {
+        // Windows ordered in just now are not on screen before this.
+        CATransaction.flush()
+        // Blame a window that stays only on the test that opened it.
+        let windows = onScreenWindows().filter { reported.insert($0.key).inserted }
+        XCTAssertTrue(
+            windows.isEmpty,
+            "The test, or work an earlier one left running, put windows on the user's screen: \(windows.values.sorted())"
+        )
 
-            let changeCount = NSPasteboard.general.changeCount
-            XCTAssertEqual(
-                changeCount, Self.pasteboardChangeCount,
-                "The test changed the general pasteboard; inject one of its own instead"
-            )
-            Self.pasteboardChangeCount = changeCount
-        }
+        let changeCount = NSPasteboard.general.changeCount
+        XCTAssertEqual(
+            changeCount, pasteboardChangeCount,
+            "The test, or work an earlier one left running, changed the general pasteboard; inject one of its own instead"
+        )
+        pasteboardChangeCount = changeCount
     }
 
     nonisolated(unsafe) private static var reported: Set<Int> = []
