@@ -769,6 +769,53 @@ final class RecordingCancellationTests: XCTestCase {
         } }
     }
 
+    /// Only punctuation, which the mode removes: as if nothing had been recognized,
+    /// with and without Escape. The AI has nothing to add to that either.
+    @MainActor
+    func testRecordingWithoutTextLeftAfterFormattingLeavesNoTrace() async throws {
+        for prompt in ["", "Polish: {text}"] { for (escape, pressedAgain) in [(false, false), (true, false), (true, true)] {
+            let message = "prompt: \(!prompt.isEmpty), Escape: \(escape), pressed again: \(pressedAgain)"
+            let mode = ProcessingMode(
+                id: UUID(), name: "No punctuation", prompt: prompt, isBuiltin: false, punctuationMode: .removeAll
+            )
+            for (spoken, reply) in [("。", "！"), ("spoken words", "。")] {
+                let output = OutputStub()
+                defer { output.remove() }
+                let session = Self.isolatedSession(injectionEngine: output.engine, historyStore: output.history)
+                try await prepareStop(
+                    of: session, client: FinishingASRStub(finalText: spoken),
+                    retryCount: OSAllocatedUnfairLock(initialState: 0), policy: .alwaysCopy, capturesOutput: false
+                )
+                await session.setInjectedLLMClientForTesting(CommandAIStub(reply: reply))
+                await session.setPurposeForTesting(.input(mode), mode: mode)
+                let bar = BarStub()
+                await bar.follow(session)
+                bar.app.barPhase = .processing
+                if escape { await session.abortInjection() }
+                if pressedAgain { await session.finishCancelledRecordingEarly() }
+                await session.stopRecording()
+                try await Task.sleep(for: .milliseconds(50))
+
+                let state = await session.state
+                XCTAssertEqual(state, .idle, message)
+                XCTAssertEqual(output.typed.withLock { $0 }, spoken == "。" || escape || !prompt.isEmpty ? 0 : 1, message)
+                let records = await output.history.fetchAll()
+                guard spoken != "。" else {
+                    XCTAssertEqual(bar.app.barPhase, .hidden, message)
+                    XCTAssertEqual(output.pasteboard.string(forType: .string), "copied before", message)
+                    XCTAssertEqual(records.map(\.rawText), [], message)
+                    continue
+                }
+                // Something was said, so the history keeps it, even if the AI made nothing of it.
+                XCTAssertEqual(records.map(\.rawText), [spoken], message)
+                if !prompt.isEmpty, !pressedAgain {
+                    XCTAssertEqual(records.map(\.finalText), [""], message)
+                    XCTAssertEqual(output.pasteboard.string(forType: .string), "copied before", message)
+                }
+            }
+        } }
+    }
+
     /// The whole way from the shortcut to the bar: Escape, the shortcut 0.37 seconds
     /// later, and the bar records and keeps recording.
     @MainActor

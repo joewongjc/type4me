@@ -170,8 +170,10 @@ final class TextInjectionEngine: @unchecked Sendable {
         pending.snapshot.restore(to: pasteboard, expectedChangeCount: pending.changeCount)
     }
 
-    /// Copy text to the system clipboard (used at session end).
+    /// Copy text to the system clipboard (used at session end). Without any text the
+    /// clipboard keeps what it has.
     func copyToClipboard(_ text: String, transient: Bool = false) {
+        guard !text.isEmpty else { return }
         let pb = pasteboard
         pb.clearContents()
         pb.setString(text, forType: .string)

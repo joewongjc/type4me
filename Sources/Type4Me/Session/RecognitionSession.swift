@@ -2708,7 +2708,7 @@ actor RecognitionSession {
     ) async {
         var needsLLM = initialNeedsLLM
         var finalLLMTask = initialFinalLLMTask
-        if !effectiveText.isEmpty {
+        output: if !effectiveText.isEmpty {
             let rawText = effectiveText
             var finalText = effectiveText
             var processedText: String? = nil
@@ -3014,6 +3014,14 @@ actor RecognitionSession {
 
             guard sessionGeneration == myGeneration else { return }
             finalText = formattedOutputText(finalText)
+            // Nothing but punctuation was recognized, and the mode removes it. Text
+            // that only the AI turned into nothing still belongs in the history.
+            if finalText.isEmpty, formattedOutputText(intelliSenseGuardInput).isEmpty {
+                DebugFileLogger.log("stop: nothing left after formatting, skipping output and history entry")
+                onASREvent?(.processingResult(text: ""))
+                onASREvent?(.completed)
+                break output
+            }
             onASREvent?(.willInject)
 
             state = .injecting
