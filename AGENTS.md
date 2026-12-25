@@ -242,7 +242,8 @@ Serverless sync through Type4Me's own iCloud Drive folder (container `iCloud.com
 - Joining is the one exception to newest-wins: for records both Macs already had, a source can keep parts of the losing version (`SyncSource.joining`). Modes keep the shortcuts of both sides. After that, a removed shortcut stays removed.
 - Timing lives in `SyncController`: a changed setting is sent 5 seconds after the last edit, history, conversations and usage in batches every 5 minutes, and changes from other Macs are picked up by a poll every 30 seconds.
 - Absence is not deletion. `history.db` and `ask-anything.db` log touched rows through triggers, so a row that is gone but was never touched is restored, not deleted on other Macs. Sources must throw when a store cannot be read (e.g. a locked Keychain) instead of returning nothing.
-- Sync borrows the stores' own SQLite connection (`withSyncDatabase`); a second writer could make a dictation fail to save.
+- Sync borrows the stores' own SQLite connection (`withSyncDatabase`); a second writer would hold up saving a dictation.
+- Never open a live database with `SQLITE_OPEN_READONLY` from inside the app: while such a connection reads, writes in the same process fail with "disk I/O error" at once, and no busy timeout applies. Open it read-write, as `DataBackupManager` does. `HistoryStore` waits up to 1 second for a lock, then keeps the write in memory and retries (`HistoryStore+UnsavedWrites.swift`); write through `save` or `inTransaction`, never with an unchecked `BEGIN` / `COMMIT`.
 - Adding a `tf_` preference: list it in `SyncedPreferences.synced` or `.localOnly` (a test enforces this). Adding a data file: add a source in `SyncController.sources()`.
 - A settings page that keeps its own copy of a store must reload when sync replaces it (see `.modesDidSync`), or its next save undoes the other Mac's change.
 - The Dev app does not sync: it shares the release app's data but not its preferences.

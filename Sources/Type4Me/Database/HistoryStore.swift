@@ -12,10 +12,17 @@ actor HistoryStore: SyncDatabaseHost {
 
     var db: OpaquePointer?
 
+    let savePolicy: HistorySavePolicy
+    var unsavedWrites: [UnsavedWrite] = []
+    var retryTask: Task<Void, Never>?
+    var hasWarnedAboutUnsavedWrites = false
+
     init(
         path: String? = nil,
+        savePolicy: HistorySavePolicy = HistorySavePolicy(),
         resolveBundleId: @escaping @Sendable (String) -> String? = InstalledAppIndex.bundleId(forAppName:)
     ) {
+        self.savePolicy = savePolicy
         let dbPath: String
         if let path {
             dbPath = path
@@ -26,6 +33,7 @@ actor HistoryStore: SyncDatabaseHost {
         }
 
         if sqlite3_open(dbPath, &db) == SQLITE_OK {
+            sqlite3_busy_timeout(db, Int32(savePolicy.lockWait / .milliseconds(1)))
             let fkStatus = sqlite3_exec(db, "PRAGMA foreign_keys = ON;", nil, nil, nil)
             if fkStatus != SQLITE_OK {
                 NSLog("[HistoryStore] Failed to enable foreign keys: %d", fkStatus)
@@ -258,14 +266,22 @@ actor HistoryStore: SyncDatabaseHost {
         return payload.rules
     }
 
+    /// Saves the record, or keeps it and retries when the database is locked.
     func insert(_ record: HistoryRecord) {
+        save("record") { $0.write(record) }
+    }
+
+    private func write(_ record: HistoryRecord) -> WriteResult {
         let sql = """
         INSERT OR REPLACE INTO recognition_history
         (id, created_at, duration_seconds, raw_text, processing_mode, processed_text, final_text, status, character_count, asr_provider, asr_model, intelli_sense_trace, llm_provider, llm_model, asr_duration_seconds, llm_duration_seconds, user_edited_text, user_edit_status, user_edit_observed_at, user_edit_version, post_snippet_text, applied_snippets, processing_mode_id, target_bundle_id, target_app_name)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            logWriteFailure("record")
+            return .failed
+        }
         defer { sqlite3_finalize(stmt) }
 
         let iso = ISO8601DateFormatter()
@@ -302,9 +318,12 @@ actor HistoryStore: SyncDatabaseHost {
         bindOptional(stmt, 23, record.processingModeId)
         bindOptional(stmt, 24, record.targetBundleId)
         bindOptional(stmt, 25, record.targetAppName)
-        if sqlite3_step(stmt) == SQLITE_DONE {
-            postDidChangeNotification()
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            logWriteFailure("record")
+            return .failed
         }
+        postDidChangeNotification()
+        return .saved
     }
 
     func fetchAll(limit: Int? = nil, offset: Int = 0) -> [HistoryRecord] {
@@ -499,6 +518,8 @@ actor HistoryStore: SyncDatabaseHost {
         bind(stmt, 1, id)
         if sqlite3_step(stmt) == SQLITE_DONE {
             postDidChangeNotification()
+        } else {
+            logWriteFailure("delete")
         }
     }
 
@@ -506,40 +527,29 @@ actor HistoryStore: SyncDatabaseHost {
     func delete(ids: [String]) {
         guard !ids.isEmpty else { return }
         let chunkSize = 500
-        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { return }
-        var ok = true
-        for chunkStart in stride(from: 0, to: ids.count, by: chunkSize) {
-            let chunk = Array(ids[chunkStart ..< min(chunkStart + chunkSize, ids.count)])
-            let placeholders = chunk.map { _ in "?" }.joined(separator: ",")
-            let sql = "DELETE FROM recognition_history WHERE id IN (\(placeholders));"
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-                ok = false
-                break
+        let deleted = inTransaction("delete") {
+            for chunkStart in stride(from: 0, to: ids.count, by: chunkSize) {
+                let chunk = Array(ids[chunkStart ..< min(chunkStart + chunkSize, ids.count)])
+                let placeholders = chunk.map { _ in "?" }.joined(separator: ",")
+                let sql = "DELETE FROM recognition_history WHERE id IN (\(placeholders));"
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
+                defer { sqlite3_finalize(stmt) }
+                for (idx, id) in chunk.enumerated() {
+                    bind(stmt, Int32(idx + 1), id)
+                }
+                guard sqlite3_step(stmt) == SQLITE_DONE else { return false }
             }
-            defer { sqlite3_finalize(stmt) }
-            for (idx, id) in chunk.enumerated() {
-                bind(stmt, Int32(idx + 1), id)
-            }
-            if sqlite3_step(stmt) != SQLITE_DONE {
-                ok = false
-                break
-            }
+            return true
         }
-        if ok {
-            if sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK {
-                postDidChangeNotification()
-            } else {
-                sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
-            }
-        } else {
-            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
-        }
+        if deleted { postDidChangeNotification() }
     }
 
     func deleteAll() {
         if sqlite3_exec(db, "DELETE FROM recognition_history;", nil, nil, nil) == SQLITE_OK {
             postDidChangeNotification()
+        } else {
+            logWriteFailure("delete all")
         }
     }
 
@@ -661,18 +671,19 @@ actor HistoryStore: SyncDatabaseHost {
 
         guard !updates.isEmpty else { return }
 
-        sqlite3_exec(db, "BEGIN TRANSACTION", nil, nil, nil)
-        for update in updates {
-            let updateSQL = "UPDATE recognition_history SET character_count = ? WHERE id = ?;"
-            var updateStmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, updateSQL, -1, &updateStmt, nil) == SQLITE_OK {
+        let updateSQL = "UPDATE recognition_history SET character_count = ? WHERE id = ?;"
+        let migrated = inTransaction("character count migration") {
+            for update in updates {
+                var updateStmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, updateSQL, -1, &updateStmt, nil) == SQLITE_OK else { return false }
+                defer { sqlite3_finalize(updateStmt) }
                 sqlite3_bind_int(updateStmt, 1, Int32(update.count))
                 bind(updateStmt, 2, update.id)
-                sqlite3_step(updateStmt)
-                sqlite3_finalize(updateStmt)
+                guard sqlite3_step(updateStmt) == SQLITE_DONE else { return false }
             }
+            return true
         }
-        sqlite3_exec(db, "COMMIT", nil, nil, nil)
+        guard migrated else { return }
         NSLog("[HistoryStore] Migrated %d records with character counts", updates.count)
     }
 
@@ -915,24 +926,37 @@ actor HistoryStore: SyncDatabaseHost {
 
     // MARK: - Revisions CRUD
 
+    /// Returns false when the revision is not in the database: either it was
+    /// kept and will be retried, or its record does not exist.
     @discardableResult
     func insertRevision(_ record: RecognitionRevisionRecord) -> Bool {
-        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { return false }
+        save("revision") { $0.write(record) }
+    }
 
+    private func write(_ record: RecognitionRevisionRecord) -> WriteResult {
+        var result = WriteResult.failed
+        let committed = inTransaction("revision") {
+            result = insertInTransaction(record)
+            return result == .saved
+        }
+        if committed { postDidChangeNotification() }
+        // Saved but not committed means it was rolled back.
+        return result == .saved && !committed ? .failed : result
+    }
+
+    private func insertInTransaction(_ record: RecognitionRevisionRecord) -> WriteResult {
         // Check if parent record exists
         let checkParentSQL = "SELECT 1 FROM recognition_history WHERE id = ?;"
         var checkStmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, checkParentSQL, -1, &checkStmt, nil) == SQLITE_OK else {
-            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
-            return false
+            return .failed
         }
         bind(checkStmt, 1, record.sourceRecordID)
         let parentExists = (sqlite3_step(checkStmt) == SQLITE_ROW)
         sqlite3_finalize(checkStmt)
 
         guard parentExists else {
-            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
-            return false
+            return .rejected
         }
 
         // Determine sequence
@@ -957,8 +981,7 @@ actor HistoryStore: SyncDatabaseHost {
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, insertSQL, -1, &stmt, nil) == SQLITE_OK else {
-            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
-            return false
+            return .failed
         }
         defer { sqlite3_finalize(stmt) }
 
@@ -991,17 +1014,10 @@ actor HistoryStore: SyncDatabaseHost {
         }
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
-            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
-            return false
+            return .failed
         }
 
-        guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else {
-            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
-            return false
-        }
-
-        postDidChangeNotification()
-        return true
+        return .saved
     }
 
     func fetchRevisions(sourceRecordID: String) -> [RecognitionRevisionRecord] {

@@ -493,6 +493,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        // Shown once the floating bar is free, so it never covers a dictation.
+        NotificationCenter.default.addObserver(
+            forName: .historyStoreSaveDelayed, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.appState.showTransientNotification(HistoryStore.saveDelayedMessage, delay: .seconds(5))
+            }
+        }
+
         // Suppress/resume hotkeys during hotkey recording
         NotificationCenter.default.addObserver(
             forName: .hotkeyRecordingDidStart,
