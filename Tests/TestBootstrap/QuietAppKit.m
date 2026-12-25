@@ -82,14 +82,29 @@ static void keep_silent(void) {
     }
 }
 
+/// Gives this process a clipboard of its own as `NSPasteboard.general`, so tests
+/// neither replace nor read what the user copied.
+static void keep_clipboard_private(void) {
+    replace(object_getClass(NSPasteboard.class), @selector(generalPasteboard), ^NSPasteboard *(id self) {
+        static NSPasteboard *pasteboard;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            pasteboard = [NSPasteboard pasteboardWithUniqueName];
+            atexit_b(^{ [pasteboard releaseGlobally]; });
+        });
+        return pasteboard;
+    });
+}
+
 /// Runs when the test bundle is loaded, before any test.
 __attribute__((constructor))
 static void quiet_appkit(void) {
     @autoreleasepool {
         keep_windows_off_screen();
         keep_silent();
+        keep_clipboard_private();
         // Lives in the test target because it needs XCTest.
-        Class guard = NSClassFromString(@"Type4MeOnScreenWindowGuard");
+        Class guard = NSClassFromString(@"Type4MeQuietSuiteGuard");
         SEL install = NSSelectorFromString(@"install");
         if ([guard respondsToSelector:install]) {
             ((void (*)(id, SEL))[guard methodForSelector:install])(guard, install);

@@ -2,21 +2,27 @@ import AppKit
 import XCTest
 @testable import Type4Me
 
-/// Fails every test that leaves a window of the test process on the screen.
+/// Fails every test that would have disturbed the user of this Mac: one that
+/// leaves a window on the screen or changes the general pasteboard.
 ///
-/// `TestBootstrap` keeps `NSWindow` off screen and installs this observer before
-/// the first test. It asks the window server, so it also catches windows that
-/// reach the screen in a way `TestBootstrap` does not intercept.
-@objc(Type4MeOnScreenWindowGuard)
-final class OnScreenWindowGuard: NSObject, XCTestObservation {
+/// `TestBootstrap` prevents both and installs this observer before the first
+/// test. For windows it asks the window server, so it also catches those that
+/// reach the screen in a way `TestBootstrap` does not intercept. The general
+/// pasteboard is private to the test process, so copying something while the
+/// suite runs does not fail a test.
+@objc(Type4MeQuietSuiteGuard)
+final class QuietSuiteGuard: NSObject, XCTestObservation {
     nonisolated(unsafe) private(set) static var isInstalled = false
 
     @objc static func install() {
-        XCTestObservationCenter.shared.addTestObserver(OnScreenWindowGuard())
+        XCTestObservationCenter.shared.addTestObserver(QuietSuiteGuard())
         isInstalled = true
     }
 
     func testCaseWillStart(_ testCase: XCTestCase) {
+        if Self.pasteboardChangeCount == nil {
+            Self.pasteboardChangeCount = NSPasteboard.general.changeCount
+        }
         // Failures can no longer be recorded once the test has finished.
         testCase.addTeardownBlock {
             // Windows ordered in just now are not on screen before this.
@@ -24,10 +30,19 @@ final class OnScreenWindowGuard: NSObject, XCTestObservation {
             // Blame a window that stays only on the test that opened it.
             let windows = Self.onScreenWindows().filter { Self.reported.insert($0.key).inserted }
             XCTAssertTrue(windows.isEmpty, "The test left windows on the user's screen: \(windows.values.sorted())")
+
+            let changeCount = NSPasteboard.general.changeCount
+            XCTAssertEqual(
+                changeCount, Self.pasteboardChangeCount,
+                "The test changed the general pasteboard; inject one of its own instead"
+            )
+            Self.pasteboardChangeCount = changeCount
         }
     }
 
     nonisolated(unsafe) private static var reported: Set<Int> = []
+    /// Kept from one test to the next, so a write that comes late is caught too.
+    nonisolated(unsafe) private static var pasteboardChangeCount: Int?
 
     /// What the window server shows for this process, by window number.
     /// Needs no permission.
@@ -42,9 +57,14 @@ final class OnScreenWindowGuard: NSObject, XCTestObservation {
 }
 
 @MainActor
-final class OnScreenWindowGuardTests: XCTestCase {
+final class QuietSuiteGuardTests: XCTestCase {
     func testGuardChecksEveryTest() {
-        XCTAssertTrue(OnScreenWindowGuard.isInstalled)
+        XCTAssertTrue(QuietSuiteGuard.isInstalled)
+    }
+
+    func testGeneralPasteboardIsPrivateToTheTestProcess() {
+        XCTAssertNotEqual(NSPasteboard.general.name, .general)
+        XCTAssertTrue(NSPasteboard.general === NSPasteboard.general)
     }
 
     func testOrderedInWindowsReportVisibleButStayOffScreen() {
@@ -77,7 +97,7 @@ final class OnScreenWindowGuardTests: XCTestCase {
             XCTAssertTrue(window.isVisible, wayIn.0)
             // A window reaches the screen a moment after it was ordered in.
             RunLoop.main.run(until: Date() + 0.05)
-            XCTAssertEqual(OnScreenWindowGuard.onScreenWindows(), [:], wayIn.0)
+            XCTAssertEqual(QuietSuiteGuard.onScreenWindows(), [:], wayIn.0)
 
             let wayOut = waysOut[index % waysOut.count]
             wayOut.1()

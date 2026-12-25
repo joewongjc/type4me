@@ -7,7 +7,8 @@ final class FakeReviseAccessibilityClient: ReviseAccessibilityClient, @unchecked
     var currentSelectedRange: NSRange?
     var selectedTextSettable: Bool = true
     var selectedTextApplies: Bool = true
-    var pasteboard: NSPasteboard = .general
+    /// Where `paste()` reads from. Must be the engine's own pasteboard.
+    var pasteboard: NSPasteboard?
     var pasteHandler: (() -> Void)?
 
     init(
@@ -90,7 +91,7 @@ final class FakeReviseAccessibilityClient: ReviseAccessibilityClient, @unchecked
             handler()
             return
         }
-        guard let range = currentSelectedRange, let text = pasteboard.string(forType: .string) else { return }
+        guard let range = currentSelectedRange, let text = pasteboard?.string(forType: .string) else { return }
         let ns = currentValue as NSString
         currentValue = ns.replacingCharacters(in: range, with: text)
     }
@@ -98,10 +99,19 @@ final class FakeReviseAccessibilityClient: ReviseAccessibilityClient, @unchecked
 
 final class TrackedTextReplacementEngineTests: XCTestCase {
     private var dummyElement: AXUIElement!
+    private var pasteboard: NSPasteboard!
 
     override func setUpWithError() throws {
         try super.setUpWithError()
         dummyElement = AXUIElementCreateSystemWide()
+        pasteboard = NSPasteboard.withUniqueName()
+        pasteboard.clearContents()
+        pasteboard.setString("original", forType: .string)
+    }
+
+    override func tearDown() {
+        pasteboard.releaseGlobally()
+        super.tearDown()
     }
 
     func testSuccessfulDirectSelectedTextReplace() async throws {
@@ -111,7 +121,7 @@ final class TrackedTextReplacementEngineTests: XCTestCase {
         )
         fakeAX.selectedTextSettable = true
 
-        let engine = TrackedTextReplacementEngine(accessibilityClient: fakeAX)
+        let engine = TrackedTextReplacementEngine(accessibilityClient: fakeAX, pasteboard: pasteboard)
         let req = TrackedTextReplacementRequest(
             element: dummyElement,
             processIdentifier: 1234,
@@ -140,7 +150,7 @@ final class TrackedTextReplacementEngineTests: XCTestCase {
         )
         fakeAX.selectedTextSettable = false
 
-        let engine = TrackedTextReplacementEngine(accessibilityClient: fakeAX)
+        let engine = TrackedTextReplacementEngine(accessibilityClient: fakeAX, pasteboard: pasteboard)
         let req = TrackedTextReplacementRequest(
             element: dummyElement,
             processIdentifier: 1234,
@@ -171,8 +181,9 @@ final class TrackedTextReplacementEngineTests: XCTestCase {
         fakeAX.currentSelectedRange = NSRange(location: (original as NSString).length, length: 0)
         fakeAX.selectedTextSettable = true
         fakeAX.selectedTextApplies = false
+        fakeAX.pasteboard = pasteboard
 
-        let engine = TrackedTextReplacementEngine(accessibilityClient: fakeAX)
+        let engine = TrackedTextReplacementEngine(accessibilityClient: fakeAX, pasteboard: pasteboard)
         let req = TrackedTextReplacementRequest(
             element: dummyElement,
             processIdentifier: 1234,
@@ -191,6 +202,7 @@ final class TrackedTextReplacementEngineTests: XCTestCase {
         }
         XCTAssertEqual(success.afterFullValue, replacement)
         XCTAssertEqual(fakeAX.currentValue, replacement)
+        XCTAssertEqual(pasteboard.string(forType: .string), "original")
     }
 
     func testFailedFallbackRestoresOriginalSelection() async throws {
@@ -205,7 +217,7 @@ final class TrackedTextReplacementEngineTests: XCTestCase {
         fakeAX.selectedTextApplies = false
         fakeAX.pasteHandler = {}
 
-        let engine = TrackedTextReplacementEngine(accessibilityClient: fakeAX)
+        let engine = TrackedTextReplacementEngine(accessibilityClient: fakeAX, pasteboard: pasteboard)
         let req = TrackedTextReplacementRequest(
             element: dummyElement,
             processIdentifier: 1234,
@@ -224,6 +236,7 @@ final class TrackedTextReplacementEngineTests: XCTestCase {
         }
         XCTAssertEqual(failure, .noChange)
         XCTAssertEqual(fakeAX.currentSelectedRange, originalSelection)
+        XCTAssertEqual(pasteboard.string(forType: .string), "original")
     }
 
     func testValueChangedBeforeWriteFails() async throws {
@@ -232,7 +245,7 @@ final class TrackedTextReplacementEngineTests: XCTestCase {
             initialValue: "明天下午三点和 Jerry 开会。"
         )
 
-        let engine = TrackedTextReplacementEngine(accessibilityClient: fakeAX)
+        let engine = TrackedTextReplacementEngine(accessibilityClient: fakeAX, pasteboard: pasteboard)
         let req = TrackedTextReplacementRequest(
             element: dummyElement,
             processIdentifier: 1234,
@@ -258,7 +271,7 @@ final class TrackedTextReplacementEngineTests: XCTestCase {
             supportsSingleLineOnly: true
         )
 
-        let engine = TrackedTextReplacementEngine(accessibilityClient: fakeAX)
+        let engine = TrackedTextReplacementEngine(accessibilityClient: fakeAX, pasteboard: pasteboard)
         let req = TrackedTextReplacementRequest(
             element: dummyElement,
             processIdentifier: 1234,
