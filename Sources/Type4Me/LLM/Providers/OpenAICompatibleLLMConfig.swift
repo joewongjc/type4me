@@ -80,6 +80,8 @@ struct OpenAICompatibleLLMConfig<Tag: OpenAICompatibleLLMTag>: LLMProviderConfig
         FieldOption(value: "low", label: L("低（low）", "Low")),
         FieldOption(value: "medium", label: L("中（medium）", "Medium")),
         FieldOption(value: "high", label: L("高（high）", "High")),
+        FieldOption(value: "xhigh", label: L("超高（xhigh）", "Extra High (xhigh)")),
+        FieldOption(value: "max", label: L("最高（max）", "Max")),
     ]}
 
     let apiKey: String
