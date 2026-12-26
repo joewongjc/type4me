@@ -635,6 +635,9 @@ final class UpdateInstallScriptTests: XCTestCase {
             "DETACH_TIMEOUT": Self.forever,
         ].merging(overrides) { $1 })
         try process.run()
+        // If this throws, the test's directory is deleted next. The script would go on without
+        // the stand-ins in it, and find the system's own hdiutil instead.
+        defer { end(process) }
         // Ends the script as if interrupted, which no test here takes for a success.
         let limit = DispatchWorkItem { if process.isRunning { process.terminate() } }
         DispatchQueue.global().asyncAfter(deadline: .now() + 900, execute: limit)
@@ -658,6 +661,16 @@ final class UpdateInstallScriptTests: XCTestCase {
         let result = try? String(contentsOf: stateURL.appendingPathComponent("result"), encoding: .utf8)
         return Run(status: process.terminationStatus, askedToQuit: asked, versionWhenAskedToQuit: versionWhenAsked,
                    reason: result.flatMap { .init(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines)) })
+    }
+
+    /// Interrupts the script, so that it cleans up, and waits until it is gone.
+    private func end(_ process: Process) {
+        guard process.isRunning else { return }
+        process.terminate()
+        let deadline = Date().addingTimeInterval(60)
+        while process.isRunning, Date() < deadline { usleep(50_000) }
+        if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+        process.waitUntilExit()
     }
 
     private func assertRejected(_ run: Run, _ reason: UpdateFailure.InstallReason, line: UInt = #line) {
