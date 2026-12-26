@@ -578,6 +578,13 @@ actor VolcASRClient: SpeechRecognizer {
 
             do {
                 let response = try VolcProtocol.decodeServerResponse(data)
+                // The last response to the end packet is the complete text.
+                // Unfinished text after it would only take words away again.
+                if didRequestEnd, lastTranscript.isFinal, !lastTranscript.authoritativeText.isEmpty,
+                   !response.header.flags.marksLastMessage {
+                    DebugFileLogger.log("volc ignored unfinished text after the last response")
+                    return
+                }
                 if response.header.flags.marksLastMessage { receivedLastResponse = true }
                 let accumulation = transcriptAccumulator.apply(
                     result: response.result,
