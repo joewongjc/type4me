@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Type4Me
 
@@ -55,6 +56,34 @@ final class CartesiaProtocolTests: XCTestCase {
             // 66 is what the bar reserves for its margins and the red dot.
             XCTAssertLessThanOrEqual(width + 66, TF.barWidth)
         }
+    }
+
+    /// The compact bar sizes itself to the text, so it must leave room for the filled red symbol.
+    @MainActor
+    func testCompactFloatingBarLeavesRoomForAWholeErrorMessage() throws {
+        let state = DemoState()
+        state.feedbackMessage = CartesiaProtocolError.connectionLost.localizedDescription
+        state.barPhase = .error
+        var barWidth: CGFloat = 0
+        let view = NSHostingView(rootView: FloatingBarView(
+            state: state, presentationOverride: .init(indicatorStyle: .compact),
+            onPanelLayoutChange: { barWidth = $0.capsuleSize?.width ?? 0 }
+        ))
+        view.frame = NSRect(x: 0, y: 0, width: 480, height: 100)
+        let window = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        defer { window.close() }
+        RunLoop.main.run(until: Date() + 0.2)
+
+        let symbol = try XCTUnwrap(
+            NSImage(systemSymbolName: "exclamationmark.circle.fill", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 11, weight: .bold))
+        )
+        let font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        let text = (state.feedbackMessage as NSString).size(withAttributes: [.font: font]).width
+        // 20 is the margins, 6 the gap between the symbol and the text.
+        XCTAssertGreaterThanOrEqual(barWidth, 20 + symbol.size.width + 6 + text)
     }
 
     func testOnlyFlushDoneAnswersFinalize() throws {
