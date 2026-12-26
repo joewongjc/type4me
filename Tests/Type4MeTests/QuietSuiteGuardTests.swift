@@ -86,6 +86,10 @@ final class QuietSuiteGuard: NSObject {
     }
 }
 
+/// Must stay on the main actor. The sandbox reports a refusal with a signal that
+/// the main thread handles: there it is counted before the refused call returns,
+/// but code on another thread can look before it is, and
+/// `testNothingConnectsToAnotherHost` would fail now and then.
 @MainActor
 final class QuietSuiteGuardTests: XCTestCase {
     func testGuardChecksEveryTest() {

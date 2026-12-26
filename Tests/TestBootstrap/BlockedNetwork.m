@@ -18,7 +18,8 @@
 // 3. A sandbox makes the kernel refuse every other address, whatever code asks,
 //    including child processes.
 //
-// Each attempt is noted, and QuietSuiteGuard fails the test.
+// Each attempt is noted, and QuietSuiteGuard fails the test. A fake server must
+// be reached at 127.0.0.1: looking up the name "localhost" can count as one.
 
 /// The tests that opt in to the real Codex CLI, which needs the network.
 static BOOL runs_live_codex(void) {
@@ -148,7 +149,12 @@ static BOOL can_reach_other_hosts(void) {
 }
 
 /// The signal tells this process of a refusal, and ends a child process.
-/// Looking up a name also leaves this Mac, by way of mDNSResponder, and
+/// Looking up a name also leaves this Mac. Refusing the socket of mDNSResponder
+/// stops `getaddrinfo` and the like. They still find "localhost", but asking for
+/// it is noted too. NWConnection asks another system service, so its lookup is
+/// neither refused nor noted, only the connection that follows; refusing that
+/// service as well would keep URLSession and NWConnection from "localhost".
+///
 /// nsurlsessiond makes the connections of background sessions. `ps` is setuid,
 /// which a sandboxed process may not run otherwise.
 static const char *const profile =
