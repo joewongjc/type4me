@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import CoreAudio
+import Network
 import Speech
 import TestBootstrap
 import XCTest
@@ -9,7 +10,7 @@ import XCTest
 /// Fails every test that would have disturbed the user of this Mac: one that
 /// leaves a window on the screen, changes the general pasteboard, or tries to
 /// press keys, read or control other apps, come to the front, ask for a
-/// permission or change the volume.
+/// permission, change the volume or connect to anything but this Mac.
 ///
 /// `TestBootstrap` prevents all of it and installs this guard before the first
 /// test. For windows it asks the window server, so it also catches those that
@@ -96,6 +97,12 @@ final class QuietSuiteGuardTests: XCTestCase {
         XCTAssertTrue(NSPasteboard.general === NSPasteboard.general)
     }
 
+    private func assertBlocked(_ expected: String, line: UInt = #line, _ attempt: () async -> Void) async {
+        await attempt()
+        let blocked = type4me_take_blocked_output()
+        XCTAssertTrue(blocked.count == 1 && blocked[0].contains(expected), "\(expected): \(blocked)", line: line)
+    }
+
     /// The test process usually has the Accessibility permission of the terminal
     /// that started it, so nothing but `TestBootstrap` holds these back.
     func testNothingReachesOtherAppsOrTheSystem() async throws {
@@ -106,11 +113,6 @@ final class QuietSuiteGuardTests: XCTestCase {
         XCTAssertEqual(keys.count, 2)
         XCTAssertTrue(keys.allSatisfy { $0.contains("key code 9,") }, "\(keys)")
 
-        func assertBlocked(_ expected: String, line: UInt = #line, _ attempt: () async -> Void) async {
-            await attempt()
-            let blocked = type4me_take_blocked_output()
-            XCTAssertTrue(blocked.count == 1 && blocked[0].contains(expected), "\(expected): \(blocked)", line: line)
-        }
         let event = try XCTUnwrap(CGEvent(source: nil))
         await assertBlocked("post to a process") { event.postToPid(getpid()) }
         await assertBlocked("event tap") {
@@ -182,6 +184,82 @@ final class QuietSuiteGuardTests: XCTestCase {
         let echoed = try await AppleScriptRunner.runShell("echo open")
         XCTAssertEqual(echoed, "open")
         XCTAssertEqual(type4me_take_blocked_output(), [])
+    }
+
+    /// Uses a name and an address that belong to nobody, in case this regresses.
+    func testNothingConnectsToAnotherHost() async throws {
+        let url = try XCTUnwrap(URL(string: "https://guard.test/path?key=value"))
+        for session in [URLSession.shared, URLSession(configuration: .default),
+                        URLSession(configuration: .ephemeral, delegate: nil, delegateQueue: nil)] {
+            await assertBlocked("connect to guard.test") {
+                let answer = try? await session.data(from: url)
+                XCTAssertNil(answer)
+            }
+        }
+        let socketURL = try XCTUnwrap(URL(string: "wss://guard.test/"))
+        await assertBlocked("connect to guard.test") {
+            let task = URLSession.shared.webSocketTask(with: socketURL)
+            task.resume()
+            let message = try? await task.receive()
+            XCTAssertNil(message)
+        }
+
+        await assertBlocked("refused by the sandbox") {
+            var address = sockaddr_in()
+            address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            address.sin_family = sa_family_t(AF_INET)
+            address.sin_port = in_port_t(80).bigEndian
+            address.sin_addr.s_addr = inet_addr("192.0.2.1")
+            let socket = socket(AF_INET, SOCK_STREAM, 0)
+            defer { close(socket) }
+            let result = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    connect(socket, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            XCTAssertEqual(result, -1)
+            XCTAssertEqual(errno, EPERM)
+        }
+        await assertBlocked("refused by the sandbox") {
+            var found: UnsafeMutablePointer<addrinfo>?
+            XCTAssertNotEqual(getaddrinfo("guard.test", "80", nil, &found), 0)
+        }
+        await assertBlocked("refused by the sandbox") {
+            let connection = NWConnection(host: "192.0.2.1", port: 80, using: .tcp)
+            let refused = expectation(description: "refused")
+            refused.assertForOverFulfill = false
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .waiting, .failed: refused.fulfill()
+                case .ready: XCTFail("connected")
+                default: break
+                }
+            }
+            connection.start(queue: .global())
+            await fulfillment(of: [refused], timeout: 10)
+            connection.cancel()
+        }
+
+        // A child process is held back too, but only it knows of the attempt.
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/nc")
+        child.arguments = ["-z", "-G", "1", "192.0.2.1", "80"]
+        try child.run()
+        child.waitUntilExit()
+        XCTAssertEqual(child.terminationReason, .uncaughtSignal)
+        XCTAssertEqual(type4me_take_blocked_output(), [])
+    }
+
+    func testCredentialsInTheEnvironmentAreForgotten() {
+        // Only names: a failure must not print the user's keys.
+        let names = ProcessInfo.processInfo.environment.keys.filter { type4me_is_private_variable($0) }
+        XCTAssertEqual(names, [])
+        for name in ["VOLC_APP_KEY", "VOLC_RESOURCE_ID", "OPENAI_API_KEY", "GITHUB_TOKEN", "https_proxy"] {
+            XCTAssertTrue(type4me_is_private_variable(name), name)
+        }
+        for name in ["PATH", "HOME", "TMPDIR", "TYPE4ME_SYSTEM_KEYCHAIN_TESTS"] {
+            XCTAssertFalse(type4me_is_private_variable(name), name)
+        }
     }
 
     /// Several checkouts are often tested at once on one Mac, and the shared
