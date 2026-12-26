@@ -40,6 +40,12 @@ protocol ReviseAccessibilityClient: Sendable {
 final class SystemReviseAccessibilityClient: ReviseAccessibilityClient, @unchecked Sendable {
     static let shared = SystemReviseAccessibilityClient()
 
+    private let sendKeys: TextInjectionEngine.KeySender
+
+    init(sendKeys: @escaping TextInjectionEngine.KeySender = TextInjectionEngine.sendToSystem) {
+        self.sendKeys = sendKeys
+    }
+
     func focusedControl() throws -> ReviseFocusedControlSnapshot {
         let frontmostApp = NSWorkspace.shared.frontmostApplication
         let frontmostBundleID = frontmostApp?.bundleIdentifier
@@ -188,31 +194,15 @@ final class SystemReviseAccessibilityClient: ReviseAccessibilityClient, @uncheck
     }
 
     func pressDelete() throws {
-        let deleteKeyCode: CGKeyCode = 51 // Delete
-        guard let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: deleteKeyCode, keyDown: true),
-              let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: deleteKeyCode, keyDown: false)
-        else {
+        guard TextInjectionEngine.pressKey(51, send: sendKeys) else { // Delete
             throw ReviseAccessibilityError.actionFailed
         }
-        TextInjectionEngine.markAsSyntheticInput(keyDown)
-        TextInjectionEngine.markAsSyntheticInput(keyUp)
-        keyDown.post(tap: .cghidEventTap)
-        keyUp.post(tap: .cghidEventTap)
     }
 
     func paste() throws {
-        let vKeyCode: CGKeyCode = 9 // 'v'
-        guard let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: vKeyCode, keyDown: true),
-              let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: vKeyCode, keyDown: false)
-        else {
+        guard TextInjectionEngine.pressKey(9, flags: .maskCommand, send: sendKeys) else { // Cmd+V
             throw ReviseAccessibilityError.actionFailed
         }
-        keyDown.flags = .maskCommand
-        keyUp.flags = .maskCommand
-        TextInjectionEngine.markAsSyntheticInput(keyDown)
-        TextInjectionEngine.markAsSyntheticInput(keyUp)
-        keyDown.post(tap: .cghidEventTap)
-        keyUp.post(tap: .cghidEventTap)
     }
 
     private func enableEnhancedAX(for app: NSRunningApplication) {

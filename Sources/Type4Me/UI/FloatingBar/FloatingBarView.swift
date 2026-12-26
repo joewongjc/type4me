@@ -596,8 +596,9 @@ struct FloatingBarView<S: FloatingBarState>: View {
             }
             return basePadding + iconWidth + textW + (actionW > 0 ? (actionW + 6.0) : 0)
         case .error:
+            // Its symbol is 14 pt wide; with less room the text loses its end.
             let textW = measure(presentedFeedbackMessage)
-            return basePadding + iconWidth + textW
+            return basePadding + 20.0 + textW
         }
     }
 
