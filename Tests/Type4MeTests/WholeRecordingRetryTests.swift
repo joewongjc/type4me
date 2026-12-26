@@ -47,6 +47,21 @@ final class WholeRecordingRetryTests: XCTestCase {
         XCTAssertNil(text)
     }
 
+    /// Deepgram and Bailian can send an empty sentence for the silence before the speech.
+    func testEmptySentenceBeforeTheConnectionHangsIsNotSilence() async throws {
+        let ended = try await retry([.transcript(.final([])), .completed], finishesWithoutFinal: false)
+        XCTAssertEqual(ended, "")
+        let hanging = try await retry([.transcript(.final([]))], finishesWithoutFinal: false, staysOpen: true)
+        XCTAssertNil(hanging)
+    }
+
+    /// Volcano reports it as well when no audio arrives for a while.
+    func testEmptyAudioDuringTheUploadIsNotSilence() async throws {
+        let emptyAudio = RecognitionEvent.error(VolcProtocolError.serverError(code: VolcProtocolError.emptyAudioCode, message: nil))
+        let text = try await retry(SlowUploadStub(duringUpload: { $0 == 2 ? emptyAudio : nil }, atEnd: []))
+        XCTAssertNil(text)
+    }
+
     /// Several other clients emit `.completed` after a lost connection too.
     func testOtherClientsStillNeedAFinalMarker() async throws {
         let cut = try await retry([.transcript(.partial("把链接")), .completed], finishesWithoutFinal: false)

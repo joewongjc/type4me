@@ -134,7 +134,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         super.init()
         appUpdater.isBusy = { [weak self] in
             guard let self else { return false }
-            return self.isTakingInput || !self.askAnythingCoordinator.canStartNewConversation
+            return self.isTakingInput || self.session.isCompletingInBackground
+                || !self.askAnythingCoordinator.canStartNewConversation
                 || SettingsDraftCoordinator.shared.hasUnsavedChanges
                 // The app cannot quit while a sheet is open.
                 || NSApp.modalWindow != nil || NSApp.windows.contains { $0.attachedSheet != nil }

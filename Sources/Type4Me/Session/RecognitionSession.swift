@@ -11,6 +11,7 @@ private final class RetryWatchdog: Sendable {
         fileprivate var endRequested = false
         fileprivate var allSent = false
         fileprivate var gaveUp = false
+        fileprivate var wentQuiet = false
         fileprivate var timer: Task<Void, Never>?
     }
 
@@ -30,6 +31,8 @@ private final class RetryWatchdog: Sendable {
 
     var endRequested: Bool { progress.withLock { $0.endRequested } }
     var gaveUp: Bool { progress.withLock { $0.gaveUp } }
+    /// The stream did not end by itself after a final.
+    var wentQuiet: Bool { progress.withLock { $0.wentQuiet } }
 
     func requestEnd() { progress.withLock { $0.endRequested = true } }
 
@@ -60,7 +63,7 @@ private final class RetryWatchdog: Sendable {
             try? await Task.sleep(for: limit, tolerance: .milliseconds(100))
             let expired = progress.withLock { state in
                 guard !Task.isCancelled else { return false }
-                if !isComplete { state.gaveUp = true }
+                if isComplete { state.wentQuiet = true } else { state.gaveUp = true }
                 return true
             }
             guard expired else { return }
@@ -2118,8 +2121,9 @@ actor RecognitionSession {
                 text = await backgroundResult(of: recording.startRetry())
             }
             freeBackgroundSlot()
-        } else {
-            recording.retry?.cancel()
+        } else if let retry = recording.retry {
+            // It began before this one had to wait, and may have its text already.
+            text = await backgroundResult(of: retry, limit: .seconds(1))
         }
         guard let text else {
             DebugFileLogger.log("cancelled recording: not recognized in the background either (first words kept=\(isSaved))")
@@ -2152,8 +2156,8 @@ actor RecognitionSession {
         )
     }
 
-    private func backgroundResult(of retry: Task<String?, Never>) async -> String? {
-        let outcome = await retryResult(of: retry, endsWithCancelledWait: false)
+    private func backgroundResult(of retry: Task<String?, Never>, limit: Duration = retryLimit) async -> String? {
+        let outcome = await retryResult(of: retry, limit: limit, endsWithCancelledWait: false)
         if !outcome.finished { retry.cancel() }
         return outcome.text
     }
@@ -2164,6 +2168,10 @@ actor RecognitionSession {
     // audio and a connection next to that of the current recording.
     static let maxBackgroundRecordings = 2
     static let maxWaitingRecordings = 4
+    private let unsavedRecordings = OSAllocatedUnfairLock(initialState: 0)
+    /// Quitting now would lose the text of a cancelled recording. Even if every retry
+    /// fails and the most recordings wait, this ends after about 9 minutes.
+    nonisolated var isCompletingInBackground: Bool { unsavedRecordings.withLock { $0 > 0 } }
     private var backgroundRecordings = 0
     private var waitingRecordings: [CheckedContinuation<Bool, Never>] = []
 
@@ -2416,7 +2424,11 @@ actor RecognitionSession {
         defer {
             if let unfinished {
                 let isSaved = lastSavedRecordID == recordID
-                Task { await complete(unfinished, isSaved: isSaved) }
+                unsavedRecordings.withLock { $0 += 1 }
+                Task {
+                    await complete(unfinished, isSaved: isSaved)
+                    unsavedRecordings.withLock { $0 -= 1 }
+                }
             }
         }
         guard state == .recording else {
@@ -2800,6 +2812,9 @@ actor RecognitionSession {
                 if outcome.text == nil, canFinishInBackground {
                     DebugFileLogger.log("stop: cancelled, recognizing the recording again in the background")
                     unfinished = unfinishedRecording(id: recordID, retry: retry, startRetry: startRetry)
+                    // The bar does not wait for the AI either: it would only see the first words.
+                    needsLLM = false
+                    clearHistoryLLMMetadata()
                 } else if !outcome.finished {
                     retry?.cancel()
                 }
@@ -2918,7 +2933,7 @@ actor RecognitionSession {
         guard sessionGeneration == myGeneration else { return }
         await finishTextOutput(effectiveText, generation: myGeneration, stopStartedAt: stopT0,
                                needsLLM: needsLLM, finalLLMTask: finalLLMTask, needsBatchFallback: needsBatchFallback,
-                               eventWithoutText: eventWithoutText, recordID: recordID, isUnfinished: unfinished != nil)
+                               eventWithoutText: eventWithoutText, recordID: recordID)
     }
 
     /// Shared by finalized speech and typed input: prompt expansion, LLM, guarded output and history.
@@ -2930,8 +2945,7 @@ actor RecognitionSession {
         finalLLMTask initialFinalLLMTask: Task<TimedLLMResult, Never>? = nil,
         needsBatchFallback: Bool = false,
         eventWithoutText: RecognitionEvent? = .processingResult(text: ""),
-        recordID recordId: String = UUID().uuidString,
-        isUnfinished: Bool = false
+        recordID recordId: String = UUID().uuidString
     ) async {
         var needsLLM = initialNeedsLLM
         var finalLLMTask = initialFinalLLMTask
@@ -3364,21 +3378,13 @@ actor RecognitionSession {
             let injectionResult: TrackedInjectionResult = await withCheckedContinuation { continuation in
                 Task.detached {
                     let result: TrackedInjectionResult
-                    if wasCancelled, retainsClipboardResult, isUnfinished {
-                        // Just the first words are not worth replacing what was copied meanwhile.
+                    if wasCancelled, retainsClipboardResult {
                         let copied = engine.copyCancelled(
                             finalText, recording: myGeneration, ifUnchangedSince: clipboardCountAtEscape
                         )
-                        DebugFileLogger.log("stop: first words of a cancelled recording, copied=\(copied)")
+                        DebugFileLogger.log("stop: cancelled result retained in \(copied ? "clipboard & history" : "history")")
                         result = TrackedInjectionResult(
                             outcome: copied ? .copiedToClipboard : .discarded, observationContext: nil
-                        )
-                    } else if wasCancelled, retainsClipboardResult {
-                        engine.copyToClipboard(finalText)
-                        DebugFileLogger.log("stop: cancelled result retained in clipboard & history")
-                        result = TrackedInjectionResult(
-                            outcome: .copiedToClipboard,
-                            observationContext: nil
                         )
                     } else if wasCancelled {
                         DebugFileLogger.log("stop: cancelled result not retained in clipboard")
@@ -4963,14 +4969,16 @@ actor RecognitionSession {
         } }
     }
 
-    /// Waits up to 90 s, even if the retry is stuck in a call that ignores
+    private static let retryLimit: Duration = .seconds(90)
+
+    /// Waits up to `limit`, even if the retry is stuck in a call that ignores
     /// cancellation, or until the limit after Escape if there is text already.
     /// A retry that has not finished by then keeps running.
     private func retryResult(
-        of task: Task<String?, Never>, endsWithCancelledWait: Bool = true
+        of task: Task<String?, Never>, limit: Duration = retryLimit, endsWithCancelledWait: Bool = true
     ) async -> (finished: Bool, text: String?) {
         let result = OSAllocatedUnfairLock<String?>(initialState: nil)
-        let finished = await withTimeout(.seconds(90), endsWithCancelledWait: endsWithCancelledWait) {
+        let finished = await withTimeout(limit, endsWithCancelledWait: endsWithCancelledWait) {
             let text = await task.value
             result.withLock { $0 = text }
         }
@@ -5047,8 +5055,11 @@ actor RecognitionSession {
                 // Without a final marker the text is only complete when the client
                 // says that a stream ending without an error means so.
                 if result == nil, client.finishesWithoutFinalTranscript { result = latestText }
-                // Text that the service has cleared at the end is not silence.
-                if watchdog.gaveUp || (result?.isEmpty == true && !latestText.isEmpty) { result = nil }
+                // Neither text that the service has cleared at the end is silence, nor an empty
+                // sentence followed by a connection that hangs.
+                if watchdog.gaveUp || (result?.isEmpty == true && (!latestText.isEmpty || watchdog.wentQuiet)) {
+                    result = nil
+                }
             }
         } catch {
             DebugFileLogger.log("batch fallback error: \(error)")
