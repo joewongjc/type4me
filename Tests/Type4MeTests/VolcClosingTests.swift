@@ -110,6 +110,27 @@ final class VolcClosingTests: XCTestCase {
             XCTAssertTrue(last.isFinal)
             await client.disconnect()
         }
+
+        // Flagged while speaking, but not after the end packet: the rest still counts.
+        let server = try await LocalVolcServer.start(ending: .flaggedOnlyWhileSpeaking)
+        defer { server.stop() }
+        let client = VolcASRClient()
+        try await client.connect(config: try config(), options: server.options)
+        let limit = Task {
+            try await Task.sleep(for: .seconds(5))
+            await client.disconnect()
+        }
+        defer { limit.cancel() }
+        var events = await client.events.makeAsyncIterator()
+        try await client.sendAudio(Data(count: 6400))
+        guard case .transcript(let first)? = await events.next() else { return XCTFail("No first sentence") }
+        XCTAssertEqual(first.displayText, "第一句。")
+        XCTAssertTrue(first.isFinal)
+        try await client.endAudio()
+        var rest: [String] = []
+        while case .transcript(let transcript)? = await events.next() { rest.append(transcript.displayText) }
+        XCTAssertEqual(rest, ["第一句。第二", "第一句。第二句。"])
+        await client.disconnect()
     }
 
     /// Issue #465: the retry used to go out without any hotwords. It follows the
@@ -330,6 +351,9 @@ private final class LocalVolcServer: @unchecked Sendable {
         /// A complete sentence and the beginning of the next one before the end
         /// packet. `flagged` marks the first one as the last response.
         case sentencesWhileSpeaking(flagged: Bool)
+        /// A sentence flagged as the last response before the end packet, and the
+        /// rest after it without the flag.
+        case flaggedOnlyWhileSpeaking
         /// A partial, then the connection drops.
         case cut
         /// No answer at all.
@@ -414,6 +438,8 @@ private final class LocalVolcServer: @unchecked Sendable {
                         response("第一句。第二", definite: false, flags: .positiveSequence),
                         response("第一句。第二句", definite: false, flags: .positiveSequence),
                     ], on: connection) {}
+                } else if ending == .flaggedOnlyWhileSpeaking {
+                    send([response("第一句。", definite: true, flags: .negativeSequenceLast)], on: connection) {}
                 }
                 receive(on: connection, ending: ending, uploadKbps: uploadKbps, compression: compression)
                 return
@@ -428,6 +454,11 @@ private final class LocalVolcServer: @unchecked Sendable {
                 responses.append(response("把链接发", definite: false, flags: .positiveSequence))
             case .sentencesWhileSpeaking:
                 responses = [response("第一句。第二句。", definite: true, flags: .negativeSequenceLast)]
+            case .flaggedOnlyWhileSpeaking:
+                responses = [
+                    response("第一句。第二", definite: false, flags: .positiveSequence),
+                    response("第一句。第二句。", definite: true, flags: .positiveSequence),
+                ]
             case .noSpeech:
                 responses = [response("", definite: false, flags: .negativeSequenceLast)]
             case .unflagged:
