@@ -584,8 +584,7 @@ struct AskAnythingPage: View {
 
     private func copyButton(_ text: String) -> some View {
         Button {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
+            LocalClipboard.write(text)
         } label: {
             Image(systemName: "doc.on.doc")
         }
@@ -699,8 +698,7 @@ struct AskAnythingPage: View {
         let text = conversation.turns.map { turn in
             "\(L("问题", "Question")): \(turn.question)\n\(L("回答", "Answer")): \(turn.answer)"
         }.joined(separator: "\n\n")
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        LocalClipboard.write(text)
     }
 
     private func shortTime(_ date: Date) -> String {

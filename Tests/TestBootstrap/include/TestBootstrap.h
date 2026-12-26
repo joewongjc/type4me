@@ -14,4 +14,11 @@ bool type4me_is_private_variable(const char *_Nonnull name);
 /// last call, such as a simulated key press, or to a host other than this Mac.
 /// None of it was sent.
 NSArray<NSString *> *_Nonnull type4me_take_blocked_output(void);
+
+@class NSPasteboard;
+
+/// Whether this process began the current contents of `pasteboard` with the
+/// option that keeps them from the user's other devices. Ask the same object
+/// that was written to.
+BOOL type4me_pasteboard_stays_on_this_mac(NSPasteboard *_Nonnull pasteboard);
 #endif

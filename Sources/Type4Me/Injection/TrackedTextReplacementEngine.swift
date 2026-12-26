@@ -185,9 +185,7 @@ final class TrackedTextReplacementEngine: Sendable {
             // Transient paste
             let savedClipboard = ClipboardSnapshot.capture(from: pasteboard)
             let pb = pasteboard
-            pb.clearContents()
-            pb.setString(request.replacementText, forType: .string)
-            pb.setData(Data(), forType: PasteboardHistoryPolicy.transientType)
+            LocalClipboard.write(request.replacementText, transient: true, to: pb)
             let postWriteChangeCount = pb.changeCount
 
             do {
