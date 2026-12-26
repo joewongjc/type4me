@@ -847,6 +847,22 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(appState.feedbackMessage, "输入设备已切换至 AirPods Pro")
     }
 
+    func testDeferredWarningKeepsItsStyleUntilTheNextNotice() {
+        let appState = AppState()
+        appState.barPhase = .recording
+        appState.showTransientNotification("历史还没存上", kind: .warning, delay: .seconds(5))
+        appState.cancel()
+        XCTAssertEqual(appState.feedbackMessage, "历史还没存上")
+        XCTAssertEqual(appState.feedbackKind, .warning)
+
+        appState.showReviseUndone(text: "原文")
+        XCTAssertEqual(appState.feedbackKind, .standard)
+
+        appState.barPhase = .hidden
+        appState.showTransientNotification("历史已补存")
+        XCTAssertEqual(appState.feedbackKind, .standard)
+    }
+
     func testReconcileCurrentModeKeepsSupportedCustomModeForQuickOnlyProvider() {
         let appState = AppState()
         let customMode = ProcessingMode(

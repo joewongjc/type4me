@@ -133,6 +133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return false }
             return self.isTakingInput || !self.askAnythingCoordinator.canStartNewConversation
                 || SettingsDraftCoordinator.shared.hasUnsavedChanges
+                || HistoryStore.shared.holdsUpdate
                 // The app cannot quit while a sheet is open.
                 || NSApp.modalWindow != nil || NSApp.windows.contains { $0.attachedSheet != nil }
         }
@@ -498,7 +499,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             forName: .historyStoreSaveDelayed, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.appState.showTransientNotification(HistoryStore.saveDelayedMessage, delay: .seconds(5))
+                self?.appState.showTransientNotification(
+                    HistoryStore.saveDelayedMessage, kind: .warning, delay: .seconds(5))
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: .historyStoreSaveRecovered, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.appState.showTransientNotification(HistoryStore.saveRecoveredMessage, delay: .seconds(3))
             }
         }
 
@@ -1952,6 +1961,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         appUpdater.appWillTerminate()
         SyncController.shared.stop()
+        HistoryStore.shared.saveBeforeQuitting()
         hotkeyManager.stop()
         inputDeviceChangeObservers.forEach(NotificationCenter.default.removeObserver)
         inputDeviceChangeObservers.removeAll()

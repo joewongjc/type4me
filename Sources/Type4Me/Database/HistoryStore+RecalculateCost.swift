@@ -51,7 +51,7 @@ extension HistoryStore {
             }
             return true
         }
-        guard updated else { return }
+        guard updated == .saved else { return }
         NSLog("[HistoryStore] Recalculated cost for %d historical LLM records", updates.count)
         postLLMUsageDidChangeNotification()
     }

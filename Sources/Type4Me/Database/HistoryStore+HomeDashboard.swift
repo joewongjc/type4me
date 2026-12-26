@@ -154,7 +154,7 @@ extension HistoryStore {
             }
             return true
         }
-        if updated { postDidChangeNotification() }
+        if updated == .saved { postDidChangeNotification() }
     }
 
     private func bindRange(_ stmt: OpaquePointer?, _ start: Date, _ end: Date) {

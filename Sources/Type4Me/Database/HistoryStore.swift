@@ -1,4 +1,5 @@
 import Foundation
+import os
 import SQLite3
 import Type4MeReviseCore
 
@@ -13,9 +14,20 @@ actor HistoryStore: SyncDatabaseHost {
     var db: OpaquePointer?
 
     let savePolicy: HistorySavePolicy
-    var unsavedWrites: [UnsavedWrite] = []
+    /// False until the tables are known to have every column this build uses.
+    private(set) var isPrepared = false
+    var unsavedWrites: [UnsavedWrite] = [] {
+        didSet {
+            let since = unsavedWrites.first?.since
+            oldestUnsavedWrite.withLock { $0 = since }
+        }
+    }
+    nonisolated let oldestUnsavedWrite = OSAllocatedUnfairLock<ContinuousClock.Instant?>(initialState: nil)
     var retryTask: Task<Void, Never>?
+    var isRetrying = false
     var hasWarnedAboutUnsavedWrites = false
+    var hasSavedAfterWaiting = false
+    private let resolveBundleId: @Sendable (String) -> String?
 
     init(
         path: String? = nil,
@@ -23,6 +35,7 @@ actor HistoryStore: SyncDatabaseHost {
         resolveBundleId: @escaping @Sendable (String) -> String? = InstalledAppIndex.bundleId(forAppName:)
     ) {
         self.savePolicy = savePolicy
+        self.resolveBundleId = resolveBundleId
         let dbPath: String
         if let path {
             dbPath = path
@@ -33,197 +46,15 @@ actor HistoryStore: SyncDatabaseHost {
         }
 
         if sqlite3_open(dbPath, &db) == SQLITE_OK {
-            sqlite3_busy_timeout(db, Int32(savePolicy.lockWait / .milliseconds(1)))
+            // Has no effect inside a transaction.
             let fkStatus = sqlite3_exec(db, "PRAGMA foreign_keys = ON;", nil, nil, nil)
             if fkStatus != SQLITE_OK {
                 NSLog("[HistoryStore] Failed to enable foreign keys: %d", fkStatus)
             }
-            sqlite3_exec(db, "PRAGMA cache_size = -2000;", nil, nil, nil)
             sqlite3_exec(db, "PRAGMA temp_store = MEMORY;", nil, nil, nil)
             sqlite3_exec(db, "PRAGMA mmap_size = 2097152;", nil, nil, nil)
-
-            let sql = """
-            CREATE TABLE IF NOT EXISTS recognition_history (
-                id TEXT PRIMARY KEY,
-                created_at TEXT NOT NULL,
-                duration_seconds REAL,
-                raw_text TEXT NOT NULL,
-                processing_mode TEXT,
-                processed_text TEXT,
-                final_text TEXT NOT NULL,
-                status TEXT NOT NULL,
-                character_count INTEGER,
-                asr_provider TEXT,
-                asr_model TEXT,
-                intelli_sense_trace TEXT,
-                llm_provider TEXT,
-                llm_model TEXT,
-                asr_duration_seconds REAL,
-                llm_duration_seconds REAL,
-                user_edited_text TEXT,
-                user_edit_status TEXT,
-                user_edit_observed_at TEXT,
-                user_edit_version INTEGER,
-                post_snippet_text TEXT,
-                applied_snippets TEXT,
-                processing_mode_id TEXT,
-                target_bundle_id TEXT,
-                target_app_name TEXT
-            );
-            """
-            sqlite3_exec(db, sql, nil, nil, nil)
-
-            // Keep quality feedback separate from recognition_history so
-            // marking a transcription bad does not change the history schema.
-            let feedbackTableSQL = """
-            CREATE TABLE IF NOT EXISTS recognition_feedback (
-                record_id TEXT PRIMARY KEY,
-                quality_score INTEGER NOT NULL DEFAULT 0,
-                marked_at TEXT NOT NULL,
-                FOREIGN KEY(record_id)
-                    REFERENCES recognition_history(id)
-                    ON DELETE CASCADE
-            );
-            """
-            sqlite3_exec(db, feedbackTableSQL, nil, nil, nil)
-            // A previous development build used row existence itself to mean
-            // bad feedback. Migrate that legacy schema explicitly so those
-            // rows retain their meaning instead of becoming neutral scores.
-            var feedbackHasQualityScore = false
-            var feedbackColumns: OpaquePointer?
-            if sqlite3_prepare_v2(db, "PRAGMA table_info(recognition_feedback);", -1, &feedbackColumns, nil) == SQLITE_OK {
-                while sqlite3_step(feedbackColumns) == SQLITE_ROW {
-                    if let name = sqlite3_column_text(feedbackColumns, 1), String(cString: name) == "quality_score" {
-                        feedbackHasQualityScore = true
-                        break
-                    }
-                }
-                sqlite3_finalize(feedbackColumns)
-            }
-            if !feedbackHasQualityScore,
-               sqlite3_exec(
-                   db,
-                   "ALTER TABLE recognition_feedback ADD COLUMN quality_score INTEGER NOT NULL DEFAULT 0;",
-                   nil,
-                   nil,
-                   nil
-               ) == SQLITE_OK {
-                sqlite3_exec(db, "UPDATE recognition_feedback SET quality_score = -1;", nil, nil, nil)
-            }
-            sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_feedback_record_id ON recognition_feedback(record_id);", nil, nil, nil)
-
-            let revisionTableSQL = """
-            CREATE TABLE IF NOT EXISTS recognition_revisions (
-                id TEXT PRIMARY KEY,
-                source_record_id TEXT NOT NULL,
-                sequence INTEGER NOT NULL,
-                created_at TEXT NOT NULL,
-                instruction_text TEXT NOT NULL,
-                before_text TEXT NOT NULL,
-                after_text TEXT NOT NULL,
-                intent TEXT NOT NULL,
-                scope_kind TEXT NOT NULL,
-                status TEXT NOT NULL,
-                undone_at TEXT,
-                asr_provider TEXT,
-                asr_model TEXT,
-                llm_provider TEXT,
-                llm_model TEXT,
-                asr_duration_seconds REAL,
-                llm_duration_seconds REAL,
-                validation_trace TEXT,
-                user_edited_text TEXT,
-                user_edit_status TEXT,
-                user_edit_observed_at TEXT,
-                user_edit_version INTEGER,
-                FOREIGN KEY(source_record_id)
-                    REFERENCES recognition_history(id)
-                    ON DELETE CASCADE,
-                UNIQUE(source_record_id, sequence)
-            );
-            """
-            sqlite3_exec(db, revisionTableSQL, nil, nil, nil)
-            sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_revisions_source_sequence ON recognition_revisions(source_record_id, sequence ASC);", nil, nil, nil)
-
-            // Migration: add character_count column if it doesn't exist (for existing databases)
-            let alterSQL = "ALTER TABLE recognition_history ADD COLUMN character_count INTEGER;"
-            sqlite3_exec(db, alterSQL, nil, nil, nil)
-
-            // Migration: add asr_provider column if it doesn't exist
-            let alterASRSQL = "ALTER TABLE recognition_history ADD COLUMN asr_provider TEXT;"
-            sqlite3_exec(db, alterASRSQL, nil, nil, nil)
-
-            // Migration: add asr_model column if it doesn't exist
-            let alterASRModelSQL = "ALTER TABLE recognition_history ADD COLUMN asr_model TEXT;"
-            sqlite3_exec(db, alterASRModelSQL, nil, nil, nil)
-
-            // Versioned privacy-safe metadata for expanded Intelli Sense history details.
-            let alterIntelliSenseTraceSQL = "ALTER TABLE recognition_history ADD COLUMN intelli_sense_trace TEXT;"
-            sqlite3_exec(db, alterIntelliSenseTraceSQL, nil, nil, nil)
-
-            // Freeze the LLM actually used by this record. These follow the
-            // trace column so new and migrated databases keep identical SELECT * indexes.
-            let alterLLMProviderSQL = "ALTER TABLE recognition_history ADD COLUMN llm_provider TEXT;"
-            sqlite3_exec(db, alterLLMProviderSQL, nil, nil, nil)
-            let alterLLMModelSQL = "ALTER TABLE recognition_history ADD COLUMN llm_model TEXT;"
-            sqlite3_exec(db, alterLLMModelSQL, nil, nil, nil)
-
-            let alterASRDurationSQL = "ALTER TABLE recognition_history ADD COLUMN asr_duration_seconds REAL;"
-            sqlite3_exec(db, alterASRDurationSQL, nil, nil, nil)
-            let alterLLMDurationSQL = "ALTER TABLE recognition_history ADD COLUMN llm_duration_seconds REAL;"
-            sqlite3_exec(db, alterLLMDurationSQL, nil, nil, nil)
-
-            // User-edit evidence fields are appended in the same order for new
-            // and migrated databases because row decoding uses stable indexes.
-            sqlite3_exec(db, "ALTER TABLE recognition_history ADD COLUMN user_edited_text TEXT;", nil, nil, nil)
-            sqlite3_exec(db, "ALTER TABLE recognition_history ADD COLUMN user_edit_status TEXT;", nil, nil, nil)
-            sqlite3_exec(db, "ALTER TABLE recognition_history ADD COLUMN user_edit_observed_at TEXT;", nil, nil, nil)
-            sqlite3_exec(db, "ALTER TABLE recognition_history ADD COLUMN user_edit_version INTEGER;", nil, nil, nil)
-
-            // Replacement provenance (#300), appended after every existing column. Rows
-            // are decoded by position, so a build that predates these columns still
-            // reads indexes 0-19 unchanged and simply never sees them.
-            sqlite3_exec(db, "ALTER TABLE recognition_history ADD COLUMN post_snippet_text TEXT;", nil, nil, nil)
-            sqlite3_exec(db, "ALTER TABLE recognition_history ADD COLUMN applied_snippets TEXT;", nil, nil, nil)
-
-            // Home dashboard attribution, appended after every existing column so
-            // older builds keep decoding indexes 0-21 unchanged.
-            sqlite3_exec(db, "ALTER TABLE recognition_history ADD COLUMN processing_mode_id TEXT;", nil, nil, nil)
-            sqlite3_exec(db, "ALTER TABLE recognition_history ADD COLUMN target_bundle_id TEXT;", nil, nil, nil)
-            sqlite3_exec(db, "ALTER TABLE recognition_history ADD COLUMN target_app_name TEXT;", nil, nil, nil)
-
-            // Index for ORDER BY created_at DESC pagination
-            sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_history_created_at ON recognition_history(created_at DESC);", nil, nil, nil)
-            // LLM usage history table and indexes
-            let llmUsageTableSQL = """
-            CREATE TABLE IF NOT EXISTS llm_usage_history (
-                id TEXT PRIMARY KEY,
-                created_at TEXT NOT NULL,
-                feature_source TEXT NOT NULL,
-                provider TEXT NOT NULL,
-                model TEXT NOT NULL,
-                prompt_tokens INTEGER NOT NULL,
-                completion_tokens INTEGER NOT NULL,
-                total_tokens INTEGER NOT NULL,
-                duration_seconds REAL NOT NULL,
-                cost_usd REAL NOT NULL,
-                status TEXT NOT NULL,
-                is_estimated INTEGER NOT NULL DEFAULT 0,
-                mode_name TEXT
-            );
-            """
-            sqlite3_exec(db, llmUsageTableSQL, nil, nil, nil)
-            sqlite3_exec(db, "ALTER TABLE llm_usage_history ADD COLUMN mode_name TEXT;", nil, nil, nil)
-            sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_llm_usage_created_at ON llm_usage_history(created_at DESC);", nil, nil, nil)
-            sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage_history(model);", nil, nil, nil)
-            sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_llm_usage_feature ON llm_usage_history(feature_source);", nil, nil, nil)
-
-            // Lazy backfill trigger & cost recalculation
-            Task { [weak self] in
-                await self?.backfillHistoricalLLMUsageIfNeeded()
-                await self?.recalculateZeroCostRecordsIfNeeded()
-                await self?.backfillTargetAppsFromTraces(resolveBundleId: resolveBundleId)
-            }
+            isPrepared = Self.prepare(db, savePolicy)
+            Task { [weak self] in await self?.finishLaunch() }
         } else if let db {
             sqlite3_close_v2(db)
             self.db = nil
@@ -234,6 +65,224 @@ actor HistoryStore: SyncDatabaseHost {
         if let db {
             sqlite3_close_v2(db)
         }
+    }
+
+    // MARK: - Setup
+
+    private func finishLaunch() async {
+        if isPrepared { await runBackfills() } else { startRetrying() }
+    }
+
+    /// A database that was locked at launch gets its missing columns later.
+    /// Without them nothing could be saved for as long as the app runs.
+    func prepareIfNeeded() -> Bool {
+        if isPrepared { return true }
+        guard Self.prepare(db, savePolicy, isRetry: true) else { return false }
+        isPrepared = true
+        DebugFileLogger.log("history: database set up after launch")
+        Task { [weak self] in await self?.runBackfills() }
+        return true
+    }
+
+    private func runBackfills() async {
+        await backfillHistoricalLLMUsageIfNeeded()
+        await recalculateZeroCostRecordsIfNeeded()
+        await backfillTargetAppsFromTraces(resolveBundleId: resolveBundleId)
+    }
+
+    /// One transaction, so a lock is waited for once and not by every statement:
+    /// at launch this runs on the main thread.
+    private static func prepare(_ db: OpaquePointer?, _ policy: HistorySavePolicy, isRetry: Bool = false) -> Bool {
+        defer { setLockWait(policy.readWait, db) }
+        guard let failure = runTransaction(db, wait: policy.shortWait, { createSchema(db) }) else { return true }
+        if !isRetry { DebugFileLogger.log("history: setup failed: \(failure.reason) (\(failure.code))") }
+        return false
+    }
+
+    private static func createSchema(_ db: OpaquePointer?) -> Bool {
+        var succeeded = true
+        /// Adding a column that is already there is an SQLITE_ERROR. Any other
+        /// error means that a table or column may still be missing.
+        @discardableResult
+        func run(_ sql: String) -> Bool {
+            guard succeeded else { return false }
+            let code = sqlite3_exec(db, sql, nil, nil, nil)
+            if code != SQLITE_OK, code != SQLITE_ERROR { succeeded = false }
+            return code == SQLITE_OK
+        }
+
+        run("PRAGMA cache_size = -2000;")
+
+        let sql = """
+        CREATE TABLE IF NOT EXISTS recognition_history (
+            id TEXT PRIMARY KEY,
+            created_at TEXT NOT NULL,
+            duration_seconds REAL,
+            raw_text TEXT NOT NULL,
+            processing_mode TEXT,
+            processed_text TEXT,
+            final_text TEXT NOT NULL,
+            status TEXT NOT NULL,
+            character_count INTEGER,
+            asr_provider TEXT,
+            asr_model TEXT,
+            intelli_sense_trace TEXT,
+            llm_provider TEXT,
+            llm_model TEXT,
+            asr_duration_seconds REAL,
+            llm_duration_seconds REAL,
+            user_edited_text TEXT,
+            user_edit_status TEXT,
+            user_edit_observed_at TEXT,
+            user_edit_version INTEGER,
+            post_snippet_text TEXT,
+            applied_snippets TEXT,
+            processing_mode_id TEXT,
+            target_bundle_id TEXT,
+            target_app_name TEXT
+        );
+        """
+        run(sql)
+
+        // Keep quality feedback separate from recognition_history so
+        // marking a transcription bad does not change the history schema.
+        let feedbackTableSQL = """
+        CREATE TABLE IF NOT EXISTS recognition_feedback (
+            record_id TEXT PRIMARY KEY,
+            quality_score INTEGER NOT NULL DEFAULT 0,
+            marked_at TEXT NOT NULL,
+            FOREIGN KEY(record_id)
+                REFERENCES recognition_history(id)
+                ON DELETE CASCADE
+        );
+        """
+        run(feedbackTableSQL)
+        // A previous development build used row existence itself to mean
+        // bad feedback. Migrate that legacy schema explicitly so those
+        // rows retain their meaning instead of becoming neutral scores.
+        var feedbackHasQualityScore = false
+        var feedbackColumns: OpaquePointer?
+        if sqlite3_prepare_v2(db, "PRAGMA table_info(recognition_feedback);", -1, &feedbackColumns, nil) == SQLITE_OK {
+            while sqlite3_step(feedbackColumns) == SQLITE_ROW {
+                if let name = sqlite3_column_text(feedbackColumns, 1), String(cString: name) == "quality_score" {
+                    feedbackHasQualityScore = true
+                    break
+                }
+            }
+            sqlite3_finalize(feedbackColumns)
+        }
+        if !feedbackHasQualityScore,
+           run("ALTER TABLE recognition_feedback ADD COLUMN quality_score INTEGER NOT NULL DEFAULT 0;") {
+            run("UPDATE recognition_feedback SET quality_score = -1;")
+        }
+        run("CREATE INDEX IF NOT EXISTS idx_feedback_record_id ON recognition_feedback(record_id);")
+
+        let revisionTableSQL = """
+        CREATE TABLE IF NOT EXISTS recognition_revisions (
+            id TEXT PRIMARY KEY,
+            source_record_id TEXT NOT NULL,
+            sequence INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            instruction_text TEXT NOT NULL,
+            before_text TEXT NOT NULL,
+            after_text TEXT NOT NULL,
+            intent TEXT NOT NULL,
+            scope_kind TEXT NOT NULL,
+            status TEXT NOT NULL,
+            undone_at TEXT,
+            asr_provider TEXT,
+            asr_model TEXT,
+            llm_provider TEXT,
+            llm_model TEXT,
+            asr_duration_seconds REAL,
+            llm_duration_seconds REAL,
+            validation_trace TEXT,
+            user_edited_text TEXT,
+            user_edit_status TEXT,
+            user_edit_observed_at TEXT,
+            user_edit_version INTEGER,
+            FOREIGN KEY(source_record_id)
+                REFERENCES recognition_history(id)
+                ON DELETE CASCADE,
+            UNIQUE(source_record_id, sequence)
+        );
+        """
+        run(revisionTableSQL)
+        run("CREATE INDEX IF NOT EXISTS idx_revisions_source_sequence ON recognition_revisions(source_record_id, sequence ASC);")
+
+        // Migration: add character_count column if it doesn't exist (for existing databases)
+        let alterSQL = "ALTER TABLE recognition_history ADD COLUMN character_count INTEGER;"
+        run(alterSQL)
+
+        // Migration: add asr_provider column if it doesn't exist
+        let alterASRSQL = "ALTER TABLE recognition_history ADD COLUMN asr_provider TEXT;"
+        run(alterASRSQL)
+
+        // Migration: add asr_model column if it doesn't exist
+        let alterASRModelSQL = "ALTER TABLE recognition_history ADD COLUMN asr_model TEXT;"
+        run(alterASRModelSQL)
+
+        // Versioned privacy-safe metadata for expanded Intelli Sense history details.
+        let alterIntelliSenseTraceSQL = "ALTER TABLE recognition_history ADD COLUMN intelli_sense_trace TEXT;"
+        run(alterIntelliSenseTraceSQL)
+
+        // Freeze the LLM actually used by this record. These follow the
+        // trace column so new and migrated databases keep identical SELECT * indexes.
+        let alterLLMProviderSQL = "ALTER TABLE recognition_history ADD COLUMN llm_provider TEXT;"
+        run(alterLLMProviderSQL)
+        let alterLLMModelSQL = "ALTER TABLE recognition_history ADD COLUMN llm_model TEXT;"
+        run(alterLLMModelSQL)
+
+        let alterASRDurationSQL = "ALTER TABLE recognition_history ADD COLUMN asr_duration_seconds REAL;"
+        run(alterASRDurationSQL)
+        let alterLLMDurationSQL = "ALTER TABLE recognition_history ADD COLUMN llm_duration_seconds REAL;"
+        run(alterLLMDurationSQL)
+
+        // User-edit evidence fields are appended in the same order for new
+        // and migrated databases because row decoding uses stable indexes.
+        run("ALTER TABLE recognition_history ADD COLUMN user_edited_text TEXT;")
+        run("ALTER TABLE recognition_history ADD COLUMN user_edit_status TEXT;")
+        run("ALTER TABLE recognition_history ADD COLUMN user_edit_observed_at TEXT;")
+        run("ALTER TABLE recognition_history ADD COLUMN user_edit_version INTEGER;")
+
+        // Replacement provenance (#300), appended after every existing column. Rows
+        // are decoded by position, so a build that predates these columns still
+        // reads indexes 0-19 unchanged and simply never sees them.
+        run("ALTER TABLE recognition_history ADD COLUMN post_snippet_text TEXT;")
+        run("ALTER TABLE recognition_history ADD COLUMN applied_snippets TEXT;")
+
+        // Home dashboard attribution, appended after every existing column so
+        // older builds keep decoding indexes 0-21 unchanged.
+        run("ALTER TABLE recognition_history ADD COLUMN processing_mode_id TEXT;")
+        run("ALTER TABLE recognition_history ADD COLUMN target_bundle_id TEXT;")
+        run("ALTER TABLE recognition_history ADD COLUMN target_app_name TEXT;")
+
+        // Index for ORDER BY created_at DESC pagination
+        run("CREATE INDEX IF NOT EXISTS idx_history_created_at ON recognition_history(created_at DESC);")
+        // LLM usage history table and indexes
+        let llmUsageTableSQL = """
+        CREATE TABLE IF NOT EXISTS llm_usage_history (
+            id TEXT PRIMARY KEY,
+            created_at TEXT NOT NULL,
+            feature_source TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            model TEXT NOT NULL,
+            prompt_tokens INTEGER NOT NULL,
+            completion_tokens INTEGER NOT NULL,
+            total_tokens INTEGER NOT NULL,
+            duration_seconds REAL NOT NULL,
+            cost_usd REAL NOT NULL,
+            status TEXT NOT NULL,
+            is_estimated INTEGER NOT NULL DEFAULT 0,
+            mode_name TEXT
+        );
+        """
+        run(llmUsageTableSQL)
+        run("ALTER TABLE llm_usage_history ADD COLUMN mode_name TEXT;")
+        run("CREATE INDEX IF NOT EXISTS idx_llm_usage_created_at ON llm_usage_history(created_at DESC);")
+        run("CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage_history(model);")
+        run("CREATE INDEX IF NOT EXISTS idx_llm_usage_feature ON llm_usage_history(feature_source);")
+        return succeeded
     }
 
     // MARK: - CRUD
@@ -272,16 +321,19 @@ actor HistoryStore: SyncDatabaseHost {
     }
 
     private func write(_ record: HistoryRecord) -> WriteResult {
+        let result = inTransaction("record", wait: saveWait) { insertRow(record) }
+        if result == .saved { postDidChangeNotification() }
+        return result
+    }
+
+    private func insertRow(_ record: HistoryRecord) -> Bool {
         let sql = """
         INSERT OR REPLACE INTO recognition_history
         (id, created_at, duration_seconds, raw_text, processing_mode, processed_text, final_text, status, character_count, asr_provider, asr_model, intelli_sense_trace, llm_provider, llm_model, asr_duration_seconds, llm_duration_seconds, user_edited_text, user_edit_status, user_edit_observed_at, user_edit_version, post_snippet_text, applied_snippets, processing_mode_id, target_bundle_id, target_app_name)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            logWriteFailure("record")
-            return .failed
-        }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
         defer { sqlite3_finalize(stmt) }
 
         let iso = ISO8601DateFormatter()
@@ -318,12 +370,7 @@ actor HistoryStore: SyncDatabaseHost {
         bindOptional(stmt, 23, record.processingModeId)
         bindOptional(stmt, 24, record.targetBundleId)
         bindOptional(stmt, 25, record.targetAppName)
-        guard sqlite3_step(stmt) == SQLITE_DONE else {
-            logWriteFailure("record")
-            return .failed
-        }
-        postDidChangeNotification()
-        return .saved
+        return sqlite3_step(stmt) == SQLITE_DONE
     }
 
     func fetchAll(limit: Int? = nil, offset: Int = 0) -> [HistoryRecord] {
@@ -511,16 +558,7 @@ actor HistoryStore: SyncDatabaseHost {
     }
 
     func delete(id: String) {
-        let sql = "DELETE FROM recognition_history WHERE id = ?;"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
-        defer { sqlite3_finalize(stmt) }
-        bind(stmt, 1, id)
-        if sqlite3_step(stmt) == SQLITE_DONE {
-            postDidChangeNotification()
-        } else {
-            logWriteFailure("delete")
-        }
+        delete(ids: [id])
     }
 
     /// Deletes multiple rows in one transaction; posts a single change notification on success.
@@ -542,15 +580,14 @@ actor HistoryStore: SyncDatabaseHost {
             }
             return true
         }
-        if deleted { postDidChangeNotification() }
+        if deleted == .saved { postDidChangeNotification() }
     }
 
     func deleteAll() {
-        if sqlite3_exec(db, "DELETE FROM recognition_history;", nil, nil, nil) == SQLITE_OK {
-            postDidChangeNotification()
-        } else {
-            logWriteFailure("delete all")
+        let deleted = inTransaction("delete all") {
+            sqlite3_exec(db, "DELETE FROM recognition_history;", nil, nil, nil) == SQLITE_OK
         }
+        if deleted == .saved { postDidChangeNotification() }
     }
 
     func fetchQualityScores() -> [String: Int] {
@@ -576,7 +613,7 @@ actor HistoryStore: SyncDatabaseHost {
         bind(stmt, 1, recordID)
         sqlite3_bind_int(stmt, 2, Int32(clamping: score))
         bind(stmt, 3, ISO8601DateFormatter().string(from: Date()))
-        guard sqlite3_step(stmt) == SQLITE_DONE else { return false }
+        guard waitingForLock({ sqlite3_step(stmt) }) == SQLITE_DONE else { return false }
         postFeedbackDidChangeNotification()
         return true
     }
@@ -643,7 +680,7 @@ actor HistoryStore: SyncDatabaseHost {
         bindOptional(updateStatement, 3, observedAt.map(iso.string(from:)))
         sqlite3_bind_int(updateStatement, 4, Int32(version))
         bind(updateStatement, 5, recordID)
-        guard sqlite3_step(updateStatement) == SQLITE_DONE, sqlite3_changes(db) > 0 else {
+        guard waitingForLock({ sqlite3_step(updateStatement) }) == SQLITE_DONE, sqlite3_changes(db) > 0 else {
             return false
         }
         postDidChangeNotification()
@@ -683,7 +720,7 @@ actor HistoryStore: SyncDatabaseHost {
             }
             return true
         }
-        guard migrated else { return }
+        guard migrated == .saved else { return }
         NSLog("[HistoryStore] Migrated %d records with character counts", updates.count)
     }
 
@@ -934,30 +971,21 @@ actor HistoryStore: SyncDatabaseHost {
     }
 
     private func write(_ record: RecognitionRevisionRecord) -> WriteResult {
-        var result = WriteResult.failed
-        let committed = inTransaction("revision") {
-            result = insertInTransaction(record)
-            return result == .saved
-        }
-        if committed { postDidChangeNotification() }
-        // Saved but not committed means it was rolled back.
-        return result == .saved && !committed ? .failed : result
+        let result = inTransaction("revision", wait: saveWait) { insertRow(record) }
+        if result == .saved { postDidChangeNotification() }
+        return result
     }
 
-    private func insertInTransaction(_ record: RecognitionRevisionRecord) -> WriteResult {
+    private func insertRow(_ record: RecognitionRevisionRecord) -> Bool {
         // Check if parent record exists
         let checkParentSQL = "SELECT 1 FROM recognition_history WHERE id = ?;"
         var checkStmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, checkParentSQL, -1, &checkStmt, nil) == SQLITE_OK else {
-            return .failed
-        }
+        guard sqlite3_prepare_v2(db, checkParentSQL, -1, &checkStmt, nil) == SQLITE_OK else { return false }
         bind(checkStmt, 1, record.sourceRecordID)
         let parentExists = (sqlite3_step(checkStmt) == SQLITE_ROW)
         sqlite3_finalize(checkStmt)
 
-        guard parentExists else {
-            return .rejected
-        }
+        guard parentExists else { return false }
 
         // Determine sequence
         var sequence = record.sequence
@@ -980,9 +1008,7 @@ actor HistoryStore: SyncDatabaseHost {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, insertSQL, -1, &stmt, nil) == SQLITE_OK else {
-            return .failed
-        }
+        guard sqlite3_prepare_v2(db, insertSQL, -1, &stmt, nil) == SQLITE_OK else { return false }
         defer { sqlite3_finalize(stmt) }
 
         let iso = ISO8601DateFormatter()
@@ -1013,11 +1039,7 @@ actor HistoryStore: SyncDatabaseHost {
             sqlite3_bind_null(stmt, 22)
         }
 
-        guard sqlite3_step(stmt) == SQLITE_DONE else {
-            return .failed
-        }
-
-        return .saved
+        return sqlite3_step(stmt) == SQLITE_DONE
     }
 
     func fetchRevisions(sourceRecordID: String) -> [RecognitionRevisionRecord] {
@@ -1131,7 +1153,7 @@ actor HistoryStore: SyncDatabaseHost {
         bind(stmt, 1, iso.string(from: at))
         bind(stmt, 2, id)
 
-        if sqlite3_step(stmt) == SQLITE_DONE {
+        if waitingForLock({ sqlite3_step(stmt) }) == SQLITE_DONE {
             postDidChangeNotification()
             return true
         }
@@ -1165,7 +1187,7 @@ actor HistoryStore: SyncDatabaseHost {
         sqlite3_bind_int(stmt, 4, Int32(version))
         bind(stmt, 5, revisionID)
 
-        if sqlite3_step(stmt) == SQLITE_DONE {
+        if waitingForLock({ sqlite3_step(stmt) }) == SQLITE_DONE {
             postDidChangeNotification()
             return true
         }
@@ -1179,8 +1201,8 @@ actor HistoryStore: SyncDatabaseHost {
 
     /// Lends the connection to sync for one synchronous step. See `SyncDatabaseHost`.
     func withSyncDatabase<T: Sendable>(_ body: @Sendable (OpaquePointer) throws -> T) throws -> T {
-        guard let db else { throw SyncError.stateUnavailable }
-        return try body(db)
+        guard let db, isPrepared else { throw SyncError.stateUnavailable }
+        return try waitingForLock { try body(db) }
     }
 
     func postDidChangeNotification() {

@@ -185,23 +185,20 @@ extension HistoryStore {
     /// Inserts a new LLM usage entry into the database.
     public func insertLLMUsage(_ record: LLMUsageRecord) {
         save("LLM usage") { store in
-            let result = store.write(record)
+            let result = store.inTransaction("LLM usage", wait: store.saveWait) { store.insertRow(record) }
             if result == .saved { store.postLLMUsageDidChangeNotification() }
             return result
         }
     }
 
-    private func write(_ record: LLMUsageRecord) -> WriteResult {
+    private func insertRow(_ record: LLMUsageRecord) -> Bool {
         let sql = """
         INSERT OR REPLACE INTO llm_usage_history
         (id, created_at, feature_source, provider, model, prompt_tokens, completion_tokens, total_tokens, duration_seconds, cost_usd, status, is_estimated, mode_name)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            logWriteFailure("LLM usage")
-            return .failed
-        }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
         defer { sqlite3_finalize(stmt) }
 
         let iso = ISO8601DateFormatter()
@@ -218,11 +215,7 @@ extension HistoryStore {
         bind(stmt, 11, record.status)
         sqlite3_bind_int(stmt, 12, record.isEstimated ? 1 : 0)
         bindOptional(stmt, 13, record.modeName)
-        guard sqlite3_step(stmt) == SQLITE_DONE else {
-            logWriteFailure("LLM usage")
-            return .failed
-        }
-        return .saved
+        return sqlite3_step(stmt) == SQLITE_DONE
     }
 
     /// Fetches the aggregated report for a given time window.
@@ -492,12 +485,12 @@ extension HistoryStore {
         guard step == SQLITE_DONE else { return }
 
         if !recordsToInsert.isEmpty {
-            // Not marked as completed unless all of it was saved, so the next
-            // launch tries again.
+            // Not marked as completed when the database was the problem, so the
+            // next launch tries again. A row it can never take is left out.
             let saved = inTransaction("LLM usage backfill") {
-                recordsToInsert.allSatisfy { write($0) == .saved }
+                recordsToInsert.allSatisfy { insertRow($0) || !Self.isWorthRetrying(sqlite3_extended_errcode(db)) }
             }
-            guard saved else { return }
+            guard saved == .saved else { return }
             postLLMUsageDidChangeNotification()
             NSLog("[HistoryStore] Backfilled %d historical LLM usage records", recordsToInsert.count)
         }

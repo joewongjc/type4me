@@ -80,13 +80,13 @@ final class HistoryWriteDuringBackupTests: XCTestCase {
         }
         try await background.value
 
-        // A write that outlasted the wait is saved by a retry.
-        var missing = written
-        for _ in 0..<100 {
-            missing = written.subtracting(try savedIDs(path))
-            if missing.isEmpty { break }
+        // A write that outlasted the wait is saved by a retry. Many times the
+        // longest retry interval, for a busy Mac.
+        let deadline = ContinuousClock.now + HistorySavePolicy().longestRetry * 12
+        while await !store.unsavedWrites.isEmpty, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(100))
         }
+        let missing = written.subtracting(try savedIDs(path))
         print("rounds=\(rounds) inserts=\(written.count) overlapping=\(overlapping) lost=\(missing.count) slowest=\(slowest)")
         XCTAssertGreaterThan(overlapping, 0, "No insert overlapped the other access")
         XCTAssertEqual(missing.count, 0, "Lost \(missing.count) of \(written.count) records")

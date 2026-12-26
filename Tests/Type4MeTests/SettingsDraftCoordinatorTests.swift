@@ -166,6 +166,11 @@ final class SettingsDraftCoordinatorTests: XCTestCase {
         window.fakeSheet = nil
         XCTAssertFalse(app.appUpdater.isBusy())
 
+        HistoryStore.shared.oldestUnsavedWrite.withLock { $0 = .now }
+        XCTAssertTrue(app.appUpdater.isBusy())
+        HistoryStore.shared.oldestUnsavedWrite.withLock { $0 = nil }
+        XCTAssertFalse(app.appUpdater.isBusy())
+
         app.appState.barPhase = .recording
         XCTAssertTrue(app.appUpdater.isBusy())
     }
