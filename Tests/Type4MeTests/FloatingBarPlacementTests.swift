@@ -941,9 +941,7 @@ final class FloatingBarPlacementTests: XCTestCase {
 
         // Perform full hide
         controller.hide()
-        // Wait for hide animation (0.25s) to complete orderOut
-        try await Task.sleep(for: .milliseconds(350))
-        XCTAssertFalse(controller.panel.isVisible, "Panel must be ordered out after complete hide")
+        try await waitForAnimation("Panel must be ordered out after complete hide") { !controller.panel.isVisible }
 
         // Secondary show after complete hide must bring panel back
         controller.show()
@@ -959,22 +957,19 @@ final class FloatingBarPlacementTests: XCTestCase {
         controller.show()
         XCTAssertTrue(controller.panel.isVisible)
 
-        // Trigger hide
+        // Call show() right after hide(), so the exit is still running however busy the machine is
         controller.hide()
-        // Mid-flight interruption (hide takes 250ms)
-        try await Task.sleep(for: .milliseconds(50))
         XCTAssertTrue(controller.panel.isVisible)
-
-        // Call show() while fade-out is active
         controller.show()
         XCTAssertTrue(controller.panel.isVisible)
 
-        // Wait beyond original hide deadline (350ms total)
+        // Give the superseded hide completion time to arrive
         try await Task.sleep(for: .milliseconds(350))
 
         // The previous hide completion must be superseded, so the panel must remain visible and opaque
         XCTAssertTrue(controller.panel.isVisible, "Panel must remain visible and not be ordered out by stale hide completion")
-        XCTAssertEqual(controller.panel.alphaValue, 1.0, accuracy: 0.05)
+        try await waitForAnimation("Panel must return to full opacity") { controller.panel.alphaValue >= 0.99 }
+        XCTAssertTrue(controller.panel.isVisible)
     }
 
     @MainActor
@@ -990,9 +985,7 @@ final class FloatingBarPlacementTests: XCTestCase {
         // Panel is displayed for recording session
         controller.show()
         XCTAssertTrue(controller.panel.isVisible)
-        // Wait for entrance fade-in (300ms) to settle
-        try await Task.sleep(for: .milliseconds(450))
-        XCTAssertEqual(controller.panel.alphaValue, 1.0, accuracy: 0.05)
+        try await waitForAnimation("Entrance fade-in must finish") { controller.panel.alphaValue >= 0.99 }
 
         // State transition: recording -> processing (stopRecording triggers onShowPanel)
         appState.stopRecording()
@@ -1001,5 +994,23 @@ final class FloatingBarPlacementTests: XCTestCase {
         // Panel must remain fully visible and NOT zero-reset or flash
         XCTAssertTrue(controller.panel.isVisible)
         XCTAssertEqual(controller.panel.alphaValue, 1.0, accuracy: 0.05, "Panel opacity must stay at full opacity during phase transition")
+    }
+}
+
+extension XCTestCase {
+    /// Waits for the result of an animation instead of its nominal duration,
+    /// which a busy machine can exceed. Fails after 10 seconds.
+    @MainActor
+    func waitForAnimation(
+        _ message: String,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        until condition: () -> Bool
+    ) async throws {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(condition(), message, file: file, line: line)
     }
 }
