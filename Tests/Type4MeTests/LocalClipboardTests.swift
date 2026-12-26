@@ -189,9 +189,12 @@ final class LocalClipboardTests: XCTestCase {
 
     // MARK: - Guard
 
-    /// Text that may still reach the user's other devices. None of it was
-    /// dictated. Add a line here only if that is true of the new one as well;
-    /// everything else goes through `LocalClipboard`.
+    /// Writes that may still reach the user's other devices. None of them
+    /// copies a dictation result, but some can contain pieces of dictated text:
+    /// the description in an issue report may have been dictated, and the log,
+    /// which the report can include, has the arguments of Mac actions. Add a
+    /// line only for diagnostics or fixed text; everything else goes through
+    /// `LocalClipboard`.
     private static let sharedWrites: [String: [String]] = [
         "DebugSettingsTab.swift": [
             "NSPasteboard.general.clearContents()",
@@ -214,6 +217,9 @@ final class LocalClipboardTests: XCTestCase {
         ],
     ]
 
+    /// Reads the sources line by line, so it misses dictated text that is passed
+    /// to a write listed above without changing its line, a `#selector` split
+    /// over lines, and a copy command whose name is put together at run time.
     func testDictatedTextIsWrittenInOnePlace() throws {
         let sources = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -224,6 +230,7 @@ final class LocalClipboardTests: XCTestCase {
             (clearContents|prepareForNewContents|declareTypes|addTypes|writeObjects|writeSelection
             |setString|setPropertyList|setData|copyToPasteboard)\s*[(:]
             | pbcopy | set\ the\ clipboard | \#selector\(NS\w+\.(copy|cut)\(
+            | "(copy|cut):" | PasteboardClear | PasteboardPutItemFlavor
         /#
         var writes: [String: [String]] = [:]
         var scanned = 0
