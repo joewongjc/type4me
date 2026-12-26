@@ -1761,6 +1761,9 @@ final class AppState {
              .selectionAskAnswerCompleted, .selectionAskAnswerFailed:
             // These have a panel of their own.
             return true
+        case .cancelledTextMissing:
+            // About an earlier recording, but it waits until the bar is free.
+            return true
         default:
             return !awaitsRecordingStart
         }
@@ -2098,6 +2101,14 @@ final class AppState {
         segments = []
         showError(L("上一段还在识别", "Still transcribing the last one"))
         return true
+    }
+
+    /// Shown once the bar is free.
+    func showCancelledTextMissing(keptFirstWords: Bool) {
+        showTransientNotification(keptFirstWords
+            ? L("取消的那段只识别出开头", "Only the start of the cancelled recording was transcribed")
+            : L("取消的那段没识别出来", "The cancelled recording couldn't be transcribed"),
+            delay: .seconds(3))
     }
 
     /// Reuses the existing floating-bar completion presentation for a brief,

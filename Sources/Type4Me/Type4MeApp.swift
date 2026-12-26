@@ -345,6 +345,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         guard appState.showStartBlocked() else { break }
                         self.askAnythingRecordingDidEnd(.cancel)
                         self.hotkeyManager.resetActiveState()
+                    case .cancelledTextMissing(let keptFirstWords):
+                        appState.showCancelledTextMissing(keptFirstWords: keptFirstWords)
                     case .finishHint(let hint):
                         appState.recordingFinishHint = hint
                     case .useFinishingLabel:

@@ -151,6 +151,9 @@ enum RecognitionEvent: Sendable {
     case recordingStarted(requestID: Int?)
     /// Nothing is being recorded, because the previous recording is still being finished.
     case startBlocked(requestID: Int?)
+    /// A cancelled recording could not be recognized to the end, not even after the
+    /// session had moved on. Without `keptFirstWords` nothing of it is left.
+    case cancelledTextMissing(keptFirstWords: Bool)
     case finishHint(RecordingFinishHint)
     case useFinishingLabel
     case willInject

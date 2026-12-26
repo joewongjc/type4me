@@ -491,6 +491,17 @@ actor HistoryStore: SyncDatabaseHost {
         return sqlite3_step(stmt) == SQLITE_ROW ? Int(sqlite3_column_int(stmt, 0)) : 0
     }
 
+    /// Overwrites a record, unless it has been deleted since.
+    func replace(_ record: HistoryRecord) {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT 1 FROM recognition_history WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK
+        else { return }
+        bind(stmt, 1, record.id)
+        let exists = sqlite3_step(stmt) == SQLITE_ROW
+        sqlite3_finalize(stmt)
+        if exists { insert(record) }
+    }
+
     func delete(id: String) {
         let sql = "DELETE FROM recognition_history WHERE id = ?;"
         var stmt: OpaquePointer?

@@ -269,8 +269,8 @@ final class RecordingCancellationTests: XCTestCase {
         }
     }
 
-    /// Nothing else brings any text, so neither the limit nor a request for the next
-    /// recording ends this retry.
+    /// Nothing else brings any text, so the limit does not end this retry. The next
+    /// recording does not wait for it: the text follows in the background.
     func testEscapeDuringARetryWithoutTextWaitsForItsResult() async throws {
         for pressedAgain in [false, true] {
             let retryStarted = expectation(description: "retry started")
@@ -283,10 +283,17 @@ final class RecordingCancellationTests: XCTestCase {
 
             await session.abortInjection()
             if pressedAgain { await session.finishCancelledRecordingEarly() }
+            let start = ContinuousClock.now
             await stopTask.value
 
-            let text = await session.stoppedTextForTesting()
-            XCTAssertEqual(text, "retried", "pressed again: \(pressedAgain)")
+            guard pressedAgain else {
+                let text = await session.stoppedTextForTesting()
+                XCTAssertEqual(text, "retried")
+                continue
+            }
+            XCTAssertLessThan(ContinuousClock.now - start, .milliseconds(500))
+            let text = await self.backgroundText(of: session)
+            XCTAssertEqual(text, "retried")
         }
     }
 
@@ -798,6 +805,7 @@ final class RecordingCancellationTests: XCTestCase {
                 _ = await recordNext(session, message)
             }
             await stopTask.value
+            if pressedAgain { await output.waitForHistory(["recovered speech"]) }
 
             XCTAssertEqual(retryCount.withLock { $0 }, 1, message)
             XCTAssertEqual(output.pasteboard.string(forType: .string), "recovered speech", message)
@@ -807,6 +815,178 @@ final class RecordingCancellationTests: XCTestCase {
             XCTAssertEqual(output.typed.withLock { $0 }, 0, message)
             await session.cancelRecording()
         } }
+    }
+
+    // MARK: - Escape before the first text, with a network that stalls
+
+    /// Sending succeeded, but the audio is stuck in the network, and the first word
+    /// arrives only after Escape. The rest of the recording must not get lost, and the
+    /// next one must not have to wait for it.
+    func testRecordingCancelledBeforeItsFirstTextIsCompleted() async throws {
+        struct Case {
+            let name: String
+            /// After Escape. Nothing arrives if nil.
+            let firstWord: Duration?
+            let pressedAgain: Bool
+            var retryTime: Duration = .seconds(1)
+            let maxWait: Duration
+            var policy = ClipboardOutputPolicy.cancelProcessed
+        }
+        let cases = [
+            // What follows would come after the limit.
+            Case(name: "first word just before the limit", firstWord: .milliseconds(2800), pressedAgain: false,
+                 maxWait: .milliseconds(4600)),
+            Case(name: "first word, slow retry", firstWord: .milliseconds(2800), pressedAgain: false,
+                 retryTime: .milliseconds(4500), maxWait: .milliseconds(6800)),
+            Case(name: "no text", firstWord: nil, pressedAgain: false, maxWait: .milliseconds(4600)),
+            Case(name: "no text, pressed again", firstWord: nil, pressedAgain: true, maxWait: .milliseconds(3700)),
+            Case(name: "first word, pressed again", firstWord: .milliseconds(1500), pressedAgain: true,
+                 maxWait: .milliseconds(2000), policy: .neverCopy),
+        ]
+        for item in cases {
+            let message = item.name
+            let policy = item.policy
+            let output = OutputStub()
+            defer { output.remove() }
+            let session = Self.isolatedSession(injectionEngine: output.engine, historyStore: output.history)
+            let retryCount = OSAllocatedUnfairLock(initialState: 0)
+            try await prepareStop(
+                of: session, client: FinishingASRStub(), retryCount: retryCount, provider: .volcano, policy: policy,
+                retryResult: "the whole sentence", retryTime: item.retryTime, recordedFor: 2, capturesOutput: false
+            )
+            let start = ContinuousClock.now
+            await session.abortInjection()
+            let stopTask = Task { await session.stopRecording() }
+            if let firstWord = item.firstWord {
+                Task {
+                    try await Task.sleep(for: firstWord)
+                    await session.ingestASREventForTesting(.transcript(Self.partial("the")))
+                }
+            }
+            if item.pressedAgain {
+                try await Task.sleep(for: .milliseconds(370))
+                _ = await recordNext(session, message)
+                XCTAssertLessThan(ContinuousClock.now - start, item.maxWait, message)
+            }
+            await stopTask.value
+            XCTAssertLessThan(ContinuousClock.now - start, item.maxWait, message)
+            await output.waitForHistory(["the whole sentence"])
+
+            let records = await output.history.fetchAll()
+            XCTAssertEqual(records.map(\.rawText), ["the whole sentence"], message)
+            XCTAssertEqual(records.map(\.finalText), ["the whole sentence"], message)
+            XCTAssertEqual(records.map(\.characterCount), ["the whole sentence".count], message)
+            XCTAssertEqual(records.map(\.status), [policy.cancelledHistoryStatus], message)
+            XCTAssertEqual(
+                output.pasteboard.string(forType: .string),
+                policy == .neverCopy ? "copied before" : "the whole sentence", message
+            )
+            XCTAssertEqual(retryCount.withLock { $0 }, 1, message)
+            XCTAssertEqual(output.typed.withLock { $0 }, 0, message)
+            if item.pressedAgain {
+                let state = await session.state
+                XCTAssertEqual(state, .recording, message)
+            }
+            await session.cancelRecording()
+        }
+    }
+
+    /// The server had everything and has finished, so there is nothing to repeat.
+    func testFinishedRecordingCancelledBeforeItsFirstTextIsNotRepeated() async throws {
+        let silence = VolcProtocolError.serverError(code: VolcProtocolError.emptyAudioCode, message: "")
+        let cases: [(String, [RecognitionEvent], String?)] = [
+            ("complete text", [.transcript(RecognitionTranscript(
+                confirmedSegments: [], partialText: "", authoritativeText: "all of it", isFinal: true
+            )), .completed], "all of it"),
+            ("no speech", [.completed], nil),
+            ("empty audio", [.error(silence)], nil),
+        ]
+        try await inParallel(cases) { name, events, expected in
+            let retryCount = OSAllocatedUnfairLock(initialState: 0)
+            let session = try await self.makeSession(
+                client: FinishingASRStub(), retryCount: retryCount, provider: .volcano,
+                retryResult: "repeated", recordedFor: 2
+            )
+            await session.setOnASREvent { event in
+                if case .cancelledTextMissing = event { XCTFail(name) }
+            }
+            await session.abortInjection()
+            let stopTask = Task { await session.stopRecording() }
+            try await Task.sleep(for: .milliseconds(300))
+            for event in events { await session.ingestASREventForTesting(event) }
+            await stopTask.value
+
+            let text = await session.stoppedTextForTesting()
+            XCTAssertEqual(text, expected, name)
+            XCTAssertEqual(retryCount.withLock { $0 }, 0, name)
+        }
+    }
+
+    /// Something copied in the meantime stays on the clipboard; the text is in the history.
+    func testTextCompletedInTheBackgroundLeavesANewerClipboardAlone() async throws {
+        let output = OutputStub()
+        defer { output.remove() }
+        let session = Self.isolatedSession(injectionEngine: output.engine, historyStore: output.history)
+        try await prepareStop(
+            of: session, client: FinishingASRStub(), retryCount: OSAllocatedUnfairLock(initialState: 0),
+            provider: .volcano, retryResult: "the whole sentence", retryTime: .seconds(2), capturesOutput: false
+        )
+        await session.abortInjection()
+        Task { await session.stopRecording() }
+        try await Task.sleep(for: .milliseconds(100))
+        await session.ingestASREventForTesting(.transcript(Self.partial("the")))
+        _ = await recordNext(session, "newer clipboard")
+        XCTAssertEqual(output.pasteboard.string(forType: .string), "the")
+        output.pasteboard.clearContents()
+        output.pasteboard.setString("copied since", forType: .string)
+
+        await output.waitForHistory(["the whole sentence"])
+        XCTAssertEqual(output.pasteboard.string(forType: .string), "copied since")
+        await session.cancelRecording()
+    }
+
+    /// The network stays down. The recording is tried twice, and the bar says that text
+    /// is missing as soon as it is free.
+    @MainActor
+    func testRecordingThatCannotBeCompletedIsReported() async throws {
+        for firstWord in [true, false] {
+            let retryCount = OSAllocatedUnfairLock(initialState: 0)
+            let output = OutputStub()
+            defer { output.remove() }
+            let session = Self.isolatedSession(injectionEngine: output.engine, historyStore: output.history)
+            try await prepareStop(
+                of: session, client: FinishingASRStub(emitsError: !firstWord), retryCount: retryCount,
+                provider: .volcano, capturesOutput: false
+            )
+            let app = AppState()
+            let missing = expectation(description: "reported")
+            await session.abortInjection()
+            Task { await session.stopRecording() }
+            try await Task.sleep(for: .milliseconds(100))
+            if firstWord { await session.ingestASREventForTesting(.transcript(Self.partial("the"))) }
+            _ = await recordNext(session, "first word: \(firstWord)")
+            app.startRecording()
+            await session.setOnASREvent { event in
+                guard case .cancelledTextMissing(let keptFirstWords) = event else { return }
+                Task { @MainActor in
+                    XCTAssertTrue(app.accepts(event))
+                    app.showCancelledTextMissing(keptFirstWords: keptFirstWords)
+                    missing.fulfill()
+                }
+            }
+            await fulfillment(of: [missing], timeout: 5)
+
+            XCTAssertEqual(retryCount.withLock { $0 }, 2)
+            XCTAssertEqual(app.barPhase, .preparing, "the next recording keeps the bar")
+            app.cancel()
+            XCTAssertEqual(app.barPhase, .done)
+            XCTAssertEqual(app.feedbackMessage, firstWord
+                ? L("取消的那段只识别出开头", "Only the start of the cancelled recording was transcribed")
+                : L("取消的那段没识别出来", "The cancelled recording couldn't be transcribed"))
+            let records = await output.history.fetchAll()
+            XCTAssertEqual(records.map(\.finalText), firstWord ? ["the"] : [])
+            await session.cancelRecording()
+        }
     }
 
     /// Only punctuation, which the mode removes: as if nothing had been recognized,
@@ -1741,38 +1921,61 @@ final class RecordingCancellationTests: XCTestCase {
     /// too long, the bar says why nothing is recorded, and its text is kept.
     @MainActor
     func testShortcutSaysThatACancelledRecordingIsStillBeingFinished() async throws {
-        // An upload, and a stream that never connected and is recognized again.
-        try await inParallel([ASRRecognitionMode.batch, .streaming]) { @MainActor mode in
-            let session = try await self.makeSession(
-                client: FinishingASRStub(finalText: "uploaded speech", endAudioTime: .milliseconds(6500)),
-                retryCount: OSAllocatedUnfairLock(initialState: 0), recognitionMode: mode,
-                policy: .cancelProcessed, connected: mode == .batch, retryResult: "uploaded speech",
-                retryTime: .milliseconds(6500), audioEngine: MockAudioCaptureEngine()
-            )
-            let shortcut = ShortcutStub(session: session, style: .toggle)
-            await shortcut.bar.follow(session)
-            shortcut.showRecording()
-            try shortcut.pressEscape()
-            try await Task.sleep(for: .milliseconds(370))
-            XCTAssertEqual(shortcut.bar.app.barPhase, .processing)
+        let session = try await makeSession(
+            client: FinishingASRStub(finalText: "uploaded speech", endAudioTime: .milliseconds(6500)),
+            retryCount: OSAllocatedUnfairLock(initialState: 0), recognitionMode: .batch,
+            policy: .cancelProcessed, audioEngine: MockAudioCaptureEngine()
+        )
+        let shortcut = ShortcutStub(session: session, style: .toggle)
+        await shortcut.bar.follow(session)
+        shortcut.showRecording()
+        try shortcut.pressEscape()
+        try await Task.sleep(for: .milliseconds(370))
+        XCTAssertEqual(shortcut.bar.app.barPhase, .processing)
 
-            try shortcut.press()
-            await shortcut.requestTask?.value
-            try await Task.sleep(for: .milliseconds(50))
-            XCTAssertEqual(shortcut.bar.app.barPhase, .error)
+        try shortcut.press()
+        await shortcut.requestTask?.value
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(shortcut.bar.app.barPhase, .error)
 
-            let ready = await session.awaitIdle()
-            XCTAssertTrue(ready)
-            let text = await session.stoppedTextForTesting()
-            XCTAssertEqual(text, "uploaded speech")
-            await session.setInjectedASRClientForTesting(FinishingASRStub())
-            try shortcut.press()
-            await shortcut.requestTask?.value
-            XCTAssertEqual(shortcut.requests, 2)
-            let state = await session.state
-            XCTAssertEqual(state, .recording)
-            await session.cancelRecording()
-        }
+        let ready = await session.awaitIdle()
+        XCTAssertTrue(ready)
+        let text = await session.stoppedTextForTesting()
+        XCTAssertEqual(text, "uploaded speech")
+        await session.setInjectedASRClientForTesting(FinishingASRStub())
+        try shortcut.press()
+        await shortcut.requestTask?.value
+        XCTAssertEqual(shortcut.requests, 2)
+        let state = await session.state
+        XCTAssertEqual(state, .recording)
+        await session.cancelRecording()
+    }
+
+    /// A stream that never connected is recognized again. That may take as long as it
+    /// likes: the shortcut records at once, and the text follows.
+    @MainActor
+    func testShortcutRecordsWhileACancelledRecordingIsRecognizedAgain() async throws {
+        let session = try await makeSession(
+            client: FinishingASRStub(), retryCount: OSAllocatedUnfairLock(initialState: 0),
+            connected: false, retryResult: "recovered speech", retryTime: .seconds(2), audioEngine: MockAudioCaptureEngine()
+        )
+        let shortcut = ShortcutStub(session: session, style: .toggle)
+        await shortcut.bar.follow(session)
+        shortcut.showRecording()
+        try shortcut.pressEscape()
+        try await Task.sleep(for: .milliseconds(370))
+        await session.setInjectedASRClientForTesting(FinishingASRStub())
+
+        let start = ContinuousClock.now
+        try shortcut.press()
+        await shortcut.requestTask?.value
+        XCTAssertLessThan(ContinuousClock.now - start, .milliseconds(500))
+        let state = await session.state
+        XCTAssertEqual(state, .recording)
+        let text = await backgroundText(of: session)
+        XCTAssertEqual(text, "recovered speech")
+        XCTAssertEqual(shortcut.bar.app.barPhase, .recording)
+        await session.cancelRecording()
     }
 
     /// Without Escape, or if it did not cancel anything, the bar stays taken.
@@ -1802,6 +2005,14 @@ final class RecordingCancellationTests: XCTestCase {
         }
         app.startReviseRecording()
         XCTAssertFalse(app.outputWasCancelled)
+    }
+
+    private func backgroundText(of session: RecognitionSession) async -> String? {
+        for _ in 0..<100 {
+            if let text = await session.backgroundTextForTesting { return text }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return nil
     }
 
     private func inParallel<Item>(
@@ -1839,7 +2050,8 @@ final class RecordingCancellationTests: XCTestCase {
         RecognitionSession(
             audioEngine: audioEngine, injectionEngine: injectionEngine, historyStore: historyStore,
             intelliSenseSettingsLoader: { IntelliSenseSettings() },
-            capturePromptContext: { _ in onSelectionRead(); return .empty }
+            capturePromptContext: { _ in onSelectionRead(); return .empty },
+            sendWarmUpRequest: { _ in }
         )
     }
 
@@ -1930,6 +2142,15 @@ private final class OutputStub {
             insertIntoOwnView: { [typed] _ in typed.withLock { $0 += 1 }; return true },
             postKeyPair: { [typed] _, _ in typed.withLock { $0 += 1 }; return true }
         )
+    }
+
+    /// The clipboard is written right after the history.
+    func waitForHistory(_ texts: [String]) async {
+        for _ in 0..<100 {
+            if await history.fetchAll().map(\.finalText) == texts { break }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        try? await Task.sleep(for: .milliseconds(100))
     }
 
     func remove() {

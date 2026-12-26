@@ -203,6 +203,14 @@ final class TextInjectionEngine: @unchecked Sendable {
         pending.snapshot.restore(to: pasteboard, expectedChangeCount: pending.changeCount)
     }
 
+    var clipboardChangeCount: Int { pasteboard.changeCount }
+
+    /// Leaves the clipboard alone if anything was copied after `changeCount`.
+    func replaceClipboard(with text: String, ifUnchangedSince changeCount: Int) {
+        guard pasteboard.changeCount == changeCount else { return }
+        copyToClipboard(text)
+    }
+
     /// Copy text to the system clipboard (used at session end). Without any text the
     /// clipboard keeps what it has.
     func copyToClipboard(_ text: String, transient: Bool = false) {
