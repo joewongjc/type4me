@@ -80,6 +80,7 @@ private final class CorrectionLearningPanel: NSPanel {
 final class CorrectionLearningPanelController {
     private let panel: CorrectionLearningPanel
     private let state = CorrectionLearningPanelState()
+    private let fader = WindowFader()
     private var lifecycleTask: Task<Void, Never>?
     private var generation = 0
 
@@ -110,11 +111,7 @@ final class CorrectionLearningPanelController {
         panel.positionBesideFloatingBar()
         panel.alphaValue = 0
         panel.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.2
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().alphaValue = 1
-        }
+        fader.fade(panel, to: 1, duration: 0.2, timing: .easeOut)
 
         scheduleAutoIgnore()
     }
@@ -145,17 +142,7 @@ final class CorrectionLearningPanelController {
         state.onIgnore = nil
         state.isPresented = false
         guard panel.isVisible else { return }
-        let expectedGeneration = generation
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.16
-            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            panel.animator().alphaValue = 0
-        }, completionHandler: { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.generation == expectedGeneration else { return }
-                self.panel.orderOut(nil)
-            }
-        })
+        fader.fade(panel, to: 0, duration: 0.16, timing: .easeIn) { [panel] in panel.orderOut(nil) }
     }
 
     private func scheduleAutoIgnore() {
