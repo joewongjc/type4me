@@ -280,6 +280,7 @@ case_slowstart() {
     if [ "$SLOW_START" -le 170 ]; then
         check "$1" "previous version kept until the new one reports in" eval "! no_leftovers $1"
         for _ in $(seq 40); do no_leftovers "$1" && break; sleep 0.3; done
+        wait_for "$1" "open -W gone" 10 || true
         check "$1" "open -W did not return before 2.0 was up" before "$1" "\[2.0 .*launched" "open -W gone"
     elif [ "$SLOW_START" -ge 190 ]; then
         check "$1" "the installer stopped waiting after 3 minutes, not earlier" within "$1" "open -W started" "open -W gone" 175 195
