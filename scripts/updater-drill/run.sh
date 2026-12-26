@@ -340,8 +340,9 @@ case_olderoffered() {
     check "$1" "an older version is not offered" eval "has $1 'nothing to install' && is_version $1 1.0"
 }
 # hold_device <case>: reads the device of the mounted disk image until 2 seconds
-# after its volume was unmounted. The installer is stopped in short steps, or it
-# would be done with the image before this can open it.
+# after the installer's first attempt to detach it is over. That takes several
+# seconds when another program is slow to agree, and must not succeed. The installer
+# is stopped in short steps, or it would be done with the image before this can open it.
 hold_device() {
     local state image installer device="" step deadline=$((SECONDS + 60))
     state="$(state_dir "$1")"; image="$state/Type4Me-v2.0-cloud.dmg"
@@ -364,6 +365,11 @@ hold_device() {
     [ -n "$device" ] || return 0
     note "$1" "holding $device"
     while mount | grep -F "$state/mount" >/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.1; done
+    # The installer gives up after 20 seconds, and still has to detach it by its device.
+    [ "$deadline" -lt $((SECONDS + 10)) ] || deadline=$((SECONDS + 10))
+    while ps -axww -o args= | grep -F "hdiutil detach $state/mount" | grep -vF grep >/dev/null \
+        && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.1; done
+    note "$1" "the first attempt to detach it is over"
     sleep 2
     note "$1" "attached while held: $(attached "$image" | grep -c . || true)"
     exec 7<&-
@@ -372,6 +378,7 @@ case_inuse() { # something reads the disk image's device while it is detached
     make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY"; publish "$1" 2.0 "$OUT/new/$1.app"
     hold_device "$1" & start "$1" DrillBusySeconds=45
     wait_until_ready "$1" || true
+    cp "$(state_dir "$1")/update.log" "$OUT/cases/$1/update-when-ready.log" || true
     check "$1" "the image stayed attached while its device was in use" has "$1" "attached while held: 1"
     check "$1" "then detached by the name of its device" grep "The disk image was detached as /dev/disk" "$(state_dir "$1")/update.log"
     check "$1" "not attached any more" none_attached "$(state_dir "$1")/"
