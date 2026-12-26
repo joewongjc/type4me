@@ -10,10 +10,12 @@ actor CartesiaASRClient: SpeechRecognizer {
     private var eventContinuation: AsyncStream<RecognitionEvent>.Continuation?
     private var stream: AsyncStream<RecognitionEvent>?
     private var confirmedSegments: [String] = []
-    /// Cartesia may finalize individual transcript chunks while the microphone
-    /// remains open. Only the explicit `finalize` we send on key release ends
-    /// the app's recording session.
-    private var awaitingFinalization = false
+    /// Set once `finalize` is sent. Its `flush_done` ends the session; final
+    /// chunks do not, because more of them can follow.
+    private var didRequestFinalize = false
+
+    /// Cartesia sends final chunks all the time, also parts of words.
+    nonisolated var marksEverySentenceFinal: Bool { true }
 
     var events: AsyncStream<RecognitionEvent> {
         if let stream { return stream }
@@ -31,7 +33,7 @@ actor CartesiaASRClient: SpeechRecognizer {
         self.stream = stream
         eventContinuation = continuation
         confirmedSegments = []
-        awaitingFinalization = false
+        didRequestFinalize = false
 
         let url = try CartesiaProtocol.buildWebSocketURL(config: config, options: options)
         var request = URLRequest(url: url)
@@ -50,7 +52,7 @@ actor CartesiaASRClient: SpeechRecognizer {
 
     func endAudio() async throws {
         guard let webSocketTask else { return }
-        awaitingFinalization = true
+        didRequestFinalize = true
         try await webSocketTask.send(.string("finalize"))
     }
 
@@ -63,7 +65,7 @@ actor CartesiaASRClient: SpeechRecognizer {
         eventContinuation = nil
         stream = nil
         confirmedSegments = []
-        awaitingFinalization = false
+        didRequestFinalize = false
     }
 
     private func startReceiveLoop() {
@@ -93,20 +95,15 @@ actor CartesiaASRClient: SpeechRecognizer {
             case .string(let value): data = Data(value.utf8)
             @unknown default: return
             }
+            if didRequestFinalize, CartesiaProtocol.isFlushDone(data) {
+                eventContinuation?.yield(.completed)
+                // The connection may still report an error, which no longer matters.
+                eventContinuation?.finish()
+                return
+            }
             guard let update = try CartesiaProtocol.makeTranscriptUpdate(from: data, confirmedSegments: confirmedSegments) else { return }
             confirmedSegments = update.confirmedSegments
-            let completesRecording = awaitingFinalization && update.transcript.isFinal
-            let transcript = RecognitionTranscript(
-                confirmedSegments: update.transcript.confirmedSegments,
-                partialText: update.transcript.partialText,
-                authoritativeText: update.transcript.authoritativeText,
-                isFinal: completesRecording
-            )
-            eventContinuation?.yield(.transcript(transcript))
-            if completesRecording {
-                awaitingFinalization = false
-                eventContinuation?.yield(.completed)
-            }
+            eventContinuation?.yield(.transcript(update.transcript))
         } catch {
             eventContinuation?.yield(.error(error))
         }

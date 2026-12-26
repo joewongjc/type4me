@@ -41,4 +41,11 @@ final class CartesiaProtocolTests: XCTestCase {
         XCTAssertEqual(final?.transcript.authoritativeText, "Hello world")
         XCTAssertTrue(final?.transcript.isFinal == true)
     }
+
+    func testOnlyFlushDoneAnswersFinalize() throws {
+        let flushDone = Data(#"{"type":"flush_done","is_final":false,"request_id":"r"}"#.utf8)
+        XCTAssertTrue(CartesiaProtocol.isFlushDone(flushDone))
+        XCTAssertNil(try CartesiaProtocol.makeTranscriptUpdate(from: flushDone, confirmedSegments: ["One."]))
+        XCTAssertFalse(CartesiaProtocol.isFlushDone(Data(#"{"type":"transcript","is_final":true,"text":"flush_done"}"#.utf8)))
+    }
 }
