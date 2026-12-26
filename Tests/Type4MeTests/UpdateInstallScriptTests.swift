@@ -337,6 +337,66 @@ final class UpdateInstallScriptTests: XCTestCase {
         XCTAssertEqual(installedVersion, "2.0")
     }
 
+    /// While other images come and go, the system's list is sometimes incomplete.
+    func testDetachesByDeviceAlthoughTheListLeftTheImageOutOnce() throws {
+        try wrapHdiutil(onAttach: Self.holdDevice, onDetach: """
+        case "$*" in *" $device") touch "$root/release"; while [ -e "$root/held" ]; do /bin/sleep 0.1; done ;; esac
+        """, otherwise: """
+        if [ "$1" = info ] && mkdir "$root/left-out"; then
+            real-hdiutil info | awk -v device="$(cat "$root/device")" 'index($1, device) != 1'
+            exit 0
+        fi
+        """)
+        let dmg = try makeDMG(version: "2.0")
+        defer { try? release(); try? detachImage(dmg) }
+        let run = try install(dmg: dmg, overrides: ["CONFIRM": "2.0"])
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("left-out").path))
+        XCTAssertTrue(try XCTUnwrap(detachCalls.last).hasSuffix(" " + attachedDevice()))
+        XCTAssertFalse(try isAttached(dmg))
+        XCTAssertEqual(run.status, 0)
+        XCTAssertEqual(installedVersion, "2.0")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stateURL.path))
+    }
+
+    /// Unlike above, there still is a device of that name.
+    func testLeavesADeviceAloneThatIsListedForAnotherImage() throws {
+        try wrapHdiutil(onAttach: Self.holdDevice, otherwise: """
+        if [ "$1" = info ]; then
+            [ ! -e "$(cat "$root/device")" ] || touch "$root/still-there"
+            printf 'image-path      : /Users/someone/Downloads/Other.dmg\\n%s\\tGUID_partition_scheme\\t\\n' "$(cat "$root/device")"
+            exit 0
+        fi
+        """)
+        let dmg = try makeDMG(version: "2.0")
+        defer { try? release(); try? detachImage(dmg) }
+        let run = try install(dmg: dmg, overrides: ["CONFIRM": "2.0"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("still-there").path))
+        XCTAssertFalse(detachCalls.isEmpty)
+        XCTAssertEqual(detachCalls.filter { $0.contains("/dev/") }, [])
+        XCTAssertTrue(try isAttached(dmg))
+        XCTAssertEqual(run.status, 0)
+        XCTAssertEqual(installedVersion, "2.0")
+    }
+
+    /// Detaching reported an error, but nothing has the device's name any more.
+    func testDoesNotWaitForAnImageThatIsGone() throws {
+        try wrapHdiutil(onDetach: "status=16")
+        let dmg = try makeDMG(version: "2.0")
+        defer { try? detachImage(dmg) }
+        try recordSleeps()
+        let run = try install(dmg: dmg, overrides: ["CONFIRM": "2.0"])
+        // It sleeps for 0.5 seconds each time before it looks again. Another image can get
+        // the name and be left out of the list, so a few are fine.
+        let slept = try String(contentsOf: root.appendingPathComponent("sleeps"), encoding: .utf8)
+        XCTAssertLessThanOrEqual(slept.components(separatedBy: "0.5\n").count - 1, 3)
+        XCTAssertFalse(detachCalls.isEmpty)
+        XCTAssertEqual(detachCalls.filter { $0.contains("/dev/") }, [])
+        XCTAssertEqual(run.status, 0)
+        XCTAssertEqual(installedVersion, "2.0")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stateURL.path))
+    }
+
     // MARK: - Failures after the app has quit
 
     func testReopensTheAppWhenItIsAlreadyGone() throws {

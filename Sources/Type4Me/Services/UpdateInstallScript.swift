@@ -166,6 +166,15 @@ enum UpdateInstallScript {
             END { exit !found }'
     }
 
+    # is_gone <hdiutil info>: whether $DEVICE is not our disk image any more. While other
+    # images come and go, the system sometimes leaves one out of its list. Missing there
+    # is therefore not enough: another image must have the name, or nothing at all.
+    is_gone() {
+        ! is_ours "$1" || return 1
+        [ -e "$DEVICE" ] || return 0
+        echo "$1" | DEVICE="$DEVICE" awk '$1 == ENVIRON["DEVICE"] { found = 1 } END { exit !found }'
+    }
+
     # detach <seconds>: something else can be reading the device for a moment. The
     # volume is unmounted then, but the image stays attached, and only the name of
     # its device still leads to it. Only without that name, for an image left by an
@@ -185,10 +194,10 @@ enum UpdateInstallScript {
             fi
             if ! images=$(before "$deadline" hdiutil info 2>/dev/null); then
                 sleep 0.5
-            elif ! is_ours "$images"; then
+            elif is_gone "$images"; then
                 log "The disk image is no longer listed as $DEVICE."
                 DEVICE=""
-            elif before "$deadline" hdiutil detach -force "$DEVICE" >/dev/null 2>&1; then
+            elif is_ours "$images" && before "$deadline" hdiutil detach -force "$DEVICE" >/dev/null 2>&1; then
                 log "The disk image was detached as $DEVICE."
                 DEVICE=""
             else
