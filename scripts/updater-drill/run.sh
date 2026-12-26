@@ -211,7 +211,8 @@ watch_open() {
     local deadline=$((SECONDS + 120 + SLOW_START)) seen=0 now
     while [ "$SECONDS" -lt "$deadline" ] && [ ! -e "$OUT/finished" ]; do
         now=0
-        ps -axww -o args= | grep -F "open -W $OUT/cases/$1/" | grep -vF grep >/dev/null && now=1
+        # The app calls /private/tmp and /private/var by their short names.
+        ps -axww -o args= | grep -F "open -W " | grep -vF grep | grep -F "${OUT#/private}/cases/$1/" >/dev/null && now=1
         if [ "$now" != "$seen" ]; then
             [ "$now" = 1 ] && note "$1" "open -W started" || { note "$1" "open -W gone"; return 0; }
             seen=1
@@ -279,6 +280,7 @@ case_slowstart() {
     if [ "$SLOW_START" -le 170 ]; then
         check "$1" "previous version kept until the new one reports in" eval "! no_leftovers $1"
         for _ in $(seq 40); do no_leftovers "$1" && break; sleep 0.3; done
+        wait_for "$1" "open -W gone" 10 || true
         check "$1" "open -W did not return before 2.0 was up" before "$1" "\[2.0 .*launched" "open -W gone"
     elif [ "$SLOW_START" -ge 190 ]; then
         check "$1" "the installer stopped waiting after 3 minutes, not earlier" within "$1" "open -W started" "open -W gone" 175 195
@@ -339,8 +341,9 @@ case_olderoffered() {
     check "$1" "an older version is not offered" eval "has $1 'nothing to install' && is_version $1 1.0"
 }
 # hold_device <case>: reads the device of the mounted disk image until 2 seconds
-# after its volume was unmounted. The installer is stopped in short steps, or it
-# would be done with the image before this can open it.
+# after the installer's first attempt to detach it is over. That takes several
+# seconds when another program is slow to agree, and must not succeed. The installer
+# is stopped in short steps, or it would be done with the image before this can open it.
 hold_device() {
     local state image installer device="" step deadline=$((SECONDS + 60))
     state="$(state_dir "$1")"; image="$state/Type4Me-v2.0-cloud.dmg"
@@ -363,6 +366,11 @@ hold_device() {
     [ -n "$device" ] || return 0
     note "$1" "holding $device"
     while mount | grep -F "$state/mount" >/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.1; done
+    # The installer gives up after 20 seconds, and still has to detach it by its device.
+    [ "$deadline" -lt $((SECONDS + 10)) ] || deadline=$((SECONDS + 10))
+    while ps -axww -o args= | grep -F "hdiutil detach $state/mount" | grep -vF grep >/dev/null \
+        && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.1; done
+    note "$1" "the first attempt to detach it is over"
     sleep 2
     note "$1" "attached while held: $(attached "$image" | grep -c . || true)"
     exec 7<&-
@@ -371,6 +379,7 @@ case_inuse() { # something reads the disk image's device while it is detached
     make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY"; publish "$1" 2.0 "$OUT/new/$1.app"
     hold_device "$1" & start "$1" DrillBusySeconds=45
     wait_until_ready "$1" || true
+    cp "$(state_dir "$1")/update.log" "$OUT/cases/$1/update-when-ready.log" || true
     check "$1" "the image stayed attached while its device was in use" has "$1" "attached while held: 1"
     check "$1" "then detached by the name of its device" grep "The disk image was detached as /dev/disk" "$(state_dir "$1")/update.log"
     check "$1" "not attached any more" none_attached "$(state_dir "$1")/"
