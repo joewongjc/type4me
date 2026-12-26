@@ -168,7 +168,11 @@ private actor LateFinalStub: SpeechRecognizer {
             continuation.finish()
         }
     }
-    private func stopText() { textTask?.cancel() }
+    /// Also waits for the task, which could otherwise still send its text after the final.
+    private func stopText() async {
+        textTask?.cancel()
+        await textTask?.value
+    }
     func disconnect() async {
         finalTask?.cancel()
         textTask?.cancel()
