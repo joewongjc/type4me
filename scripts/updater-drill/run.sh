@@ -211,7 +211,8 @@ watch_open() {
     local deadline=$((SECONDS + 120 + SLOW_START)) seen=0 now
     while [ "$SECONDS" -lt "$deadline" ] && [ ! -e "$OUT/finished" ]; do
         now=0
-        ps -axww -o args= | grep -F "open -W $OUT/cases/$1/" | grep -vF grep >/dev/null && now=1
+        # The app calls /private/tmp and /private/var by their short names.
+        ps -axww -o args= | grep -F "open -W " | grep -vF grep | grep -F "${OUT#/private}/cases/$1/" >/dev/null && now=1
         if [ "$now" != "$seen" ]; then
             [ "$now" = 1 ] && note "$1" "open -W started" || { note "$1" "open -W gone"; return 0; }
             seen=1
