@@ -161,6 +161,7 @@ enum UpdateInstallScript {
     # the name of a device that is gone to the next image, which may be the user's.
     is_ours() {
         echo "$1" | DMG="$DMG_PATH" DEVICE="$DEVICE" awk '
+            /^=====/ { ours = 0 }
             /^image-path/ { ours = index($0, ENVIRON["DMG"]) }
             ours && $1 == ENVIRON["DEVICE"] { found = 1 }
             END { exit !found }'
@@ -189,7 +190,7 @@ enum UpdateInstallScript {
         fi
         while [ -n "$DEVICE" ]; do
             if [ "$SECONDS" -ge "$deadline" ]; then
-                log "The disk image is still attached as $DEVICE."
+                log "The disk image may still be attached as $DEVICE."
                 break
             fi
             if ! images=$(before "$deadline" hdiutil info 2>/dev/null); then

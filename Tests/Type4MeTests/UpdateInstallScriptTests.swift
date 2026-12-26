@@ -302,7 +302,7 @@ final class UpdateInstallScriptTests: XCTestCase {
         XCTAssertEqual(leftovers, [])
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: stateURL.path), ["update.log"])
         let log = try updateLog()
-        XCTAssertTrue(log.contains("still attached as \(try attachedDevice())."), log)
+        XCTAssertTrue(log.contains("may still be attached as \(try attachedDevice())."), log)
         XCTAssertTrue(log.contains("SUCCESS"), log)
     }
 
@@ -340,7 +340,7 @@ final class UpdateInstallScriptTests: XCTestCase {
     /// While other images come and go, the system's list is sometimes incomplete.
     func testDetachesByDeviceAlthoughTheListLeftTheImageOutOnce() throws {
         try wrapHdiutil(onAttach: Self.holdDevice, onDetach: """
-        case "$*" in *" $device") touch "$root/release"; while [ -e "$root/held" ]; do /bin/sleep 0.1; done ;; esac
+        case "$*" in *" $device") touch "$root/release"; wait_for 300 [ ! -e "$root/held" ] ;; esac
         """, otherwise: """
         if [ "$1" = info ] && mkdir "$root/left-out"; then
             real-hdiutil info | awk -v device="$(cat "$root/device")" 'index($1, device) != 1'
@@ -373,6 +373,46 @@ final class UpdateInstallScriptTests: XCTestCase {
         let run = try install(dmg: dmg, overrides: ["CONFIRM": "2.0"])
         XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("still-there").path))
         XCTAssertFalse(detachCalls.isEmpty)
+        XCTAssertEqual(detachCalls.filter { $0.contains("/dev/") }, [])
+        XCTAssertTrue(try isAttached(dmg))
+        XCTAssertEqual(run.status, 0)
+        XCTAssertEqual(installedVersion, "2.0")
+    }
+
+    /// The device can be anything then, such as a USB drive that got the name.
+    func testLeavesADeviceAloneThatIsNeverListed() throws {
+        try wrapHdiutil(onAttach: Self.holdDevice, otherwise: """
+        if [ "$1" = info ]; then
+            real-hdiutil info | awk -v device="$(cat "$root/device")" 'index($1, device) != 1'
+            exit 0
+        fi
+        """)
+        let dmg = try makeDMG(version: "2.0")
+        defer { try? release(); try? detachImage(dmg) }
+        let run = try install(dmg: dmg, overrides: ["CONFIRM": "2.0", "DETACH_TIMEOUT": "3"])
+        XCTAssertFalse(detachCalls.isEmpty)
+        XCTAssertEqual(detachCalls.filter { $0.contains("/dev/") }, [])
+        XCTAssertTrue(try isAttached(dmg))
+        XCTAssertEqual(run.status, 0)
+        XCTAssertNil(run.reason)
+        XCTAssertEqual(installedVersion, "2.0")
+        let log = try updateLog()
+        XCTAssertTrue(log.contains("may still be attached as \(try attachedDevice())."), log)
+    }
+
+    /// The image listed before it is ours, and has no device any more.
+    func testLeavesADeviceAloneThatIsListedWithoutAnImagePath() throws {
+        try wrapHdiutil(onAttach: Self.holdDevice, otherwise: """
+        if [ "$1" = info ]; then
+            touch "$root/looked"
+            printf '=====\\nimage-path      : %s\\n=====\\nimage-type      : read-only disk image\\n%s\\tGUID_partition_scheme\\t\\n' "$DMG_PATH" "$(cat "$root/device")"
+            exit 0
+        fi
+        """)
+        let dmg = try makeDMG(version: "2.0")
+        defer { try? release(); try? detachImage(dmg) }
+        let run = try install(dmg: dmg, overrides: ["CONFIRM": "2.0", "DETACH_TIMEOUT": "3"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("looked").path))
         XCTAssertEqual(detachCalls.filter { $0.contains("/dev/") }, [])
         XCTAssertTrue(try isAttached(dmg))
         XCTAssertEqual(run.status, 0)
