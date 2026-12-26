@@ -56,7 +56,8 @@ final class RecognitionSessionTests: XCTestCase {
     }
 
     func testRecoveryHotkeyRequiresSecondPressToInterrupt() async {
-        let session = RecognitionSession()
+        // Interrupting warms up the connection to the speech service again.
+        let session = RecognitionSession(sendWarmUpRequest: { _ in })
         await session.setState(.recovering)
 
         let first = await session.handleRecoveryHotkeyPress()

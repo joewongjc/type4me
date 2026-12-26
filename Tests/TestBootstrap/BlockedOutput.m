@@ -14,7 +14,7 @@
 
 static NSMutableArray<NSString *> *attempts;
 
-static void blocked(NSString *what) {
+void blocked(NSString *what) {
     @synchronized (NSWorkspace.class) {
         if (attempts == nil) attempts = [NSMutableArray new];
         [attempts addObject:what];
@@ -23,7 +23,8 @@ static void blocked(NSString *what) {
 
 NSArray<NSString *> *type4me_take_blocked_output(void) {
     @synchronized (NSWorkspace.class) {
-        NSArray *taken = attempts ?: @[];
+        NSString *refused = refused_connections();
+        NSArray *taken = [attempts ?: @[] arrayByAddingObjectsFromArray:refused ? @[refused] : @[]];
         attempts = nil;
         return taken;
     }
@@ -229,9 +230,23 @@ static void stay_in_the_background(void) {
     });
 }
 
+/// Attempts QuietSuiteGuard did not see: those of a `@Test` function, and those
+/// made after the last test was checked.
+static void fail_for_late_attempts(void) {
+    @autoreleasepool {
+        NSArray<NSString *> *late = type4me_take_blocked_output();
+        if (late.count == 0) return;
+        fprintf(stderr, "error: Tests tried to %s. Inject a stand-in instead\n",
+                [late componentsJoinedByString:@", "].UTF8String);
+        fflush(NULL);
+        _exit(1);
+    }
+}
+
 /// Runs when the test bundle is loaded, before any test.
 __attribute__((constructor))
 static void block_output(void) {
+    atexit(fail_for_late_attempts);
     @autoreleasepool {
         require_app_in_this_image();
         keep_other_programs_alone();
