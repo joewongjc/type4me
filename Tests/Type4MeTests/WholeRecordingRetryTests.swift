@@ -30,8 +30,20 @@ final class WholeRecordingRetryTests: XCTestCase {
         XCTAssertNil(text)
     }
 
-    func testRecordingWithoutTextFailsTheRetry() async throws {
-        let text = try await retry([.completed])
+    /// Nothing said is an answer, unlike a failure. A new attempt would not change it.
+    func testRecordingWithoutSpeechReturnsAnEmptyText() async throws {
+        let emptyAudio = RecognitionEvent.error(VolcProtocolError.serverError(code: VolcProtocolError.emptyAudioCode, message: nil))
+        for replies in [[.completed], [.transcript(.final([])), .completed], [emptyAudio, .completed]] {
+            let text = try await retry(replies)
+            XCTAssertEqual(text, "")
+        }
+        // The service heard something, or it cannot tell a lost connection from the end.
+        for replies in [[.transcript(.partial("把链接")), .transcript(.final([])), .completed],
+                        [.transcript(.partial("把链接")), emptyAudio, .completed]] {
+            let text = try await retry(replies)
+            XCTAssertNil(text)
+        }
+        let text = try await retry([.completed], finishesWithoutFinal: false)
         XCTAssertNil(text)
     }
 

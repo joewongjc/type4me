@@ -572,6 +572,7 @@ actor RecognitionSession {
         batchFallback: @escaping @Sendable () async -> String?
     ) async {
         sessionGeneration &+= 1
+        resetCancelledWait()
         state = .recording
         currentMode = .direct
         recordingPurpose = .input(.direct)
@@ -1151,6 +1152,9 @@ actor RecognitionSession {
     /// How long a cancelled recording may still wait for text, counted from the
     /// key press.
     static let cancelledWaitLimit: Duration = .seconds(3)
+    /// How much longer it may take to recognize the recording again, before that
+    /// goes on in the background.
+    static let cancelledRetryLimit: Duration = .seconds(3)
     private var cancelledWaitTask: Task<Void, Never>?
     private var cancelledWaitExpired = false
     /// Ends the waits of the stop flow that are running when the limit is reached.
@@ -1159,10 +1163,11 @@ actor RecognitionSession {
     /// finished, so it settles for the text there is.
     private var finishesCancelledEarly = false
     /// The recording is being recognized again and there is no text from before, or
-    /// just the first words. The limit after Escape does not apply then: it would
-    /// lose the recording.
+    /// just the first words. `cancelledWaitLimit` does not apply then: it would lose
+    /// the recording.
     private var retryOutlastsLimit = false
     private var cancelledBeforeAnyText = false
+    private var clipboardCountAtEscape = 0
     /// The service has reported that the recording contains no speech.
     private var serverHeardNoSpeech = false
     private var lastSavedRecordID: String?
@@ -1923,7 +1928,10 @@ actor RecognitionSession {
             discardCommand()
             return true
         }
-        if completionIntent != .cancelled { cancelledBeforeAnyText = lastSpokenText.isEmpty }
+        if completionIntent != .cancelled {
+            cancelledBeforeAnyText = lastSpokenText.isEmpty
+            clipboardCountAtEscape = injectionEngine.clipboardChangeCount
+        }
         completionIntent = .cancelled
         startCancelledWaitLimit()
         interruptActiveLLMWaitForCancellation()
@@ -1979,12 +1987,23 @@ actor RecognitionSession {
             try? await Task.sleep(for: Self.cancelledWaitLimit, tolerance: .milliseconds(100))
             guard !Task.isCancelled else { return }
             await self?.endCancelledWait(generation: generation)
+            try? await Task.sleep(for: Self.cancelledRetryLimit, tolerance: .milliseconds(100))
+            guard !Task.isCancelled else { return }
+            await self?.endCancelledRetry(generation: generation)
         }
     }
 
     private func endCancelledWait(generation: UInt64) {
         guard sessionGeneration == generation, state == .finishing, !retryOutlastsLimit else { return }
         DebugFileLogger.log("stop: cancelled, no longer waiting for text")
+        stopWaitingForText()
+    }
+
+    /// By now the recording is being recognized again. That may go on without the bar.
+    private func endCancelledRetry(generation: UInt64) {
+        guard sessionGeneration == generation, state == .finishing, retryOutlastsLimit, canFinishInBackground
+        else { return }
+        DebugFileLogger.log("stop: cancelled, no longer waiting for the recording to be recognized again")
         stopWaitingForText()
     }
 
@@ -1997,9 +2016,10 @@ actor RecognitionSession {
 
     /// The next recording was requested. A dictation cancelled before is not worth
     /// waiting for: what a streaming provider has recognized so far is kept, and
-    /// the AI is skipped. A recording without any text yet waits for its first text,
-    /// up to the limit after Escape; recognizing it again goes on in the background.
-    /// With a batch provider it waits until the upload is done.
+    /// the AI is skipped. With Volcano a recording without any text yet does not wait
+    /// either, but is recognized again as a whole in the background. With other
+    /// streaming providers it waits for its first text, up to the limit after Escape,
+    /// and with a batch provider until the upload is done.
     func finishCancelledRecordingEarly() {
         guard usesClipboardOutputPolicy, completionIntent == .cancelled, !finishesCancelledEarly,
               state == .recording || state == .finishing || state == .postProcessing
@@ -2013,11 +2033,12 @@ actor RecognitionSession {
 
     private func settleForTextSoFar() {
         guard finishesCancelledEarly, !cancelledWaitExpired,
-              !lastSpokenText.isEmpty || (retryOutlastsLimit && canFinishInBackground),
+              !lastSpokenText.isEmpty
+                || (canFinishInBackground && (retryOutlastsLimit || activeProvider == .volcano)),
               state == .recording || state == .finishing,
               ASRProviderRegistry.capabilities(for: activeProvider, config: currentConfig).isStreaming
         else { return }
-        DebugFileLogger.log("stop: cancelled, settling for the text so far")
+        DebugFileLogger.log("stop: cancelled, settling for the text so far (\(lastSpokenText.count) chars)")
         stopWaitingForText()
     }
 
@@ -2045,7 +2066,7 @@ actor RecognitionSession {
     }
 
     private struct UnfinishedRecording {
-        /// Still running, unless it has failed already.
+        /// Started before the session moved on, and maybe still running.
         let retry: Task<String?, Never>?
         let startRetry: () -> Task<String?, Never>
         let mode: ProcessingMode
@@ -2053,6 +2074,8 @@ actor RecognitionSession {
         /// For the history, with the text still missing.
         let record: (_ rawText: String, _ finalText: String) -> HistoryRecord
         let duration: TimeInterval
+        let generation: UInt64
+        let clipboardCountAtEscape: Int
     }
 
     private func unfinishedRecording(
@@ -2078,23 +2101,33 @@ actor RecognitionSession {
                     targetBundleId: target.bundleId, targetAppName: target.appName
                 )
             },
-            duration: duration
+            duration: duration, generation: sessionGeneration, clipboardCountAtEscape: clipboardCountAtEscape
         )
     }
 
     /// Runs next to whatever the session does by now, so it uses none of the state
     /// that belongs to a recording. `isSaved` tells that the first words are in the
-    /// history already. The clipboard is left alone once anything else was copied.
-    private func complete(_ recording: UnfinishedRecording, isSaved: Bool, clipboardChangeCount: Int) async {
-        var text = await backgroundResult(of: recording.retry)
-        if text == nil {
-            // The connection that failed the recording may need a moment to come back.
-            try? await Task.sleep(for: Self.backgroundRetryPause)
-            text = await backgroundResult(of: recording.startRetry())
+    /// history already.
+    private func complete(_ recording: UnfinishedRecording, isSaved: Bool) async {
+        var text: String?
+        if await waitForBackgroundSlot() {
+            text = await backgroundResult(of: recording.retry ?? recording.startRetry())
+            if text == nil {
+                // The connection that failed the recording may need a moment to come back.
+                try? await Task.sleep(for: Self.backgroundRetryPause)
+                text = await backgroundResult(of: recording.startRetry())
+            }
+            freeBackgroundSlot()
+        } else {
+            recording.retry?.cancel()
         }
         guard let text else {
             DebugFileLogger.log("cancelled recording: not recognized in the background either (first words kept=\(isSaved))")
             onASREvent?(.cancelledTextMissing(keptFirstWords: isSaved))
+            return
+        }
+        guard !text.isEmpty else {
+            DebugFileLogger.log("cancelled recording: the service heard no speech")
             return
         }
         let finalText = Self.formattedOutputText(text, mode: recording.mode)
@@ -2114,17 +2147,45 @@ actor RecognitionSession {
         }
         // While another text is being pasted, the clipboard belongs to that.
         guard state != .injecting, recording.policy.retainsCancelledResult else { return }
-        injectionEngine.replaceClipboard(with: finalText, ifUnchangedSince: clipboardChangeCount)
+        injectionEngine.copyCancelled(
+            finalText, recording: recording.generation, ifUnchangedSince: recording.clipboardCountAtEscape
+        )
     }
 
-    private func backgroundResult(of retry: Task<String?, Never>?) async -> String? {
-        guard let retry else { return nil }
+    private func backgroundResult(of retry: Task<String?, Never>) async -> String? {
         let outcome = await retryResult(of: retry, endsWithCancelledWait: false)
         if !outcome.finished { retry.cancel() }
         return outcome.text
     }
 
     private static let backgroundRetryPause: Duration = .seconds(2)
+
+    // On a dead network every one of them takes about a minute, and each keeps its
+    // audio and a connection next to that of the current recording.
+    static let maxBackgroundRecordings = 2
+    static let maxWaitingRecordings = 4
+    private var backgroundRecordings = 0
+    private var waitingRecordings: [CheckedContinuation<Bool, Never>] = []
+
+    /// Returns false for a recording that has to give up because too many newer ones wait.
+    private func waitForBackgroundSlot() async -> Bool {
+        if backgroundRecordings < Self.maxBackgroundRecordings {
+            backgroundRecordings += 1
+            return true
+        }
+        if waitingRecordings.count == Self.maxWaitingRecordings {
+            waitingRecordings.removeFirst().resume(returning: false)
+        }
+        return await withCheckedContinuation { waitingRecordings.append($0) }
+    }
+
+    private func freeBackgroundSlot() {
+        if waitingRecordings.isEmpty {
+            backgroundRecordings -= 1
+        } else {
+            waitingRecordings.removeFirst().resume(returning: true)
+        }
+    }
 
     /// Parse a Mac Action LLM reply for a `<tool_call>{...}</tool_call>`, dispatch
     /// the action via `ActionRegistry`, and return both the user-facing message
@@ -2355,8 +2416,7 @@ actor RecognitionSession {
         defer {
             if let unfinished {
                 let isSaved = lastSavedRecordID == recordID
-                let changeCount = injectionEngine.clipboardChangeCount
-                Task { await complete(unfinished, isSaved: isSaved, clipboardChangeCount: changeCount) }
+                Task { await complete(unfinished, isSaved: isSaved) }
             }
         }
         guard state == .recording else {
@@ -2475,16 +2535,18 @@ actor RecognitionSession {
                 }
                 // A broken connection says nothing about silence: leave that to
                 // the batch fallback instead of dropping the recording. After Escape
-                // the wait can end while the end packet is still on its way.
+                // the wait can end while the end packet is still on its way, unless
+                // Volcano has answered it already.
+                let heardNothing = serverHeardNoSpeech || (provider == .volcano && asrStreamCompleted)
                 let endAudioFailed = switch endAudioSent.withLock({ $0 }) {
                 case let sent?: !sent
-                case nil: completionIntent == .cancelled
+                case nil: completionIntent == .cancelled && !heardNothing
                 }
                 // Sending succeeds as soon as the system has taken the data, which can
                 // then be stuck in the network. Volcano always answers in the end, so
                 // no answer at all says nothing about silence either.
                 let isUnanswered = provider == .volcano && canFinishInBackground
-                    && !asrStreamCompleted && !serverHeardNoSpeech
+                    && !heardNothing
                 shortRecordingConnectionFailed = !gotText
                     && (endAudioFailed || lastStreamingError != nil || uploadFailureFlag?.failed == true || isUnanswered)
 
@@ -2687,13 +2749,15 @@ actor RecognitionSession {
         )
         let mayHaveMissedSpeech = uploadFailed || endAudioFailed || lastStreamingError != nil || lastResponseMissing
         let serverFinished = asrStreamCompleted || (currentTranscript.isFinal && !marksEverySentenceFinal)
-        let hasFirstWordsOnly = canFinishInBackground && !lastSpokenText.isEmpty
+        // Says nothing about audio that never reached the server.
+        let heardNoSpeech = completionIntent == .cancelled && serverHeardNoSpeech && !uploadFailed && lastSpokenText.isEmpty
+        let isCutShort = canFinishInBackground && !heardNoSpeech && (!lastSpokenText.isEmpty || provider == .volcano)
             && (mayHaveMissedSpeech || (cancelledWaitExpired && !serverFinished))
         let skipsCancelledRetry = completionIntent == .cancelled && providerIsStreaming
             && (!lastSpokenText.isEmpty || !mayHaveMissedSpeech)
-        let needsBatchFallback = hasFirstWordsOnly || (streamingFailed
+        let needsBatchFallback = isCutShort || (streamingFailed
             && (uploadFailed || lastStreamingError != nil || lastResponseMissing || !hasUsableStreamingResult)
-            && !skipsCancelledRetry)
+            && !skipsCancelledRetry && !heardNoSpeech)
         if streamingFailed && skipsCancelledRetry && !needsBatchFallback {
             DebugFileLogger.log("stop: cancelled, skipping batch fallback")
         } else if streamingFailed && !needsBatchFallback {
@@ -2709,32 +2773,35 @@ actor RecognitionSession {
             if let recordedAudioForTesting { fullAudio = recordedAudioForTesting }
             #endif
             if !fullAudio.isEmpty, let config = currentConfig {
-                onASREvent?(.processingResult(text: partialText.isEmpty ? L("重新识别中...", "Retrying recognition...") : partialText))
-                if providerIsStreaming, lastSpokenText.isEmpty || hasFirstWordsOnly {
+                if providerIsStreaming, lastSpokenText.isEmpty || isCutShort {
                     retryOutlastsLimit = true
                     cancelledWaitExpired = false
                 }
                 let startRetry = batchFallback(
                     audio: fullAudio, config: config, options: currentRequestOptions, provider: activeProvider
                 )
-                let retry = startRetry()
                 // The next recording does not wait for this one to be recognized again.
-                let outcome = finishesCancelledEarly && canFinishInBackground
-                    ? (finished: false, text: nil)
-                    : await retryResult(of: retry, timeout: hasFirstWordsOnly ? Self.cancelledWaitLimit : Self.retryTimeout)
+                let retry: Task<String?, Never>?
+                var outcome: (finished: Bool, text: String?) = (false, nil)
+                if finishesCancelledEarly, canFinishInBackground {
+                    retry = nil
+                } else {
+                    onASREvent?(.processingResult(text: partialText.isEmpty ? L("重新识别中...", "Retrying recognition...") : partialText))
+                    let started = startRetry()
+                    outcome = await retryResult(of: started)
+                    retry = started
+                }
                 guard sessionGeneration == myGeneration else {
                     DebugFileLogger.log("stopRecording: zombie after batch fallback, bailing")
                     return
                 }
                 retryOutlastsLimit = false
-                let batchText = outcome.text
-                if batchText == nil, canFinishInBackground {
+                let batchText = outcome.text?.isEmpty == false ? outcome.text : nil
+                if outcome.text == nil, canFinishInBackground {
                     DebugFileLogger.log("stop: cancelled, recognizing the recording again in the background")
-                    unfinished = unfinishedRecording(
-                        id: recordID, retry: outcome.finished ? nil : retry, startRetry: startRetry
-                    )
+                    unfinished = unfinishedRecording(id: recordID, retry: retry, startRetry: startRetry)
                 } else if !outcome.finished {
-                    retry.cancel()
+                    retry?.cancel()
                 }
                 if let batchText {
                     currentTranscript = RecognitionTranscript(
@@ -2851,7 +2918,7 @@ actor RecognitionSession {
         guard sessionGeneration == myGeneration else { return }
         await finishTextOutput(effectiveText, generation: myGeneration, stopStartedAt: stopT0,
                                needsLLM: needsLLM, finalLLMTask: finalLLMTask, needsBatchFallback: needsBatchFallback,
-                               eventWithoutText: eventWithoutText, recordID: recordID)
+                               eventWithoutText: eventWithoutText, recordID: recordID, isUnfinished: unfinished != nil)
     }
 
     /// Shared by finalized speech and typed input: prompt expansion, LLM, guarded output and history.
@@ -2863,7 +2930,8 @@ actor RecognitionSession {
         finalLLMTask initialFinalLLMTask: Task<TimedLLMResult, Never>? = nil,
         needsBatchFallback: Bool = false,
         eventWithoutText: RecognitionEvent? = .processingResult(text: ""),
-        recordID recordId: String = UUID().uuidString
+        recordID recordId: String = UUID().uuidString,
+        isUnfinished: Bool = false
     ) async {
         var needsLLM = initialNeedsLLM
         var finalLLMTask = initialFinalLLMTask
@@ -3291,11 +3359,21 @@ actor RecognitionSession {
                 manualInput: isManualInput,
                 isAutomation: isAutomation
             )
+            let clipboardCountAtEscape = clipboardCountAtEscape
             let injectLog = "stop: injecting method=clipboard len=\(finalText.count) +\(ContinuousClock.now - stopT0)"
             let injectionResult: TrackedInjectionResult = await withCheckedContinuation { continuation in
                 Task.detached {
                     let result: TrackedInjectionResult
-                    if wasCancelled, retainsClipboardResult {
+                    if wasCancelled, retainsClipboardResult, isUnfinished {
+                        // Just the first words are not worth replacing what was copied meanwhile.
+                        let copied = engine.copyCancelled(
+                            finalText, recording: myGeneration, ifUnchangedSince: clipboardCountAtEscape
+                        )
+                        DebugFileLogger.log("stop: first words of a cancelled recording, copied=\(copied)")
+                        result = TrackedInjectionResult(
+                            outcome: copied ? .copiedToClipboard : .discarded, observationContext: nil
+                        )
+                    } else if wasCancelled, retainsClipboardResult {
                         engine.copyToClipboard(finalText)
                         DebugFileLogger.log("stop: cancelled result retained in clipboard & history")
                         result = TrackedInjectionResult(
@@ -3778,6 +3856,14 @@ actor RecognitionSession {
            firstStreamingTextCont != nil {
             serverHeardNoSpeech = true
             resumeFirstStreamingText(false)
+            return
+        }
+        // A cancelled recording of any length would be recognized again otherwise.
+        if case .error(VolcProtocolError.serverError(code: VolcProtocolError.emptyAudioCode, _)) = event,
+           state == .finishing, canFinishInBackground, lastSpokenText.isEmpty {
+            serverHeardNoSpeech = true
+            asrStreamCompleted = true
+            resumeFinalTranscriptOnTimeout()
             return
         }
         switch event {
@@ -4838,10 +4924,11 @@ actor RecognitionSession {
         let retry = batchFallback(audio: audio, config: config, options: options, provider: provider)()
         let outcome = await retryResult(of: retry)
         if !outcome.finished { retry.cancel() }
-        return outcome.text
+        return outcome.text?.isEmpty == false ? outcome.text : nil
     }
 
-    /// Every call of the result starts another attempt.
+    /// Every call of the result starts another attempt. Its text is empty if the
+    /// service found no speech, and nil if it failed.
     private func batchFallback(
         audio: Data,
         config: any ASRProviderConfig,
@@ -4876,16 +4963,14 @@ actor RecognitionSession {
         } }
     }
 
-    private static let retryTimeout: Duration = .seconds(90)
-
-    /// Waits up to the timeout, even if the retry is stuck in a call that ignores
+    /// Waits up to 90 s, even if the retry is stuck in a call that ignores
     /// cancellation, or until the limit after Escape if there is text already.
     /// A retry that has not finished by then keeps running.
     private func retryResult(
-        of task: Task<String?, Never>, timeout: Duration = retryTimeout, endsWithCancelledWait: Bool = true
+        of task: Task<String?, Never>, endsWithCancelledWait: Bool = true
     ) async -> (finished: Bool, text: String?) {
         let result = OSAllocatedUnfairLock<String?>(initialState: nil)
-        let finished = await withTimeout(timeout, endsWithCancelledWait: endsWithCancelledWait) {
+        let finished = await withTimeout(.seconds(90), endsWithCancelledWait: endsWithCancelledWait) {
             let text = await task.value
             result.withLock { $0 = text }
         }
@@ -4903,7 +4988,8 @@ actor RecognitionSession {
     }
 
     /// Sends a finished recording through a fresh streaming client. Returns nil
-    /// unless the client delivered the complete text.
+    /// unless the client delivered the complete text. That is empty if the service
+    /// has heard everything and found no speech.
     static func recognizeWholeRecording(
         _ audio: Data,
         client: any SpeechRecognizer,
@@ -4925,6 +5011,7 @@ actor RecognitionSession {
 
             var latestText = ""
             var failed = false
+            var heardNoSpeech = false
             events: for await event in events {
                 switch event {
                 case .transcript(let transcript):
@@ -4940,6 +5027,9 @@ actor RecognitionSession {
                 case .error(let error):
                     DebugFileLogger.log("batch fallback error: \(error)")
                     failed = true
+                    if case VolcProtocolError.serverError(code: VolcProtocolError.emptyAudioCode, _) = error {
+                        heardNoSpeech = latestText.isEmpty && watchdog.endRequested
+                    }
                     break events
                 case .completed:
                     break events
@@ -4949,7 +5039,7 @@ actor RecognitionSession {
             }
             // A stream that ended before the end packet went out misses the rest.
             if failed || Task.isCancelled || !watchdog.endRequested {
-                result = nil
+                result = heardNoSpeech && !Task.isCancelled ? "" : nil
                 // Also releases a send that is stuck on a dead connection.
                 await client.disconnect()
             } else {
@@ -4957,14 +5047,15 @@ actor RecognitionSession {
                 // Without a final marker the text is only complete when the client
                 // says that a stream ending without an error means so.
                 if result == nil, client.finishesWithoutFinalTranscript { result = latestText }
-                if watchdog.gaveUp { result = nil }
+                // Text that the service has cleared at the end is not silence.
+                if watchdog.gaveUp || (result?.isEmpty == true && !latestText.isEmpty) { result = nil }
             }
         } catch {
             DebugFileLogger.log("batch fallback error: \(error)")
             result = nil
         }
         await client.disconnect()
-        return result?.isEmpty == false ? result : nil
+        return result
     }
 
     private static func sendWholeRecording(

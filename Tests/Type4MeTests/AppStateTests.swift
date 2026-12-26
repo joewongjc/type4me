@@ -834,6 +834,19 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(showCount, 1)
     }
 
+    /// Not a success: the compact bar puts a green checkmark in front of those.
+    func testMissingCancelledTextIsShownAsAWarning() {
+        let appState = AppState()
+        appState.showCancelledTextMissing(keptFirstWords: true)
+        XCTAssertEqual(appState.barPhase, .done)
+        XCTAssertEqual(appState.feedbackKind, .warning)
+
+        appState.showTransientNotification("输入设备已切换至 AirPods Pro")
+        appState.cancel()
+        XCTAssertEqual(appState.feedbackMessage, "输入设备已切换至 AirPods Pro")
+        XCTAssertEqual(appState.feedbackKind, .standard)
+    }
+
     func testTransientNotificationDefersUntilRecordingEnds() {
         let appState = AppState()
         appState.barPhase = .recording

@@ -139,6 +139,7 @@ final class TextInjectionEngine: @unchecked Sendable {
     /// clipboard that existed before injection.
     var clipboardRetention: ClipboardRetention = .restoreOriginal
     private var pendingClipboardRestore: PendingClipboardRestore?
+    private var lastCancelledCopy: (recording: UInt64, changeCount: Int)?
     private let pasteboard: NSPasteboard
     private let frontmostApplication: () -> NSRunningApplication?
     private let insertIntoOwnView: (String) -> Bool
@@ -205,10 +206,17 @@ final class TextInjectionEngine: @unchecked Sendable {
 
     var clipboardChangeCount: Int { pasteboard.changeCount }
 
-    /// Leaves the clipboard alone if anything was copied after `changeCount`.
-    func replaceClipboard(with text: String, ifUnchangedSince changeCount: Int) {
-        guard pasteboard.changeCount == changeCount else { return }
+    /// Copies text of a cancelled recording, unless something was copied after
+    /// `changeCount`, taken when it was cancelled. Text that this method has copied
+    /// since only counts if it belongs to a later recording.
+    @discardableResult
+    func copyCancelled(_ text: String, recording: UInt64, ifUnchangedSince changeCount: Int) -> Bool {
+        let current = pasteboard.changeCount
+        let replacesOwn = lastCancelledCopy.map { $0.changeCount == current && $0.recording <= recording } ?? false
+        guard current == changeCount || replacesOwn else { return false }
         copyToClipboard(text)
+        lastCancelledCopy = (recording, pasteboard.changeCount)
+        return true
     }
 
     /// Copy text to the system clipboard (used at session end). Without any text the

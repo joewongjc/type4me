@@ -1616,7 +1616,12 @@ final class AppState {
     /// A non-session notice (for example, a microphone change) must never
     /// replace recording or processing UI. Keep only the newest notice until
     /// the current floating-bar lifecycle has finished.
-    private var pendingTransientNotification: String?
+    private struct TransientNotification {
+        let message: String
+        var delay: Duration = .seconds(2)
+        var kind: FeedbackKind = .standard
+    }
+    private var pendingTransientNotification: TransientNotification?
     var activityKind: RecordingActivityKind = .standard
     var latestReviseUndoTicketID: UUID? = nil
     var isQwen3OnlyMode: Bool {
@@ -2060,8 +2065,8 @@ final class AppState {
         DebugFileLogger.log("dismissAfterOutput: barPhase \(barPhase) → .hidden")
         logReleaseToHidden(outcome: "inserted")
         hideGeneration += 1
-        if let message = takePendingTransientNotification() {
-            presentTransientNotification(message, delay: .seconds(2))
+        if let notification = takePendingTransientNotification() {
+            presentTransientNotification(notification)
             return
         }
         hidePanel(style: .output) {
@@ -2105,10 +2110,12 @@ final class AppState {
 
     /// Shown once the bar is free.
     func showCancelledTextMissing(keptFirstWords: Bool) {
-        showTransientNotification(keptFirstWords
-            ? L("取消的那段只识别出开头", "Only the start of the cancelled recording was transcribed")
-            : L("取消的那段没识别出来", "The cancelled recording couldn't be transcribed"),
-            delay: .seconds(3))
+        showTransientNotification(TransientNotification(
+            message: keptFirstWords
+                ? L("取消的那段只识别出开头", "Cancelled recording: only the start was kept")
+                : L("取消的那段没识别出来", "The cancelled recording couldn't be transcribed"),
+            delay: .seconds(3), kind: .warning
+        ))
     }
 
     /// Reuses the existing floating-bar completion presentation for a brief,
@@ -2116,11 +2123,15 @@ final class AppState {
     /// a recognition or recovery session owns the bar.
     func showTransientNotification(_ message: String, delay: Duration = .seconds(2)) {
         guard !message.isEmpty else { return }
+        showTransientNotification(TransientNotification(message: message, delay: delay))
+    }
+
+    private func showTransientNotification(_ notification: TransientNotification) {
         guard barPhase == .hidden else {
-            pendingTransientNotification = message
+            pendingTransientNotification = notification
             return
         }
-        presentTransientNotification(message, delay: delay)
+        presentTransientNotification(notification)
     }
 
     func cancel() {
@@ -2131,10 +2142,10 @@ final class AppState {
         recordingReadyGeneration = nil
         audioLevel.current = 0
         pinsTranscriptPopup = false
-        if let message = takePendingTransientNotification() {
+        if let notification = takePendingTransientNotification() {
             barPhase = .hidden
             segments = []
-            presentTransientNotification(message, delay: .seconds(2))
+            presentTransientNotification(notification)
         } else {
             hidePanel(style: .standard) {
                 barPhase = .hidden
@@ -2289,18 +2300,17 @@ final class AppState {
 
     private var hideGeneration = 0
 
-    private func presentTransientNotification(_ message: String, delay: Duration) {
-        feedbackKind = .standard
-        feedbackMessage = message
+    private func presentTransientNotification(_ notification: TransientNotification) {
+        feedbackKind = notification.kind
+        feedbackMessage = notification.message
         barPhase = .done
         onShowPanel?()
-        scheduleAutoHide(for: .done, delay: delay)
+        scheduleAutoHide(for: .done, delay: notification.delay)
     }
 
-    private func takePendingTransientNotification() -> String? {
-        let message = pendingTransientNotification
-        pendingTransientNotification = nil
-        return message
+    private func takePendingTransientNotification() -> TransientNotification? {
+        defer { pendingTransientNotification = nil }
+        return pendingTransientNotification
     }
 
     private func showDone(message: String = L("已完成", "Done"), delay: Duration = .seconds(0.5), outcomeForLog: String? = nil) {
@@ -2321,9 +2331,9 @@ final class AppState {
             if let outcomeForLog {
                 logReleaseToHidden(outcome: outcomeForLog)
             }
-            if let message = takePendingTransientNotification() {
+            if let notification = takePendingTransientNotification() {
                 pinsTranscriptPopup = false
-                presentTransientNotification(message, delay: .seconds(2))
+                presentTransientNotification(notification)
             } else {
                 hidePanel(style: .standard) {
                     barPhase = .hidden
