@@ -51,7 +51,7 @@ final class SentenceFinalStopTests: XCTestCase {
     func testClientsThatMarkEverySentenceFinal() {
         let affected: [any SpeechRecognizer] = [
             DeepgramASRClient(), BailianASRClient(), SonioxASRClient(),
-            AssemblyAIASRClient(), BaiduASRClient(),
+            AssemblyAIASRClient(), BaiduASRClient(), CartesiaASRClient(),
         ]
         for client in affected {
             XCTAssertTrue(client.marksEverySentenceFinal, "\(type(of: client))")
