@@ -13,7 +13,7 @@ enum CartesiaProtocolError: Error, LocalizedError, Equatable {
         case let .serverError(title, message):
             return "Cartesia \(title): \(message)"
         case .connectionLost:
-            return L("识别完成前连接中断", "The connection was lost before recognition finished")
+            return L("识别完成前连接中断", "Connection lost before recognition finished")
         }
     }
 }

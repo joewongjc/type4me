@@ -42,6 +42,21 @@ final class CartesiaProtocolTests: XCTestCase {
         XCTAssertTrue(final?.transcript.isFinal == true)
     }
 
+    /// The regular floating bar cuts off what does not fit on one line.
+    func testConnectionLostMessageFitsTheFloatingBar() {
+        let saved = UserDefaults.standard.string(forKey: "tf_language")
+        defer { UserDefaults.standard.set(saved, forKey: "tf_language") }
+        for (language, expected) in [("zh", "识别完成前连接中断"), ("en", "Connection lost before recognition finished")] {
+            UserDefaults.standard.set(language, forKey: "tf_language")
+            let message = CartesiaProtocolError.connectionLost.localizedDescription
+            XCTAssertEqual(message, expected)
+            let font = NSFont.systemFont(ofSize: 14, weight: .medium)
+            let width = (message as NSString).size(withAttributes: [.font: font]).width
+            // 66 is what the bar reserves for its margins and the red dot.
+            XCTAssertLessThanOrEqual(width + 66, TF.barWidth)
+        }
+    }
+
     func testOnlyFlushDoneAnswersFinalize() throws {
         let flushDone = Data(#"{"type":"flush_done","is_final":false,"request_id":"r"}"#.utf8)
         XCTAssertTrue(CartesiaProtocol.isFlushDone(flushDone))

@@ -78,7 +78,9 @@ actor CartesiaASRClient: SpeechRecognizer {
                     await self.handle(message)
                 } catch {
                     if !Task.isCancelled {
-                        logger.error("Cartesia receive loop ended: \(String(describing: error), privacy: .public)")
+                        // The full error contains the URL, and with it the hotwords.
+                        let code = error as NSError
+                        logger.error("Cartesia receive loop ended: \(code.domain, privacy: .public) \(code.code)")
                         let failure = await self.didRequestFinalize ? CartesiaProtocolError.connectionLost : error
                         await self.eventContinuation?.yield(.error(failure))
                         await self.eventContinuation?.yield(.completed)
@@ -108,6 +110,12 @@ actor CartesiaASRClient: SpeechRecognizer {
             eventContinuation?.yield(.transcript(update.transcript))
         } catch {
             eventContinuation?.yield(.error(error))
+            // After release this ends the session. The connection usually drops next,
+            // and that error would replace the server's reason.
+            if didRequestFinalize, error is CartesiaProtocolError {
+                eventContinuation?.yield(.completed)
+                eventContinuation?.finish()
+            }
         }
     }
 }

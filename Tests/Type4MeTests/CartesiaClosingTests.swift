@@ -77,12 +77,34 @@ final class CartesiaClosingTests: XCTestCase {
             XCTAssertNil(failed.text)
             XCTAssertEqual(failed.retries, 1)
             XCTAssertEqual(failed.errors, [CartesiaProtocolError.connectionLost.localizedDescription])
-            XCTAssertTrue(failed.endsWithError, "An empty result after the error would close the bar at once")
+            XCTAssertFalse(failed.closesBar, "An empty result would close the bar with the error")
 
             let cancelled = try await stop(afterFinalize: [.cut], short: short, pressesEscape: true)
             XCTAssertNil(cancelled.text)
             XCTAssertEqual(cancelled.errors, [])
+            XCTAssertTrue(cancelled.closesBar)
         }
+    }
+
+    /// The lost connection that follows must not replace the server's reason, and
+    /// an empty result would close the bar that shows it.
+    func testServerErrorBeforeTheConnectionIsLostIsTheOnlyOneShown() async throws {
+        let reason = CartesiaProtocolError.serverError(title: "Quota", message: "Out of credits").localizedDescription
+        for (short, ending) in [(true, [.pause(0.1), .cut]), (false, [.cut]), (false, [])] as [(Bool, [LocalCartesiaServer.Step])] {
+            let result = try await stop(afterFinalize: [.error("Quota", "Out of credits")] + ending, short: short)
+            XCTAssertNil(result.text)
+            XCTAssertEqual(result.retries, 1)
+            XCTAssertEqual(result.errors, [reason])
+            XCTAssertFalse(result.closesBar)
+            XCTAssertLessThan(result.elapsed, .seconds(1.5))
+        }
+        let withText = try await stop(beforeRelease: "One.", afterFinalize: [.error("Quota", "Out of credits"), .pause(0.1), .cut])
+        XCTAssertEqual(withText.text, "One.")
+        XCTAssertEqual(withText.errors, [reason])
+
+        // The iPhone app shows the last error.
+        let events = try await clientEvents(onAudio: [], afterFinalize: [.error("Quota", "Out of credits"), .pause(0.1), .cut])
+        XCTAssertEqual(events, ["error", "completed"])
     }
 
     func testEscapeKeepsEveryChunkAndEndsWithFlushDone() async throws {
@@ -143,7 +165,7 @@ final class CartesiaClosingTests: XCTestCase {
     private struct Result {
         let text: String?, retries: Int, elapsed: Duration
         /// What the floating bar was told to show.
-        let errors: [String], endsWithError: Bool
+        let errors: [String], closesBar: Bool
     }
 
     private func stop(
@@ -166,7 +188,7 @@ final class CartesiaClosingTests: XCTestCase {
         await session.setOnASREvent { event in
             switch event {
             case .error(let error): shown.withLock { $0.append("error: " + error.localizedDescription) }
-            case .processingResult: shown.withLock { $0.append("result") }
+            case .processingResult(let text): shown.withLock { $0.append(text.isEmpty ? "close" : "result") }
             default: break
             }
         }
@@ -188,7 +210,7 @@ final class CartesiaClosingTests: XCTestCase {
         return Result(
             text: await session.stoppedTextForTesting(), retries: retries.withLock { $0 }, elapsed: elapsed,
             errors: events.filter { $0.hasPrefix("error: ") }.map { String($0.dropFirst(7)) },
-            endsWithError: events.last?.hasPrefix("error: ") == true
+            closesBar: events.contains("close")
         )
     }
 
@@ -246,6 +268,7 @@ private final class LocalCartesiaServer: @unchecked Sendable {
     enum Step: Sendable {
         case chunk(String)
         case flushDone
+        case error(String, String)
         case pause(TimeInterval)
         /// The connection drops. Without a pause before it, messages that the
         /// client has not read yet are lost as well.
@@ -312,6 +335,8 @@ private final class LocalCartesiaServer: @unchecked Sendable {
         case .flushDone:
             // Cartesia's example has `is_final: false` here, which means nothing.
             send(["type": "flush_done", "is_final": false, "request_id": "test"], on: connection, then: next)
+        case .error(let title, let message):
+            send(["type": "error", "status_code": 402, "title": title, "message": message], on: connection, then: next)
         case .pause(let seconds):
             queue.asyncAfter(deadline: .now() + seconds, execute: next)
         case .cut:

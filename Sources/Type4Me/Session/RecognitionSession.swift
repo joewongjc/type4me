@@ -796,6 +796,7 @@ actor RecognitionSession {
     /// Nil until the connection is up and audio starts going out.
     private var uploadFailureFlag: UploadFailureFlag?
     private var lastStreamingError: Error?
+    private var lastStreamingErrorWasShown = false
     private var recoveryTask: Task<Void, Never>?
     private var recoveryInterruptPromptShown = false
     private var recoveryRecordId: String?
@@ -2430,8 +2431,16 @@ actor RecognitionSession {
             historyASRDurationSeconds = max(0, Date().timeIntervalSince(asrFinishingStartedAt))
         }
         uploadFailureFlag = nil
-        // Held back during the retry; shown if that recovers no text either.
-        let connectionLoss = completionIntent == .cancelled ? nil : lastStreamingError as? CartesiaProtocolError
+        // An empty result closes the floating bar, and an error with it.
+        var eventWithoutText: RecognitionEvent? = .processingResult(text: "")
+        if completionIntent != .cancelled, let error = lastStreamingError as? CartesiaProtocolError {
+            if error == .connectionLost {
+                // Held back during the retry, which recovered no text either.
+                eventWithoutText = .error(error)
+            } else if lastStreamingErrorWasShown {
+                eventWithoutText = nil
+            }
+        }
         lastStreamingError = nil
 
         currentTranscript = Self.resolveEffectiveTranscript(
@@ -2511,7 +2520,7 @@ actor RecognitionSession {
 
         await finishTextOutput(effectiveText, generation: myGeneration, stopStartedAt: stopT0,
                                needsLLM: needsLLM, finalLLMTask: finalLLMTask, needsBatchFallback: needsBatchFallback,
-                               errorWithoutText: connectionLoss == .connectionLost ? connectionLoss : nil)
+                               eventWithoutText: eventWithoutText)
     }
 
     /// Shared by finalized speech and typed input: prompt expansion, LLM, guarded output and history.
@@ -2522,7 +2531,7 @@ actor RecognitionSession {
         needsLLM initialNeedsLLM: Bool,
         finalLLMTask initialFinalLLMTask: Task<TimedLLMResult, Never>? = nil,
         needsBatchFallback: Bool = false,
-        errorWithoutText: Error? = nil
+        eventWithoutText: RecognitionEvent? = .processingResult(text: "")
     ) async {
         var needsLLM = initialNeedsLLM
         var finalLLMTask = initialFinalLLMTask
@@ -3152,8 +3161,7 @@ actor RecognitionSession {
                 cleanupSessionAfterRevise(myGeneration: myGeneration)
                 return
             }
-            // An empty result closes the floating bar, and an error with it.
-            onASREvent?(errorWithoutText.map { .error($0) } ?? .processingResult(text: ""))
+            if let eventWithoutText { onASREvent?(eventWithoutText) }
             onASREvent?(.completed)
         }
 
@@ -3476,6 +3484,7 @@ actor RecognitionSession {
 
         case .error(let error):
             lastStreamingError = error
+            lastStreamingErrorWasShown = state != .recording && !Self.isRetriedWhileFinishing(error)
             logger.error("ASR error: \(error)")
             if (error as? TerminalASRError)?.isTerminalServerError == true {
                 // Quota, billing, auth and rate limiting are verdicts about the
