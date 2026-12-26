@@ -13,7 +13,7 @@ final class TextInjectionOutcomeTests: XCTestCase {
             XCTAssertEqual(fixture.appReadsAtReturn, tracked ? 3 : 1)
             XCTAssertEqual(fixture.events.map { $0.getIntegerValueField(.keyboardEventKeycode) }, [9, 9, 36, 36])
             XCTAssertEqual(fixture.events.map(\.type), [.keyDown, .keyUp, .keyDown, .keyUp])
-            XCTAssertEqual(fixture.events.map(\.flags), [.maskCommand, .maskCommand, [], []])
+            XCTAssertEqual(fixture.events.map(\.flags), [.maskCommand, [], [], []])
             XCTAssertTrue(fixture.events.allSatisfy(TextInjectionEngine.isSyntheticInput))
             XCTAssertEqual(fixture.pasteboard.string(forType: .string), "hello")
             engine.finishClipboardRestore()
@@ -110,6 +110,60 @@ final class TextInjectionOutcomeTests: XCTestCase {
             ),
             .fallbackToClipboard
         )
+    }
+
+    /// What each simulated shortcut really sends. The system keeps the flags of the
+    /// last key event as held modifiers, so a key-up must not carry any.
+    @MainActor
+    func testSimulatedKeysLeaveNoModifierBehind() throws {
+        let sent = SentKeys()
+        let revise = SystemReviseAccessibilityClient(sendKeys: sent.send)
+        let dictation = PasteFixture()
+        let shortcuts: [(name: String, keys: [(CGKeyCode, CGEventFlags)], press: () throws -> [CGEvent])] = [
+            ("copy", [(8, .maskCommand)], { PromptContext.postCopyShortcut(send: sent.send); return sent.take() }),
+            ("delete in Revise", [(51, [])], { try revise.pressDelete(); return sent.take() }),
+            ("paste in Revise", [(9, .maskCommand)], { try revise.paste(); return sent.take() }),
+            ("paste and Return after dictation", [(9, .maskCommand), (36, [])], {
+                _ = dictation.inject(using: dictation.engine(), tracked: false)
+                return dictation.events
+            }),
+        ]
+        for (name, keys, press) in shortcuts {
+            let events = try press()
+            XCTAssertEqual(events.count, keys.count * 2, name)
+            guard events.count == keys.count * 2 else { continue }
+            for (index, (key, flags)) in keys.enumerated() {
+                let (down, up) = (events[index * 2], events[index * 2 + 1])
+                XCTAssertEqual(down.type, .keyDown, name)
+                XCTAssertEqual(up.type, .keyUp, name)
+                XCTAssertEqual(down.flags, flags, name)
+                XCTAssertEqual(up.flags, [], name)
+                for event in [down, up] {
+                    XCTAssertEqual(event.getIntegerValueField(.keyboardEventKeycode), Int64(key), name)
+                    XCTAssertTrue(TextInjectionEngine.isSyntheticInput(event), name)
+                }
+            }
+        }
+    }
+
+    func testReviseReportsAKeyThatCannotBeSent() {
+        let revise = SystemReviseAccessibilityClient(sendKeys: { _, _ in false })
+        XCTAssertThrowsError(try revise.pressDelete())
+        XCTAssertThrowsError(try revise.paste())
+    }
+
+    /// A shortcut that builds or posts its own events would escape the test above.
+    func testSimulatedKeysAreBuiltInOnePlace() throws {
+        let sources = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/Type4Me")
+        let files = try XCTUnwrap(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
+        var places: Set<String> = []
+        for case let file as URL in files where file.pathExtension == "swift" {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            if text.contains(#/keyboardEventSource\s*:|\.post(ToPid|\(\s*tap)/#) { places.insert(file.lastPathComponent) }
+        }
+        XCTAssertEqual(places, ["TextInjectionEngine.swift"])
     }
 
     func testSecureRoleDoesNotReadTrackedValue() {
@@ -289,7 +343,23 @@ final class TextInjectionOutcomeTests: XCTestCase {
     }
 }
 
-private final class PasteFixture {
+/// Collects simulated keys instead of posting them.
+private final class SentKeys: @unchecked Sendable {
+    private var events: [CGEvent] = []
+    var send: TextInjectionEngine.KeySender {
+        { down, up in
+            self.events += [down, up]
+            return true
+        }
+    }
+
+    func take() -> [CGEvent] {
+        defer { events = [] }
+        return events
+    }
+}
+
+private final class PasteFixture: @unchecked Sendable {
     enum Focus { case unchanged, unavailable, changed }
 
     let pasteboard = NSPasteboard(name: .init("Type4MeTests.paste.\(UUID())"))

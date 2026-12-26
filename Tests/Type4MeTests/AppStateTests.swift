@@ -610,8 +610,9 @@ final class AppStateTests: XCTestCase {
             NSSize(width: wideCapsuleLayout.panelSize.width, height: animatedCapsuleLayout.panelSize.height)
         )
 
-        try await Task.sleep(for: .milliseconds(450))
-        XCTAssertEqual(controller.panel.frame.size, animatedCapsuleLayout.panelSize)
+        try await waitForAnimation("Panel must shrink once the capsule animation is over") {
+            controller.panel.frame.size == animatedCapsuleLayout.panelSize
+        }
 
         controller.panel.orderOut(nil)
         appState.barPhase = .hidden

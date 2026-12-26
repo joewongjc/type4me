@@ -161,9 +161,19 @@ enum UpdateInstallScript {
     # the name of a device that is gone to the next image, which may be the user's.
     is_ours() {
         echo "$1" | DMG="$DMG_PATH" DEVICE="$DEVICE" awk '
+            /^=====/ { ours = 0 }
             /^image-path/ { ours = index($0, ENVIRON["DMG"]) }
             ours && $1 == ENVIRON["DEVICE"] { found = 1 }
             END { exit !found }'
+    }
+
+    # is_gone <hdiutil info>: whether $DEVICE is not our disk image any more. While other
+    # images come and go, the system sometimes leaves one out of its list. Missing there
+    # is therefore not enough: another image must have the name, or nothing at all.
+    is_gone() {
+        ! is_ours "$1" || return 1
+        [ -e "$DEVICE" ] || return 0
+        echo "$1" | DEVICE="$DEVICE" awk '$1 == ENVIRON["DEVICE"] { found = 1 } END { exit !found }'
     }
 
     # detach <seconds>: something else can be reading the device for a moment. The
@@ -180,15 +190,15 @@ enum UpdateInstallScript {
         fi
         while [ -n "$DEVICE" ]; do
             if [ "$SECONDS" -ge "$deadline" ]; then
-                log "The disk image is still attached as $DEVICE."
+                log "The disk image may still be attached as $DEVICE."
                 break
             fi
             if ! images=$(before "$deadline" hdiutil info 2>/dev/null); then
                 sleep 0.5
-            elif ! is_ours "$images"; then
+            elif is_gone "$images"; then
                 log "The disk image is no longer listed as $DEVICE."
                 DEVICE=""
-            elif before "$deadline" hdiutil detach -force "$DEVICE" >/dev/null 2>&1; then
+            elif is_ours "$images" && before "$deadline" hdiutil detach -force "$DEVICE" >/dev/null 2>&1; then
                 log "The disk image was detached as $DEVICE."
                 DEVICE=""
             else

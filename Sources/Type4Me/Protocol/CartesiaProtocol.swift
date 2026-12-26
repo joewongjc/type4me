@@ -3,6 +3,8 @@ import Foundation
 enum CartesiaProtocolError: Error, LocalizedError, Equatable {
     case invalidEndpoint
     case serverError(title: String, message: String)
+    /// The connection dropped after `finalize`, before `flush_done`.
+    case connectionLost
 
     var errorDescription: String? {
         switch self {
@@ -10,6 +12,8 @@ enum CartesiaProtocolError: Error, LocalizedError, Equatable {
             return L("无法生成 Cartesia WebSocket URL", "Failed to build Cartesia WebSocket URL")
         case let .serverError(title, message):
             return "Cartesia \(title): \(message)"
+        case .connectionLost:
+            return L("识别完成前连接中断", "Connection lost before recognition finished")
         }
     }
 }
@@ -24,7 +28,7 @@ enum CartesiaProtocol {
     static let apiVersion = "2026-08-14"
 
     static func buildWebSocketURL(config: CartesiaASRConfig, options: ASRRequestOptions) throws -> URL {
-        guard var components = URLComponents(string: endpoint) else { throw CartesiaProtocolError.invalidEndpoint }
+        guard var components = URLComponents(string: options.cloudProxyURL ?? endpoint) else { throw CartesiaProtocolError.invalidEndpoint }
         var queryItems = [
             URLQueryItem(name: "model", value: CartesiaASRConfig.model),
             URLQueryItem(name: "encoding", value: "pcm_s16le"),
@@ -40,6 +44,11 @@ enum CartesiaProtocol {
         components.queryItems = queryItems
         guard let url = components.url else { throw CartesiaProtocolError.invalidEndpoint }
         return url
+    }
+
+    /// Cartesia's answer to `finalize`, sent after every chunk of the audio so far.
+    static func isFlushDone(_ data: Data) -> Bool {
+        (try? JSONDecoder().decode(Response.self, from: data))?.type == "flush_done"
     }
 
     static func makeTranscriptUpdate(from data: Data, confirmedSegments: [String]) throws -> CartesiaTranscriptUpdate? {

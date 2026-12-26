@@ -100,10 +100,32 @@ PY
 SERVER=$!
 
 stop_apps() { pkill -f "^$OUT/cases/.*/Contents/MacOS/drill" 2>/dev/null || true; }
+# attached <part of a path>: one device of every attached image with that path. While
+# other images come and go, the system sometimes leaves one out of its list, so there
+# is none only if it is missing three times. Fails if there is no list.
+attached() {
+    local devices attempt
+    for attempt in 1 2 3; do
+        [ "$attempt" = 1 ] || sleep 0.2
+        devices=$(hdiutil info | awk -v part="$1" '
+            function report() { if (ours) print device; ours = 0; device = "unknown" }
+            /^=====/ { report() }
+            /^image-path/ { ours = index($0, part) }
+            device == "unknown" && /^\/dev\/disk[0-9]+[ \t]/ { device = $1 }
+            END { report() }') || return 1
+        [ -z "$devices" ] || break
+    done
+    echo "$devices"
+}
+none_attached() { local devices; devices=$(attached "$1") && [ -z "$devices" ]; }
 # `hdiutil create` sometimes leaves its image attached when several run at once.
 detach_images() { # path prefix
-    hdiutil info | awk -v out="$1" '/^image-path/ { ours = index($0, out) } /^\/dev\/disk[0-9]+[ \t]/ && ours { print $1; ours = 0 }' \
-        | while read -r disk; do hdiutil detach -quiet "$disk" 2>/dev/null || true; done
+    local devices disk attempt
+    for attempt in 1 2 3 4 5; do
+        devices=$(attached "$1") || continue
+        [ -n "$devices" ] || break
+        for disk in $devices; do hdiutil detach -quiet "$disk" 2>/dev/null || true; done
+    done
 }
 cleanup() { rm -rf "$SIGN_DIR"; kill "$SERVER" 2>/dev/null || true; wait "$SERVER" 2>/dev/null || true; stop_apps; detach_images "$OUT/"; }
 trap cleanup EXIT
@@ -189,7 +211,8 @@ watch_open() {
     local deadline=$((SECONDS + 120 + SLOW_START)) seen=0 now
     while [ "$SECONDS" -lt "$deadline" ] && [ ! -e "$OUT/finished" ]; do
         now=0
-        ps -axww -o args= | grep -F "open -W $OUT/cases/$1/" | grep -vF grep >/dev/null && now=1
+        # The app calls /private/tmp and /private/var by their short names.
+        ps -axww -o args= | grep -F "open -W " | grep -vF grep | grep -F "${OUT#/private}/cases/$1/" >/dev/null && now=1
         if [ "$now" != "$seen" ]; then
             [ "$now" = 1 ] && note "$1" "open -W started" || { note "$1" "open -W gone"; return 0; }
             seen=1
@@ -257,6 +280,7 @@ case_slowstart() {
     if [ "$SLOW_START" -le 170 ]; then
         check "$1" "previous version kept until the new one reports in" eval "! no_leftovers $1"
         for _ in $(seq 40); do no_leftovers "$1" && break; sleep 0.3; done
+        wait_for "$1" "open -W gone" 10 || true
         check "$1" "open -W did not return before 2.0 was up" before "$1" "\[2.0 .*launched" "open -W gone"
     elif [ "$SLOW_START" -ge 190 ]; then
         check "$1" "the installer stopped waiting after 3 minutes, not earlier" within "$1" "open -W started" "open -W gone" 175 195
@@ -317,8 +341,9 @@ case_olderoffered() {
     check "$1" "an older version is not offered" eval "has $1 'nothing to install' && is_version $1 1.0"
 }
 # hold_device <case>: reads the device of the mounted disk image until 2 seconds
-# after its volume was unmounted. The installer is stopped in short steps, or it
-# would be done with the image before this can open it.
+# after the installer's first attempt to detach it is over. That takes several
+# seconds when another program is slow to agree, and must not succeed. The installer
+# is stopped in short steps, or it would be done with the image before this can open it.
 hold_device() {
     local state image installer device="" step deadline=$((SECONDS + 60))
     state="$(state_dir "$1")"; image="$state/Type4Me-v2.0-cloud.dmg"
@@ -341,17 +366,23 @@ hold_device() {
     [ -n "$device" ] || return 0
     note "$1" "holding $device"
     while mount | grep -F "$state/mount" >/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.1; done
+    # The installer gives up after 20 seconds, and still has to detach it by its device.
+    [ "$deadline" -lt $((SECONDS + 10)) ] || deadline=$((SECONDS + 10))
+    while ps -axww -o args= | grep -F "hdiutil detach $state/mount" | grep -vF grep >/dev/null \
+        && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.1; done
+    note "$1" "the first attempt to detach it is over"
     sleep 2
-    note "$1" "attached while held: $(hdiutil info | grep "^image-path" | grep -cF "$image" || true)"
+    note "$1" "attached while held: $(attached "$image" | grep -c . || true)"
     exec 7<&-
 }
 case_inuse() { # something reads the disk image's device while it is detached
     make_app "$OUT/new/$1.app" "$1" 2.0 "$IDENTITY"; publish "$1" 2.0 "$OUT/new/$1.app"
     hold_device "$1" & start "$1" DrillBusySeconds=45
     wait_until_ready "$1" || true
+    cp "$(state_dir "$1")/update.log" "$OUT/cases/$1/update-when-ready.log" || true
     check "$1" "the image stayed attached while its device was in use" has "$1" "attached while held: 1"
     check "$1" "then detached by the name of its device" grep "The disk image was detached as /dev/disk" "$(state_dir "$1")/update.log"
-    check "$1" "not attached any more" eval "! hdiutil info | grep '^image-path' | grep -F '$(state_dir "$1")/'"
+    check "$1" "not attached any more" none_attached "$(state_dir "$1")/"
     wait_for "$1" "\[2.0 .*launched" 90 || true
     for _ in $(seq 40); do no_leftovers "$1" && break; sleep 0.3; done
     check "$1" "2.0 installed and running" eval "is_version $1 2.0 && intact $1 && one_running $1 && no_leftovers $1"
@@ -421,7 +452,7 @@ installers() {
 for _ in $(seq 60); do [ -n "$(installers)" ] || break; sleep 0.5; done
 {
     check all "every installer has finished" [ -z "$(installers)" ]
-    check all "no disk image left attached" eval '! hdiutil info | grep "^image-path" | grep -F "$SUPPORT/"'
+    check all "no disk image left attached" none_attached "$SUPPORT/"
 } > "$OUT/results/afterwards.txt"
 stop_apps
 touch "$OUT/finished" # ends any watch_open that is left

@@ -285,6 +285,7 @@ actor RecognitionSession {
 
     private let audioEngine: any AudioCapturing
     private let intelliSenseSettingsLoader: @Sendable () async -> IntelliSenseSettings
+    private let sendWarmUpRequest: @Sendable (URLRequest) async -> Void
     private var currentSpeechGraceGate: SpeechGraceGate?
     private var audioStartTimingTracker: AudioStartTimingTracker?
 
@@ -293,13 +294,17 @@ actor RecognitionSession {
         injectionEngine: TextInjectionEngine = TextInjectionEngine(),
         historyStore: HistoryStore = .shared,
         intelliSenseSettingsLoader: (@Sendable () async -> IntelliSenseSettings)? = nil,
-        capturePromptContext: @escaping PromptContextCapture = { await PromptContext.capture(requirements: $0) }
+        capturePromptContext: @escaping PromptContextCapture = { await PromptContext.capture(requirements: $0) },
+        sendWarmUpRequest: @escaping @Sendable (URLRequest) async -> Void = {
+            _ = try? await URLSession.shared.data(for: $0)
+        }
     ) {
         self.audioEngine = audioEngine
         self.injectionEngine = injectionEngine
         self.historyStore = historyStore
         self.capturePromptContext = capturePromptContext
         self.intelliSenseSettingsLoader = intelliSenseSettingsLoader ?? { await IntelliSenseSettingsStore.shared.load() }
+        self.sendWarmUpRequest = sendWarmUpRequest
     }
 
     typealias PromptContextCapture = @Sendable (PromptContext.CaptureRequirements) async -> PromptContext
@@ -471,7 +476,7 @@ actor RecognitionSession {
         var req = URLRequest(url: url)
         req.httpMethod = "HEAD"
         req.timeoutInterval = 5
-        _ = try? await URLSession.shared.data(for: req)
+        await sendWarmUpRequest(req)
     }
 
     private func currentASREndpoint() -> String {
@@ -820,6 +825,7 @@ actor RecognitionSession {
     /// Nil until the connection is up and audio starts going out.
     private var uploadFailureFlag: UploadFailureFlag?
     private var lastStreamingError: Error?
+    private var lastStreamingErrorWasShown = false
     private var recoveryTask: Task<Void, Never>?
     private var recoveryInterruptPromptShown = false
     private var recoveryRecordId: String?
@@ -2614,6 +2620,16 @@ actor RecognitionSession {
             )
         }
         uploadFailureFlag = nil
+        // An empty result closes the floating bar, and an error with it.
+        var eventWithoutText: RecognitionEvent? = .processingResult(text: "")
+        if completionIntent != .cancelled, let error = lastStreamingError as? CartesiaProtocolError {
+            if error == .connectionLost {
+                // Held back during the retry, which recovered no text either.
+                eventWithoutText = .error(error)
+            } else if lastStreamingErrorWasShown {
+                eventWithoutText = nil
+            }
+        }
         lastStreamingError = nil
 
         currentTranscript = Self.resolveEffectiveTranscript(
@@ -2694,7 +2710,8 @@ actor RecognitionSession {
 
         guard sessionGeneration == myGeneration else { return }
         await finishTextOutput(effectiveText, generation: myGeneration, stopStartedAt: stopT0,
-                               needsLLM: needsLLM, finalLLMTask: finalLLMTask, needsBatchFallback: needsBatchFallback)
+                               needsLLM: needsLLM, finalLLMTask: finalLLMTask, needsBatchFallback: needsBatchFallback,
+                               eventWithoutText: eventWithoutText)
     }
 
     /// Shared by finalized speech and typed input: prompt expansion, LLM, guarded output and history.
@@ -2704,7 +2721,8 @@ actor RecognitionSession {
         stopStartedAt stopT0: ContinuousClock.Instant,
         needsLLM initialNeedsLLM: Bool,
         finalLLMTask initialFinalLLMTask: Task<TimedLLMResult, Never>? = nil,
-        needsBatchFallback: Bool = false
+        needsBatchFallback: Bool = false,
+        eventWithoutText: RecognitionEvent? = .processingResult(text: "")
     ) async {
         var needsLLM = initialNeedsLLM
         var finalLLMTask = initialFinalLLMTask
@@ -3347,7 +3365,7 @@ actor RecognitionSession {
                 cleanupSessionAfterRevise(myGeneration: myGeneration)
                 return
             }
-            onASREvent?(.processingResult(text: ""))
+            if let eventWithoutText { onASREvent?(eventWithoutText) }
             onASREvent?(.completed)
         }
 
@@ -3599,10 +3617,11 @@ actor RecognitionSession {
 
     // MARK: - ASR Events
 
-    /// Volcano errors that only mean the audio did not get through in time.
+    /// Errors that only mean that the connection failed before the text was whole.
     private static func isRetriedWhileFinishing(_ error: Error) -> Bool {
         switch error {
         case VolcASRError.connectionLost, VolcProtocolError.serverError(code: VolcProtocolError.packetTimeoutCode, _): true
+        case CartesiaProtocolError.connectionLost: true
         default: false
         }
     }
@@ -3674,6 +3693,7 @@ actor RecognitionSession {
 
         case .error(let error):
             lastStreamingError = error
+            lastStreamingErrorWasShown = state != .recording && !Self.isRetriedWhileFinishing(error)
             logger.error("ASR error: \(error)")
             if (error as? TerminalASRError)?.isTerminalServerError == true {
                 // Quota, billing, auth and rate limiting are verdicts about the
