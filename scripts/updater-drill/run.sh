@@ -100,10 +100,32 @@ PY
 SERVER=$!
 
 stop_apps() { pkill -f "^$OUT/cases/.*/Contents/MacOS/drill" 2>/dev/null || true; }
+# attached <part of a path>: one device of every attached image with that path. While
+# other images come and go, the system sometimes leaves one out of its list, so there
+# is none only if it is missing three times. Fails if there is no list.
+attached() {
+    local devices attempt
+    for attempt in 1 2 3; do
+        [ "$attempt" = 1 ] || sleep 0.2
+        devices=$(hdiutil info | awk -v part="$1" '
+            function report() { if (ours) print device; ours = 0; device = "unknown" }
+            /^=====/ { report() }
+            /^image-path/ { ours = index($0, part) }
+            device == "unknown" && /^\/dev\/disk[0-9]+[ \t]/ { device = $1 }
+            END { report() }') || return 1
+        [ -z "$devices" ] || break
+    done
+    echo "$devices"
+}
+none_attached() { local devices; devices=$(attached "$1") && [ -z "$devices" ]; }
 # `hdiutil create` sometimes leaves its image attached when several run at once.
 detach_images() { # path prefix
-    hdiutil info | awk -v out="$1" '/^image-path/ { ours = index($0, out) } /^\/dev\/disk[0-9]+[ \t]/ && ours { print $1; ours = 0 }' \
-        | while read -r disk; do hdiutil detach -quiet "$disk" 2>/dev/null || true; done
+    local devices disk attempt
+    for attempt in 1 2 3 4 5; do
+        devices=$(attached "$1") || continue
+        [ -n "$devices" ] || break
+        for disk in $devices; do hdiutil detach -quiet "$disk" 2>/dev/null || true; done
+    done
 }
 cleanup() { rm -rf "$SIGN_DIR"; kill "$SERVER" 2>/dev/null || true; wait "$SERVER" 2>/dev/null || true; stop_apps; detach_images "$OUT/"; }
 trap cleanup EXIT
@@ -342,7 +364,7 @@ hold_device() {
     note "$1" "holding $device"
     while mount | grep -F "$state/mount" >/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.1; done
     sleep 2
-    note "$1" "attached while held: $(hdiutil info | grep "^image-path" | grep -cF "$image" || true)"
+    note "$1" "attached while held: $(attached "$image" | grep -c . || true)"
     exec 7<&-
 }
 case_inuse() { # something reads the disk image's device while it is detached
@@ -351,7 +373,7 @@ case_inuse() { # something reads the disk image's device while it is detached
     wait_until_ready "$1" || true
     check "$1" "the image stayed attached while its device was in use" has "$1" "attached while held: 1"
     check "$1" "then detached by the name of its device" grep "The disk image was detached as /dev/disk" "$(state_dir "$1")/update.log"
-    check "$1" "not attached any more" eval "! hdiutil info | grep '^image-path' | grep -F '$(state_dir "$1")/'"
+    check "$1" "not attached any more" none_attached "$(state_dir "$1")/"
     wait_for "$1" "\[2.0 .*launched" 90 || true
     for _ in $(seq 40); do no_leftovers "$1" && break; sleep 0.3; done
     check "$1" "2.0 installed and running" eval "is_version $1 2.0 && intact $1 && one_running $1 && no_leftovers $1"
@@ -421,7 +443,7 @@ installers() {
 for _ in $(seq 60); do [ -n "$(installers)" ] || break; sleep 0.5; done
 {
     check all "every installer has finished" [ -z "$(installers)" ]
-    check all "no disk image left attached" eval '! hdiutil info | grep "^image-path" | grep -F "$SUPPORT/"'
+    check all "no disk image left attached" none_attached "$SUPPORT/"
 } > "$OUT/results/afterwards.txt"
 stop_apps
 touch "$OUT/finished" # ends any watch_open that is left
