@@ -58,10 +58,31 @@ final class CartesiaClosingTests: XCTestCase {
         XCTAssertEqual(retried.text, "One. Two. Three.")
         XCTAssertEqual(retried.retries, 1)
         XCTAssertLessThan(retried.elapsed, .seconds(1.5))
+        XCTAssertEqual(retried.errors, [], "The error state would hide the recovered text")
 
         let failed = try await stop(beforeRelease: "One.", afterFinalize: steps)
         XCTAssertEqual(failed.text, "One. Two.")
         XCTAssertEqual(failed.retries, 1)
+        XCTAssertEqual(failed.errors, [])
+    }
+
+    /// The error waits for the retry, but a lost recording must not end silently.
+    func testConnectionLostWithoutTextShowsAnErrorOnlyIfTheRetryFails() async throws {
+        for short in [true, false] {
+            let retried = try await stop(afterFinalize: [.cut], short: short, retryText: "One.")
+            XCTAssertEqual(retried.text, "One.")
+            XCTAssertEqual(retried.errors, [])
+
+            let failed = try await stop(afterFinalize: [.cut], short: short)
+            XCTAssertNil(failed.text)
+            XCTAssertEqual(failed.retries, 1)
+            XCTAssertEqual(failed.errors, [CartesiaProtocolError.connectionLost.localizedDescription])
+            XCTAssertTrue(failed.endsWithError, "An empty result after the error would close the bar at once")
+
+            let cancelled = try await stop(afterFinalize: [.cut], short: short, pressesEscape: true)
+            XCTAssertNil(cancelled.text)
+            XCTAssertEqual(cancelled.errors, [])
+        }
     }
 
     func testEscapeKeepsEveryChunkAndEndsWithFlushDone() async throws {
@@ -106,7 +127,7 @@ final class CartesiaClosingTests: XCTestCase {
     /// The iPhone app reads until the stream ends, and an error would be shown.
     func testStreamEndsWithFlushDoneAndIgnoresWhatFollows() async throws {
         let events = try await clientEvents(
-            onAudio: [.chunk("One."), .flushDone],
+            onAudio: [.flushDone, .chunk("One.")],
             afterFinalize: [.chunk(" Two."), .chunk(""), .chunk(" Three."), .flushDone, .chunk(" Four."), .pause(0.2), .cut]
         )
         XCTAssertEqual(events, ["One.", "One. Two.", "One. Two.", "One. Two. Three.", "completed"])
@@ -114,15 +135,21 @@ final class CartesiaClosingTests: XCTestCase {
 
     func testConnectionLostReportsAnErrorBeforeCompleting() async throws {
         let events = try await clientEvents(onAudio: [], afterFinalize: [.chunk("One."), .pause(0.1), .cut])
-        XCTAssertEqual(events, ["One.", "error", "completed"])
+        XCTAssertEqual(events, ["One.", "connectionLost", "completed"])
     }
 
     // MARK: - Helpers
 
+    private struct Result {
+        let text: String?, retries: Int, elapsed: Duration
+        /// What the floating bar was told to show.
+        let errors: [String], endsWithError: Bool
+    }
+
     private func stop(
         beforeRelease: String? = nil, afterFinalize: [LocalCartesiaServer.Step], short: Bool = false,
         pressesEscape: Bool = false, retryText: String? = nil
-    ) async throws -> (text: String?, retries: Int, elapsed: Duration) {
+    ) async throws -> Result {
         let server = try await LocalCartesiaServer.start(
             onAudio: beforeRelease.map { [.chunk($0)] } ?? [], afterFinalize: afterFinalize
         )
@@ -134,6 +161,14 @@ final class CartesiaClosingTests: XCTestCase {
         await session.prepareRecordingStopForTesting(client: client, config: try config(), provider: .cartesia) {
             retries.withLock { $0 += 1 }
             return retryText
+        }
+        let shown = OSAllocatedUnfairLock(initialState: [String]())
+        await session.setOnASREvent { event in
+            switch event {
+            case .error(let error): shown.withLock { $0.append("error: " + error.localizedDescription) }
+            case .processingResult: shown.withLock { $0.append("result") }
+            default: break
+            }
         }
         // `.ready` restarts the recording clock, which makes it a short recording.
         if short { await session.ingestASREventForTesting(.ready) }
@@ -149,7 +184,12 @@ final class CartesiaClosingTests: XCTestCase {
         await session.stopRecording()
         let elapsed = ContinuousClock.now - start
         await client.disconnect()
-        return (await session.stoppedTextForTesting(), retries.withLock { $0 }, elapsed)
+        let events = shown.withLock { $0 }
+        return Result(
+            text: await session.stoppedTextForTesting(), retries: retries.withLock { $0 }, elapsed: elapsed,
+            errors: events.filter { $0.hasPrefix("error: ") }.map { String($0.dropFirst(7)) },
+            endsWithError: events.last?.hasPrefix("error: ") == true
+        )
     }
 
     private func retry(
@@ -178,12 +218,15 @@ final class CartesiaClosingTests: XCTestCase {
         }
         defer { limit.cancel() }
         try await client.sendAudio(Data(count: 6400))
-        if !onAudio.isEmpty { try await Task.sleep(for: .milliseconds(200)) }
-        try await client.endAudio()
+        if onAudio.isEmpty { try await client.endAudio() }
         var seen: [String] = []
         for await event in events {
+            // Release once the server has played the script for the audio, which
+            // the tests end with this text.
+            if case .transcript = event, seen.isEmpty, !onAudio.isEmpty { try await client.endAudio() }
             switch event {
             case .transcript(let transcript): seen.append(transcript.displayText)
+            case .error(CartesiaProtocolError.connectionLost): seen.append("connectionLost")
             case .error: seen.append("error")
             case .completed: seen.append("completed")
             default: break

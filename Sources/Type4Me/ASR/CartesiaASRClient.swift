@@ -78,7 +78,9 @@ actor CartesiaASRClient: SpeechRecognizer {
                     await self.handle(message)
                 } catch {
                     if !Task.isCancelled {
-                        await self.eventContinuation?.yield(.error(error))
+                        logger.error("Cartesia receive loop ended: \(String(describing: error), privacy: .public)")
+                        let failure = await self.didRequestFinalize ? CartesiaProtocolError.connectionLost : error
+                        await self.eventContinuation?.yield(.error(failure))
                         await self.eventContinuation?.yield(.completed)
                     }
                     break

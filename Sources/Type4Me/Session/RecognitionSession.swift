@@ -2430,6 +2430,8 @@ actor RecognitionSession {
             historyASRDurationSeconds = max(0, Date().timeIntervalSince(asrFinishingStartedAt))
         }
         uploadFailureFlag = nil
+        // Held back during the retry; shown if that recovers no text either.
+        let connectionLoss = completionIntent == .cancelled ? nil : lastStreamingError as? CartesiaProtocolError
         lastStreamingError = nil
 
         currentTranscript = Self.resolveEffectiveTranscript(
@@ -2508,7 +2510,8 @@ actor RecognitionSession {
         }
 
         await finishTextOutput(effectiveText, generation: myGeneration, stopStartedAt: stopT0,
-                               needsLLM: needsLLM, finalLLMTask: finalLLMTask, needsBatchFallback: needsBatchFallback)
+                               needsLLM: needsLLM, finalLLMTask: finalLLMTask, needsBatchFallback: needsBatchFallback,
+                               errorWithoutText: connectionLoss == .connectionLost ? connectionLoss : nil)
     }
 
     /// Shared by finalized speech and typed input: prompt expansion, LLM, guarded output and history.
@@ -2518,7 +2521,8 @@ actor RecognitionSession {
         stopStartedAt stopT0: ContinuousClock.Instant,
         needsLLM initialNeedsLLM: Bool,
         finalLLMTask initialFinalLLMTask: Task<TimedLLMResult, Never>? = nil,
-        needsBatchFallback: Bool = false
+        needsBatchFallback: Bool = false,
+        errorWithoutText: Error? = nil
     ) async {
         var needsLLM = initialNeedsLLM
         var finalLLMTask = initialFinalLLMTask
@@ -3148,7 +3152,8 @@ actor RecognitionSession {
                 cleanupSessionAfterRevise(myGeneration: myGeneration)
                 return
             }
-            onASREvent?(.processingResult(text: ""))
+            // An empty result closes the floating bar, and an error with it.
+            onASREvent?(errorWithoutText.map { .error($0) } ?? .processingResult(text: ""))
             onASREvent?(.completed)
         }
 
@@ -3397,10 +3402,11 @@ actor RecognitionSession {
 
     // MARK: - ASR Events
 
-    /// Volcano errors that only mean the audio did not get through in time.
+    /// Errors that only mean that the connection failed before the text was whole.
     private static func isRetriedWhileFinishing(_ error: Error) -> Bool {
         switch error {
         case VolcASRError.connectionLost, VolcProtocolError.serverError(code: VolcProtocolError.packetTimeoutCode, _): true
+        case CartesiaProtocolError.connectionLost: true
         default: false
         }
     }

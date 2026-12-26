@@ -3,6 +3,8 @@ import Foundation
 enum CartesiaProtocolError: Error, LocalizedError, Equatable {
     case invalidEndpoint
     case serverError(title: String, message: String)
+    /// The connection dropped after `finalize`, before `flush_done`.
+    case connectionLost
 
     var errorDescription: String? {
         switch self {
@@ -10,6 +12,8 @@ enum CartesiaProtocolError: Error, LocalizedError, Equatable {
             return L("无法生成 Cartesia WebSocket URL", "Failed to build Cartesia WebSocket URL")
         case let .serverError(title, message):
             return "Cartesia \(title): \(message)"
+        case .connectionLost:
+            return L("识别完成前连接中断", "The connection was lost before recognition finished")
         }
     }
 }
