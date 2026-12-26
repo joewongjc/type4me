@@ -4,8 +4,9 @@ import XCTest
 
 final class ModeStorageTests: XCTestCase {
 
+    /// XCTest makes an instance for each test, so no two tests share the file.
     private let testURL = FileManager.default.temporaryDirectory
-        .appendingPathComponent("type4me-test-modes.json")
+        .appendingPathComponent("type4me-test-modes-\(UUID().uuidString).json")
 
     override func tearDown() {
         try? FileManager.default.removeItem(at: testURL)

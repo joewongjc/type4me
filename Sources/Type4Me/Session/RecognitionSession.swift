@@ -283,15 +283,20 @@ actor RecognitionSession {
 
     private let audioEngine: any AudioCapturing
     private let intelliSenseSettingsLoader: @Sendable () async -> IntelliSenseSettings
+    private let sendWarmUpRequest: @Sendable (URLRequest) async -> Void
     private var currentSpeechGraceGate: SpeechGraceGate?
     private var audioStartTimingTracker: AudioStartTimingTracker?
 
     init(
         audioEngine: any AudioCapturing = AudioCaptureEngine(),
-        intelliSenseSettingsLoader: (@Sendable () async -> IntelliSenseSettings)? = nil
+        intelliSenseSettingsLoader: (@Sendable () async -> IntelliSenseSettings)? = nil,
+        sendWarmUpRequest: @escaping @Sendable (URLRequest) async -> Void = {
+            _ = try? await URLSession.shared.data(for: $0)
+        }
     ) {
         self.audioEngine = audioEngine
         self.intelliSenseSettingsLoader = intelliSenseSettingsLoader ?? { await IntelliSenseSettingsStore.shared.load() }
+        self.sendWarmUpRequest = sendWarmUpRequest
     }
 
     private let injectionEngine = TextInjectionEngine()
@@ -460,7 +465,7 @@ actor RecognitionSession {
         var req = URLRequest(url: url)
         req.httpMethod = "HEAD"
         req.timeoutInterval = 5
-        _ = try? await URLSession.shared.data(for: req)
+        await sendWarmUpRequest(req)
     }
 
     private func currentASREndpoint() -> String {
@@ -4387,8 +4392,10 @@ actor RecognitionSession {
     /// complete result, losing tail audio that was spoken but not yet transcribed.
     /// For providers that never mark a final, we fall through to the .completed
     /// event handler which also resumes the finalTranscriptCont.
+    /// The same goes for providers that mark every sentence as final: words
+    /// spoken after the last final may still be on their way.
     private var isTranscriptEffectivelyFinal: Bool {
-        currentTranscript.isFinal
+        currentTranscript.isFinal && asrClient?.marksEverySentenceFinal != true
     }
 
     /// Wait for the ASR to emit any non-empty streaming text, with timeout.

@@ -11,9 +11,11 @@ final class MockAudioCaptureEngine: NSObject, AudioCapturing, @unchecked Sendabl
 
     var startCallCount = 0
     var stopCallCount = 0
+    var onStart: (() -> Void)?
 
     func start() throws {
         startCallCount += 1
+        onStart?()
     }
 
     func stop() {
@@ -55,14 +57,16 @@ final class RecordingStartLatencyTests: XCTestCase {
     func testCancelRecordingWhileStartingReleasesCapture() async {
         let mockAudio = MockAudioCaptureEngine()
         let session = RecognitionSession(audioEngine: mockAudio)
+        // Without it the session looks for credentials and connects.
+        await session.setInjectedASRClientForTesting(MockSpeechRecognizer())
 
-        let task = Task {
-            await session.startRecording(mode: .direct)
+        // Cancel once the microphone is on, while the session is still starting.
+        var cancellation: Task<Void, Never>?
+        mockAudio.onStart = {
+            cancellation = Task { await session.cancelRecording() }
         }
-
-        // Cancel quickly while starting
-        await session.cancelRecording()
-        _ = await task.value
+        await session.startRecording(mode: .direct)
+        await cancellation?.value
 
         XCTAssertEqual(mockAudio.startCallCount, 1)
         XCTAssertGreaterThanOrEqual(mockAudio.stopCallCount, 1)

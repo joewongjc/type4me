@@ -9,8 +9,12 @@ final class HomeDashboardDataTests: XCTestCase {
     override func setUp() async throws {
         testPath = FileManager.default.temporaryDirectory
             .appendingPathComponent("type4me-home-test-\(UUID().uuidString).db").path
-        store = HistoryStore(path: testPath)
+        store = HistoryStore(path: testPath, resolveBundleId: Self.resolveBundleId)
     }
+
+    /// A new store starts a backfill by itself, at any point of a test, and
+    /// would otherwise look names up among the apps installed on this Mac.
+    private static let resolveBundleId: @Sendable (String) -> String? = { $0 == "Lark" ? "com.electron.lark" : nil }
 
     override func tearDown() async throws {
         store = nil
@@ -110,7 +114,7 @@ final class HomeDashboardDataTests: XCTestCase {
         await store.insert(record(characters: 99, trace: #"{"appName":"Type4Me","version":1}"#))
         await store.insert(record(bundleId: "com.electron.lark", appName: "Lark", characters: 5))
 
-        await store.backfillTargetAppsFromTraces { $0 == "Lark" ? "com.electron.lark" : nil }
+        await store.backfillTargetAppsFromTraces(resolveBundleId: Self.resolveBundleId)
 
         let apps = await store.appUsage(from: Date().addingTimeInterval(-60), to: Date().addingTimeInterval(60), limit: 4)
         XCTAssertEqual(apps.map(\.key), ["Unknown App", "com.electron.lark"])
