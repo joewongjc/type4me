@@ -72,16 +72,18 @@ final class UpdateInstallScriptTests: XCTestCase {
         appURL = root.appendingPathComponent("Apps/Sample.app")
         try FileManager.default.copyItem(at: Self.executable.get(), to: readerURL)
         try makeApp(at: appURL, version: "1.0")
-        // The real tool, but it only detaches images from this test's directory, also if
-        // the script gets it wrong: the Mac has others, and device names are used again.
+        // The real tool, but it only attaches, lists, and detaches images from this test's
+        // directory, also if the script gets it wrong: the Mac has others, and device names
+        // are used again.
         try stub("real-hdiutil", """
         root='\(root.path)'
         for target in "$@"; do :; done
         case "$1 $target" in
-        "detach $root/"*) ;;
-        detach*)
+        "attach "*|"info "*|"detach $root/"*) ;;
+        "detach "*)
             for attempt in 1 2 3; do
                 image=$(/usr/bin/hdiutil info | awk -v device="$target" '
+                    /^=====/ { image = "an image without a path" }
                     /^image-path/ { image = $0 }
                     $1 == device { found = image }
                     END { print found }')
@@ -92,11 +94,13 @@ final class UpdateInstallScriptTests: XCTestCase {
             *'/\(root.lastPathComponent)/'*) ;;
             "") echo "$target is not attached." >&2; exit 1 ;;
             *) echo "$* would detach $image" | tee -a "$root/not-ours" >&2; exit 1 ;;
-            esac
+            esac ;;
+        *) echo "$* is not allowed" | tee -a "$root/not-ours" >&2; exit 1 ;;
         esac
         exec /usr/bin/hdiutil "$@"
         """)
         try stub("hdiutil", "exec real-hdiutil \"$@\"")
+        try stubSleep()
         // The new version is opened with `open -W`, which returns when it exits.
         try stub("open", """
         app="${@: -1}"
@@ -114,7 +118,7 @@ final class UpdateInstallScriptTests: XCTestCase {
 
     override func tearDown() {
         let notOurs = try? String(contentsOf: root.appendingPathComponent("not-ours"), encoding: .utf8)
-        XCTAssertNil(notOurs, "tried to detach an image that is not from this test")
+        XCTAssertNil(notOurs, "tried something that could detach an image that is not from this test")
         if testRun?.hasSucceeded == false, let log = try? updateLog() { print("update.log of \(name):\n\(log)") }
         let kill = Process()
         kill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
@@ -236,14 +240,15 @@ final class UpdateInstallScriptTests: XCTestCase {
     /// Reads the device until `release` exists, like a program that checks new disks.
     /// `held` exists for as long as it does.
     private static let holdDevice = """
+    hold() { exec 7<"$device"; }
     (
-        until exec 7<"$device"; do /bin/sleep 0.1; done
+        wait_for 300 hold
         touch "$root/held"
-        while [ ! -e "$root/release" ]; do /bin/sleep 0.1; done
+        wait_for 1000 [ -e "$root/release" ]
         exec 7<&-
         rm "$root/held"
     ) >/dev/null 2>&1 &
-    until [ -e "$root/held" ]; do /bin/sleep 0.1; done
+    wait_for 300 [ -e "$root/held" ]
     """
 
     private func release() throws { try Data().write(to: root.appendingPathComponent("release")) }
@@ -262,7 +267,7 @@ final class UpdateInstallScriptTests: XCTestCase {
     func testDetachesByDeviceWhenItWasInUse() throws {
         try wrapHdiutil(onAttach: Self.holdDevice, onDetach: """
         echo "$status" >> "$root/statuses"
-        case "$*" in *" $device") touch "$root/release"; while [ -e "$root/held" ]; do /bin/sleep 0.1; done ;; esac
+        case "$*" in *" $device") touch "$root/release"; wait_for 300 [ ! -e "$root/held" ] ;; esac
         """)
         let dmg = try makeDMG(version: "2.0")
         defer { try? release(); try? detachImage(dmg) }
@@ -302,7 +307,7 @@ final class UpdateInstallScriptTests: XCTestCase {
     }
 
     func testDoesNotWaitForeverForDetaching() throws {
-        try wrapHdiutil(otherwise: "[ \"$1\" = attach ] || exec /bin/sleep \(Self.forever)")
+        try wrapHdiutil(otherwise: "[ \"$1\" = attach ] || wait_for \(Self.forever) false")
         let dmg = try makeDMG(version: "2.0")
         defer { try? detachImage(dmg) }
         try recordSleeps()
@@ -415,7 +420,7 @@ final class UpdateInstallScriptTests: XCTestCase {
         case "$1" in */new.app)
             "$2/Contents/MacOS/Sample" \(Self.forever) stubborn '\(root.path)/stubborn' >/dev/null 2>&1 &
             reader \(Self.forever) "$2/Contents/MacOS/Sample" >/dev/null 2>&1 &
-            until [ -e '\(root.path)/stubborn' ]; do /bin/sleep 0.1; done
+            wait_for 300 [ -e '\(root.path)/stubborn' ]
             until_used_by reader "$2"
             echo changed > "$2/Contents/Resources/data.txt"
         esac
@@ -576,9 +581,17 @@ final class UpdateInstallScriptTests: XCTestCase {
 
     /// Makes the script note how long it sleeps each time, also in its log.
     private func recordSleeps() throws {
-        try stub("sleep", """
-        echo "slept $1"
+        try stubSleep(noting: """
+        echo "slept $1" >&2 # The script reads the output of some commands it waits for.
         echo "$1" >> '\(root.path)/sleeps'
+        """)
+    }
+
+    /// Ends a script that is still waiting although its test was killed.
+    private func stubSleep(noting: String = "") throws {
+        try stub("sleep", """
+        test_runs || { kill -TERM $PPID; exit 1; }
+        \(noting)
         exec /bin/sleep "$@"
         """)
     }
@@ -714,10 +727,23 @@ final class UpdateInstallScriptTests: XCTestCase {
         let url = root.appendingPathComponent("bin/\(name)")
         try """
         #!/bin/bash
-        # until_used_by <program> <bundle>: waits until it runs or reads the executable.
-        until_used_by() {
-            until [ -n "$(/usr/sbin/lsof -w -t -a -c "$1" -d txt -- "$2/Contents/MacOS/Sample")" ]; do /bin/sleep 0.1; done
+        test_runs() { [ -d '\(root.path)' ] && kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null; }
+        # wait_for <seconds> <command...>: until the command succeeds. Ends the stub if that
+        # takes longer, or if the test was killed: nothing may keep running after it.
+        wait_for() {
+            local deadline=$((SECONDS + $1))
+            shift
+            until "$@"; do
+                if [ "$SECONDS" -ge "$deadline" ] || ! test_runs; then
+                    echo "Gave up waiting for: $*" >&2
+                    exit 1
+                fi
+                /bin/sleep 0.1
+            done
         }
+        # until_used_by <program> <bundle>: waits until it runs or reads the executable.
+        until_used_by() { wait_for 300 is_used_by "$1" "$2"; }
+        is_used_by() { [ -n "$(/usr/sbin/lsof -w -t -a -c "$1" -d txt -- "$2/Contents/MacOS/Sample")" ]; }
         \(body)
 
         """.write(to: url, atomically: true, encoding: .utf8)
@@ -788,6 +814,7 @@ final class UpdateInstallScriptTests: XCTestCase {
             XCTAssertEqual(info.status, 0, info.output)
             var isOurs = false
             for line in info.output.split(separator: "\n") {
+                if line.hasPrefix("=====") { isOurs = false }
                 if line.hasPrefix("image-path") { isOurs = line.contains(dmg.lastPathComponent) }
                 if isOurs, line.hasPrefix("/dev/disk") { return line.split(whereSeparator: \.isWhitespace).first.map(String.init) }
             }
