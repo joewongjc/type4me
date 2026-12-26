@@ -1175,7 +1175,7 @@ final class AppStateTests: XCTestCase {
         XCTAssertTrue(appState.isNonRealtimeASR)
 
         appState.recordingProvider = .mistral
-        XCTAssertTrue(appState.isNonRealtimeASR)
+        XCTAssertFalse(appState.isNonRealtimeASR)
 
         // Finish hint overrides provider default via supportsRealtimeRecognition
         appState.recordingFinishHint = RecordingFinishHint(
