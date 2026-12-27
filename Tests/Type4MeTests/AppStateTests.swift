@@ -1014,10 +1014,10 @@ final class AppStateTests: XCTestCase {
     }
 
     /// Window fades start and do not get anywhere, whether the display is on or asleep.
-    private func stallWindowFades() {
+    private func stallWindowFades(displayAsleep: Bool = false) {
         let animate = WindowFader.animate, isDisplayAsleep = WindowFader.isDisplayAsleep
         WindowFader.animate = { _, _ in }
-        WindowFader.isDisplayAsleep = { _ in false }
+        WindowFader.isDisplayAsleep = { _ in displayAsleep }
         addTeardownBlock { @MainActor in
             WindowFader.animate = animate
             WindowFader.isDisplayAsleep = isDisplayAsleep
@@ -1044,6 +1044,24 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(snapshot?.generation, controller.panelGeneration)
 
         controller.finishHide(generation: controller.panelGeneration)
+        XCTAssertNil(controller.chrome.exitSnapshot)
+        XCTAssertFalse(controller.panel.isVisible)
+    }
+
+    /// Without a layer to collapse there is nothing to wait for on a sleeping display.
+    func testFloatingBarControllerClosesAndClearsExitSnapshotAtOnceWhileDisplayIsAsleep() {
+        stallWindowFades(displayAsleep: true)
+        let appState = AppState()
+        let controller = FloatingBarController(state: appState)
+        controller.panel.contentView = nil
+        appState.barPhase = .finishing
+        appState.appendSegment("快照文本", isConfirmed: true)
+        controller.panel.alphaValue = 1
+        controller.panel.orderFrontRegardless()
+        defer { controller.panel.orderOut(nil) }
+
+        controller.hide(style: .output)
+
         XCTAssertNil(controller.chrome.exitSnapshot)
         XCTAssertFalse(controller.panel.isVisible)
     }
