@@ -211,6 +211,7 @@ final class SelectionAskController {
     let coordinator: AskAnythingCoordinator
     private var state: SelectionAskState { coordinator.state }
     private let panel: SelectionAskPanel
+    private let fader = WindowFader()
     private var requestGeneration = 0
     private let onStartFollowUp: (SelectionAskRequestContext) -> Bool
     private let onFinishFollowUp: () -> Void
@@ -392,11 +393,7 @@ final class SelectionAskController {
         positionNearMouse()
         panel.alphaValue = 0
         panel.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.18
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().alphaValue = 1
-        }
+        fader.fade(panel, to: 1, duration: 0.18, timing: .easeOut)
     }
 
     @discardableResult

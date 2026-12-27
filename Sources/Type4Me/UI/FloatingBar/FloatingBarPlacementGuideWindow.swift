@@ -67,6 +67,7 @@ final class FloatingBarPlacementGuideWindow: NSPanel {
     private var defaultCenter: CGPoint = .zero
     private var snapped: FloatingBarSnapAxes = []
     private var theme: RecordingTheme = .dark
+    private let fader = WindowFader()
 
     init() {
         super.init(
@@ -115,11 +116,7 @@ final class FloatingBarPlacementGuideWindow: NSPanel {
             alphaValue = 1
         } else {
             alphaValue = 0
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.12
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                animator().alphaValue = 1
-            }
+            fader.fade(self, to: 1, duration: 0.12, timing: .easeOut)
         }
     }
 
@@ -128,13 +125,7 @@ final class FloatingBarPlacementGuideWindow: NSPanel {
             alphaValue = 0
             orderOut(nil)
         } else {
-            NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.2
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
-                self.animator().alphaValue = 0
-            }, completionHandler: { [weak self] in
-                self?.orderOut(nil)
-            })
+            fader.fade(self, to: 0, duration: 0.2, timing: .easeIn) { self.orderOut(nil) }
         }
     }
 

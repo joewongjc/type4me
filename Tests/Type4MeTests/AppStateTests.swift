@@ -1013,7 +1013,19 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(appState.transcriptionText, "处理后的文本")
     }
 
+    /// Window fades start and do not get anywhere, whether the display is on or asleep.
+    private func stallWindowFades(displayAsleep: Bool = false) {
+        let animate = WindowFader.animate, isDisplayAsleep = WindowFader.isDisplayAsleep
+        WindowFader.animate = { _, _ in }
+        WindowFader.isDisplayAsleep = { _ in displayAsleep }
+        addTeardownBlock { @MainActor in
+            WindowFader.animate = animate
+            WindowFader.isDisplayAsleep = isDisplayAsleep
+        }
+    }
+
     func testFloatingBarControllerCapturesExitSnapshotOnHide() {
+        stallWindowFades()
         let appState = AppState()
         let controller = FloatingBarController(state: appState)
         controller.panel.contentView = nil
@@ -1032,6 +1044,24 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(snapshot?.generation, controller.panelGeneration)
 
         controller.finishHide(generation: controller.panelGeneration)
+        XCTAssertNil(controller.chrome.exitSnapshot)
+        XCTAssertFalse(controller.panel.isVisible)
+    }
+
+    /// Without a layer to collapse there is nothing to wait for on a sleeping display.
+    func testFloatingBarControllerClosesAndClearsExitSnapshotAtOnceWhileDisplayIsAsleep() {
+        stallWindowFades(displayAsleep: true)
+        let appState = AppState()
+        let controller = FloatingBarController(state: appState)
+        controller.panel.contentView = nil
+        appState.barPhase = .finishing
+        appState.appendSegment("快照文本", isConfirmed: true)
+        controller.panel.alphaValue = 1
+        controller.panel.orderFrontRegardless()
+        defer { controller.panel.orderOut(nil) }
+
+        controller.hide(style: .output)
+
         XCTAssertNil(controller.chrome.exitSnapshot)
         XCTAssertFalse(controller.panel.isVisible)
     }
@@ -1057,6 +1087,7 @@ final class AppStateTests: XCTestCase {
     }
 
     func testFloatingBarControllerShowClearsExitSnapshotImmediately() {
+        stallWindowFades()
         let appState = AppState()
         let controller = FloatingBarController(state: appState)
         controller.panel.contentView = nil
@@ -1081,6 +1112,7 @@ final class AppStateTests: XCTestCase {
     }
 
     func testFloatingBarControllerRepeatedHideDoesNotOverwriteSnapshot() {
+        stallWindowFades()
         let appState = AppState()
         let controller = FloatingBarController(state: appState)
         controller.panel.contentView = nil
@@ -1092,6 +1124,7 @@ final class AppStateTests: XCTestCase {
 
         controller.hide(style: .output)
         let firstSnapshot = controller.chrome.exitSnapshot
+        XCTAssertNotNil(firstSnapshot)
 
         appState.barPhase = .hidden
         appState.segments = [TranscriptionSegment(text: "第二份文本", isConfirmed: true)]
@@ -1117,6 +1150,7 @@ final class AppStateTests: XCTestCase {
     }
 
     func testFloatingBarControllerCapturesPinsTranscriptPopupInExitSnapshot() {
+        stallWindowFades()
         let appState = AppState()
         let controller = FloatingBarController(state: appState)
         controller.panel.contentView = nil
