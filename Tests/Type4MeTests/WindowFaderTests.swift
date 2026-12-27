@@ -2,13 +2,43 @@ import AppKit
 import XCTest
 @testable import Type4Me
 
-/// AppKit's part is replaced, so these pass with the display on and asleep.
+/// AppKit's part, the displays and Reduce Motion are replaced, so the result does not
+/// depend on the state of the Mac.
 @MainActor
 final class WindowFaderTests: XCTestCase {
-    override func setUp() async throws { stall() }
-    override func tearDown() async throws { WindowFader.animate = WindowFader.animateWithAppKit }
+    private var reduceMotion = false
+    private var restoreReduceMotion: (() -> Void)?
+    private let originalAnimate = WindowFader.animate
+    private let originalIsDisplayAsleep = WindowFader.isDisplayAsleep
 
-    /// What AppKit does while the display is asleep: nothing, not even an end.
+    override func setUp() async throws {
+        stall()
+        WindowFader.isDisplayAsleep = { _ in false }
+        try replaceReduceMotion()
+    }
+    override func tearDown() async throws {
+        WindowFader.animate = originalAnimate
+        WindowFader.isDisplayAsleep = originalIsDisplayAsleep
+        restoreReduceMotion?()
+    }
+
+    /// Only what this process reads, not the setting itself.
+    private func replaceReduceMotion() throws {
+        let method = try XCTUnwrap(class_getInstanceMethod(
+            NSWorkspace.self, #selector(getter: NSWorkspace.accessibilityDisplayShouldReduceMotion)
+        ))
+        let value: @convention(block) (NSWorkspace) -> Bool = { [unowned self] _ in
+            MainActor.assumeIsolated { self.reduceMotion }
+        }
+        let replacement = imp_implementationWithBlock(value)
+        let original = method_setImplementation(method, replacement)
+        restoreReduceMotion = {
+            method_setImplementation(method, original)
+            imp_removeBlock(replacement)
+        }
+    }
+
+    /// What AppKit does once the display is asleep: nothing, not even an end.
     private func stall() { WindowFader.animate = { _, _ in } }
     private func finishAtOnce() {
         WindowFader.animate = { fade, completion in
@@ -76,15 +106,123 @@ final class WindowFaderTests: XCTestCase {
         XCTAssertEqual(ends, 1)
     }
 
+    func testNothingIsAnimatedWhileTheDisplayIsAsleep() async throws {
+        let window = makeWindow(), fader = WindowFader()
+        var ends = 0, animations = 0, asked: [NSWindow] = []
+        WindowFader.animate = { _, _ in animations += 1 }
+        WindowFader.isDisplayAsleep = { asked.append($0); return true }
+        fader.fade(window, to: 1, duration: 0.1, timing: .easeOut) {
+            XCTAssertEqual(window.alphaValue, 1)
+            ends += 1
+        }
+        XCTAssertEqual(ends, 1)
+        XCTAssertEqual(animations, 0)
+        XCTAssertEqual(asked, [window])
+        window.alphaValue = 0.5
+        try await waitUntilChecked()
+        XCTAssertEqual(ends, 1)
+        XCTAssertEqual(window.alphaValue, 0.5)
+    }
+
+    /// The display goes to sleep during a fade, and another one follows.
+    func testFadeOnASleepingDisplayReplacesTheOneThatStalled() async throws {
+        let window = makeWindow(), fader = WindowFader()
+        var ends: [String] = [], endOfAnimation: (() -> Void)?
+        WindowFader.animate = { _, completion in endOfAnimation = completion }
+        fader.fade(window, to: 1, duration: 0.1, timing: .easeOut) { ends.append("in") }
+        WindowFader.isDisplayAsleep = { _ in true }
+        fader.fade(window, to: 0, duration: 0.1, timing: .easeIn) { ends.append("out") }
+        endOfAnimation?()
+        try await waitUntilChecked()
+        XCTAssertEqual(ends, ["out"])
+        XCTAssertEqual(window.alphaValue, 0)
+    }
+
+    func testAppKitGetsTheDurationAndTiming() {
+        for (duration, timing) in [(0.3, CAMediaTimingFunctionName.easeOut), (0.16, .easeIn), (0.1, .linear)] {
+            let window = RecordingWindow()
+            WindowFader.animateWithAppKit(.init(window: window, alpha: 0.5, duration: duration, timing: timing)) {}
+            XCTAssertEqual(window.durations, [duration])
+            XCTAssertEqual(window.timings, [CAMediaTimingFunction(name: timing)])
+            XCTAssertEqual(window.alphaValue, 0.5)
+        }
+    }
+
+    func testAppKitAnimatesUnlessReplaced() {
+        let window = RecordingWindow()
+        originalAnimate(.init(window: window, alpha: 0.5, duration: 0.2, timing: .easeOut)) {}
+        XCTAssertEqual(window.durations, [0.2])
+    }
+
+    // MARK: - Displays
+
+    func testDisplayIsAsleepIfTheOneOfTheWindowOrTheMainOneIs() {
+        let main: CGDirectDisplayID = 1, other: CGDirectDisplayID = 2
+        let cases: [(windowOn: CGDirectDisplayID?, asleep: Set<CGDirectDisplayID>, expected: Bool)] = [
+            (other, [], false),
+            // Mirrored displays can be reported like this.
+            (other, [main], true),
+            (other, [other], true),
+            (other, [main, other], true),
+            (main, [], false),
+            (main, [main], true),
+            (main, [other], false),
+            // On none of them.
+            (nil, [], false),
+            (nil, [main], true),
+            (nil, [other], false),
+        ]
+        for item in cases {
+            let window = WindowOnDisplay(item.windowOn)
+            XCTAssertEqual(
+                WindowFader.displayIsAsleep(of: window, main: main, isAsleep: item.asleep.contains), item.expected, "\(item)"
+            )
+        }
+    }
+
+    /// What the app passes on, without asking for the state of a real display.
+    func testAsksTheSystemAboutTheMainDisplay() {
+        var asked: [CGDirectDisplayID] = []
+        XCTAssertFalse(WindowFader.displayIsAsleep(of: WindowOnDisplay(nil)) { asked.append($0); return false })
+        XCTAssertEqual(asked, [CGMainDisplayID()])
+        // The system has no such display, and says so with an error, which counts as asleep.
+        XCTAssertTrue(originalIsDisplayAsleep(WindowOnDisplay(0xFFFF_FFF0)))
+    }
+
     // MARK: - The app's windows
 
-    func testStalledWindowsAppearAndClose() async throws {
+    func testWindowsAppearAndCloseAtOnceWhileTheDisplayIsAsleep() throws {
         let windows = try makeWindows()
         defer { windows.forEach { $0.window.orderOut(nil) } }
+        WindowFader.isDisplayAsleep = { _ in true }
+        WindowFader.animate = { _, _ in XCTFail("must not animate") }
+        for item in windows {
+            for _ in 1...2 {
+                item.show()
+                XCTAssertTrue(item.window.isVisible, item.name)
+                XCTAssertEqual(item.window.alphaValue, 1, item.name)
+                item.hide?()
+                XCTAssertEqual(item.window.isVisible, item.hide == nil, item.name)
+            }
+        }
+    }
+
+    func testStalledWindowsAppearAndClose() async throws { try await checkStalledWindows() }
+
+    func testStalledWindowsAppearAndCloseWithReduceMotion() async throws {
+        reduceMotion = true
+        try await checkStalledWindows()
+    }
+
+    private func checkStalledWindows() async throws {
+        let windows = try makeWindows()
+        defer { windows.forEach { $0.window.orderOut(nil) } }
+        // The guide does not fade with Reduce Motion.
+        func fades(_ item: Item) -> Bool { !(reduceMotion && item.name == "guide") }
         for item in windows {
             item.show()
             XCTAssertTrue(item.window.isVisible, item.name)
-            XCTAssertEqual(item.window.alphaValue, 0, item.name)
+            XCTAssertEqual(item.window.alphaValue, fades(item) ? 0 : 1, item.name)
         }
         try await waitUntilChecked()
         for item in windows {
@@ -93,7 +231,9 @@ final class WindowFaderTests: XCTestCase {
         }
 
         for item in windows { item.hide?() }
-        for item in windows { XCTAssertTrue(item.window.isVisible, "\(item.name) must get time to fade out") }
+        for item in windows {
+            XCTAssertEqual(item.window.isVisible, fades(item), "\(item.name) must get time to fade out")
+        }
         try await waitUntilChecked()
         for item in windows where item.hide != nil { XCTAssertFalse(item.window.isVisible, item.name) }
     }
@@ -116,7 +256,14 @@ final class WindowFaderTests: XCTestCase {
         }
     }
 
-    func testFadesLookTheSameAsBefore() throws {
+    func testFadesLookTheSameAsBefore() throws { try checkFades() }
+
+    func testFadesLookTheSameAsBeforeWithReduceMotion() throws {
+        reduceMotion = true
+        try checkFades()
+    }
+
+    private func checkFades() throws {
         let windows = try makeWindows()
         defer { windows.forEach { $0.window.orderOut(nil) } }
         var fades: [String] = []
@@ -132,7 +279,7 @@ final class WindowFaderTests: XCTestCase {
         XCTAssertEqual(fades, [
             "0.0 to 1.0 in 0.3 easeOut", "1.0 to 0.0 in 0.25 easeIn",
             "0.0 to 1.0 in 0.2 easeOut", "1.0 to 0.0 in 0.16 easeIn",
-            "0.0 to 1.0 in 0.12 easeOut", "1.0 to 0.0 in 0.2 easeIn",
+        ] + (reduceMotion ? [] : ["0.0 to 1.0 in 0.12 easeOut", "1.0 to 0.0 in 0.2 easeIn"]) + [
             "0.0 to 1.0 in 0.18 easeOut",
         ])
 
@@ -201,5 +348,45 @@ final class WindowFaderTests: XCTestCase {
     /// Longer than the longest fade and the time after which it is checked.
     private func waitUntilChecked() async throws {
         try await Task.sleep(for: .seconds(0.3 + WindowFader.grace + 0.3))
+    }
+}
+
+/// Keeps what AppKit would animate with, and animates nothing.
+private final class RecordingWindow: NSPanel {
+    private(set) var durations: [TimeInterval] = []
+    private(set) var timings: [CAMediaTimingFunction?] = []
+
+    convenience init() {
+        self.init(contentRect: .zero, styleMask: [.borderless], backing: .buffered, defer: true)
+        isReleasedWhenClosed = false
+    }
+
+    override func animator() -> Self {
+        durations.append(NSAnimationContext.current.duration)
+        timings.append(NSAnimationContext.current.timingFunction)
+        return self
+    }
+}
+
+private final class WindowOnDisplay: NSPanel {
+    private var display: Display?
+
+    convenience init(_ id: CGDirectDisplayID?) {
+        self.init(contentRect: .zero, styleMask: [.borderless], backing: .buffered, defer: true)
+        isReleasedWhenClosed = false
+        display = id.map(Display.init)
+    }
+
+    override var screen: NSScreen? { display }
+
+    private final class Display: NSScreen {
+        private let id: CGDirectDisplayID
+        init(id: CGDirectDisplayID) {
+            self.id = id
+            super.init()
+        }
+        override var deviceDescription: [NSDeviceDescriptionKey: Any] {
+            [NSDeviceDescriptionKey("NSScreenNumber"): NSNumber(value: id)]
+        }
     }
 }

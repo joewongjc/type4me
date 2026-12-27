@@ -1013,7 +1013,19 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(appState.transcriptionText, "处理后的文本")
     }
 
+    /// Window fades start and do not get anywhere, whether the display is on or asleep.
+    private func stallWindowFades() {
+        let animate = WindowFader.animate, isDisplayAsleep = WindowFader.isDisplayAsleep
+        WindowFader.animate = { _, _ in }
+        WindowFader.isDisplayAsleep = { _ in false }
+        addTeardownBlock { @MainActor in
+            WindowFader.animate = animate
+            WindowFader.isDisplayAsleep = isDisplayAsleep
+        }
+    }
+
     func testFloatingBarControllerCapturesExitSnapshotOnHide() {
+        stallWindowFades()
         let appState = AppState()
         let controller = FloatingBarController(state: appState)
         controller.panel.contentView = nil
@@ -1057,6 +1069,7 @@ final class AppStateTests: XCTestCase {
     }
 
     func testFloatingBarControllerShowClearsExitSnapshotImmediately() {
+        stallWindowFades()
         let appState = AppState()
         let controller = FloatingBarController(state: appState)
         controller.panel.contentView = nil
@@ -1081,6 +1094,7 @@ final class AppStateTests: XCTestCase {
     }
 
     func testFloatingBarControllerRepeatedHideDoesNotOverwriteSnapshot() {
+        stallWindowFades()
         let appState = AppState()
         let controller = FloatingBarController(state: appState)
         controller.panel.contentView = nil
@@ -1092,6 +1106,7 @@ final class AppStateTests: XCTestCase {
 
         controller.hide(style: .output)
         let firstSnapshot = controller.chrome.exitSnapshot
+        XCTAssertNotNil(firstSnapshot)
 
         appState.barPhase = .hidden
         appState.segments = [TranscriptionSegment(text: "第二份文本", isConfirmed: true)]
@@ -1117,6 +1132,7 @@ final class AppStateTests: XCTestCase {
     }
 
     func testFloatingBarControllerCapturesPinsTranscriptPopupInExitSnapshot() {
+        stallWindowFades()
         let appState = AppState()
         let controller = FloatingBarController(state: appState)
         controller.panel.contentView = nil
