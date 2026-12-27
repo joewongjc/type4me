@@ -158,12 +158,17 @@ final class TextInjectionOutcomeTests: XCTestCase {
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources/Type4Me")
         let files = try XCTUnwrap(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
-        var places: Set<String> = []
+        var builders: Set<String> = []
+        var senders: Set<String> = []
         for case let file as URL in files where file.pathExtension == "swift" {
             let text = try String(contentsOf: file, encoding: .utf8)
-            if text.contains(#/keyboardEventSource\s*:|\.post(ToPid|\(\s*tap)/#) { places.insert(file.lastPathComponent) }
+            if text.contains(#/keyboardEventSource\s*:/#) { builders.insert(file.lastPathComponent) }
+            if text.contains(#/\.post(ToPid|\(\s*tap)/#) { senders.insert(file.lastPathComponent) }
         }
-        XCTAssertEqual(places, ["TextInjectionEngine.swift"])
+        XCTAssertEqual(builders, ["TextInjectionEngine.swift"])
+        // The Space chord option holds back a key the user pressed and passes on that
+        // same event. It builds none, so it cannot add a modifier nobody releases.
+        XCTAssertEqual(senders.subtracting(["SpaceChordBuffer.swift"]), ["TextInjectionEngine.swift"])
     }
 
     func testSecureRoleDoesNotReadTrackedValue() {
