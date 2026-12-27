@@ -429,6 +429,9 @@ final class HotkeyManager: NSObject {
         case activeHold(bindingId: UUID, expected: CGEventFlags)
         case settling
         case disqualified
+        // Disqualified by a Space-first chord. Its modifier can outlive Space
+        // and become visible to the app before a release-all hold finishes.
+        case spaceChord
     }
 
     private var gestureState: ModifierGestureState = .idle
@@ -478,7 +481,17 @@ final class HotkeyManager: NSObject {
     // MARK: - State
 
     /// When true, all hotkey events pass through unhandled (used during hotkey recording).
-    var isSuppressed = false
+    var isSuppressed = false {
+        didSet {
+            if isSuppressed {
+                spaceChord.flush()
+            }
+        }
+    }
+
+    let spaceChord = SpaceChordBuffer()
+    private var consumedSpace = false
+    private var swallowedModifier: CGKeyCode?
 
     static let escapeCancelsRecordingKey = "tf_escapeCancelsRecording"
     static let escapeCancelsRecordingDefault = true
@@ -491,6 +504,7 @@ final class HotkeyManager: NSObject {
     /// Reset all active recording/hold state. Called when session ends (completed/error/finalized)
     /// to ensure hotkeys and ESC don't remain stuck.
     func resetActiveState() {
+        spaceChord.flush()
         clearActiveRecordingState()
         for key in wasModifierDown.keys { wasModifierDown[key] = false }
         for key in holdState.keys { holdState[key] = false }
@@ -583,6 +597,7 @@ final class HotkeyManager: NSObject {
     // MARK: - Registration
 
     func registerBindings(_ newBindings: [ModeBinding]) {
+        spaceChord.flush()
         bindings = newBindings
         holdState = [:]
         wasModifierDown = [:]
@@ -682,6 +697,13 @@ final class HotkeyManager: NSObject {
     private func tearDownEventTap(finalState: EventTapLifecycleState) {
         let previousState = eventTapLifecycleState
         eventTapLifecycleState = .stopping
+        if finalState == .revoked {
+            spaceChord.cancel()
+        } else {
+            spaceChord.flush()
+        }
+        consumedSpace = false
+        swallowedModifier = nil
 
         healthCheckTimer?.invalidate()
         healthCheckTimer = nil
@@ -782,7 +804,7 @@ final class HotkeyManager: NSObject {
 
     // MARK: - Event handling
 
-    fileprivate func handleEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+    fileprivate func handleEvent(type: CGEventType, event: CGEvent, proxy: CGEventTapProxy) -> Unmanaged<CGEvent>? {
         lastEventTime = Date()
         didDispatchBindingCallback = false
 
@@ -831,6 +853,15 @@ final class HotkeyManager: NSObject {
 
         // Pass all events through when suppressed (hotkey recording in progress)
         if isSuppressed {
+            // Opening the recorder alone doesn't release a held shortcut.
+            // A forwarded event exposes the flags to the receiving app.
+            swallowedModifier = nil
+            clearReleasedSpaceChordGesture(flags: event.flags)
+            if consumedSpace, type == .keyDown,
+               event.getIntegerValueField(.keyboardEventKeycode) == SpaceChordBuffer.keyCode,
+               event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                consumedSpace = false
+            }
             return Unmanaged.passUnretained(event)
         }
 
@@ -901,13 +932,92 @@ final class HotkeyManager: NSObject {
             return Unmanaged.passUnretained(event)
         }
 
-        return handleKeyboardEvent(type: type, event: event)
+        return handleKeyboardEvent(type: type, event: event, proxy: proxy)
     }
 
     func handleKeyboardEvent(
-        type: CGEventType, event: CGEvent, defaults: UserDefaults = .standard
+        type: CGEventType, event: CGEvent, defaults: UserDefaults = .standard, proxy: CGEventTapProxy? = nil
     ) -> Unmanaged<CGEvent>? {
+        if spaceChord.consumeReplay(event) { return Unmanaged.passUnretained(event) }
+        didDispatchBindingCallback = false
         let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
+        let isSpace = keyCode == SpaceChordBuffer.keyCode
+        if spaceChord.isPending {
+            if type == .flagsChanged, defaults.bool(forKey: SpaceChordBuffer.enabledKey),
+               let binding = spaceChord.complete(modifier: keyCode, flags: event.flags, bindings: bindings) {
+                beginSpaceChord(binding, modifier: keyCode, flags: event.flags)
+                return nil
+            }
+            if type != .keyUp || isSpace { spaceChord.flush(proxy: proxy) }
+        }
+
+        if isSpace && consumedSpace {
+            if type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return nil }
+            consumedSpace = false
+            if type == .keyUp && releaseAllHold == nil {
+                if let binding = activeRecordingBinding(), binding.keyCode == keyCode, binding.style == .hold {
+                    handleHoldRelease(binding: binding)
+                }
+                return nil
+            }
+            // With release-all, the last modifier can go up while Space is
+            // still held. The modifier evaluator then returns early, so reset
+            // the gesture here to allow the next standalone modifier shortcut.
+            if type == .keyUp { clearReleasedSpaceChordGesture(flags: event.flags) }
+        }
+
+        var swallowRelease = false
+        if type == .flagsChanged {
+            if let modifier = swallowedModifier {
+                // A callback can reset or re-register bindings mid-chord. Don't
+                // arm a modifier-only gesture while these keys are unwinding.
+                gestureState = .spaceChord
+                if modifier == keyCode {
+                    swallowedModifier = nil
+                    swallowRelease = !isModifierPressed(keyCode: keyCode, flags: event.flags)
+                }
+            }
+            if consumedSpace, let binding = activeRecordingBinding(),
+               binding.keyCode == SpaceChordBuffer.keyCode, binding.style == .hold, !binding.releaseAllKeys,
+               !normalizedModifierFlags(binding.modifiers).isSubset(of: normalizedModifierFlags(event.flags)) {
+                handleHoldRelease(binding: binding)
+                didDispatchBindingCallback = false
+            }
+        }
+
+        guard processKeyboardEvent(type: type, event: event, keyCode: keyCode, defaults: defaults) != nil,
+              !swallowRelease else { return nil }
+
+        // Exact bindings take priority. Only unmatched, fresh Space presses
+        // can enter the opt-in delay; all other typing stays on the normal path.
+        if isSpace, type == .keyDown, event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+           defaults.bool(forKey: SpaceChordBuffer.enabledKey),
+           spaceChord.begin(event, bindings: bindings) {
+            return nil
+        }
+        if let modifier = swallowedModifier, isModifierPressed(keyCode: modifier, flags: event.flags) {
+            // The app has now seen the flag and needs its matching release.
+            swallowedModifier = nil
+        }
+        return spaceChord.queueBehindReplay(event) ? nil : Unmanaged.passUnretained(event)
+    }
+
+    private func beginSpaceChord(_ binding: ModeBinding, modifier: CGKeyCode, flags: CGEventFlags) {
+        consumedSpace = true
+        swallowedModifier = modifier
+        previousModifierFlags = normalizedModifierFlags(flags)
+        updateHeldModifierKeyCodes(currentFlags: previousModifierFlags, rawFlags: flags.rawValue, keyCode: modifier)
+        gestureState = .spaceChord
+        if binding.style == .hold {
+            handleHoldPress(binding: binding, heldModifiers: heldModifierKeyCodes)
+        } else {
+            handleTogglePress(binding: binding)
+        }
+    }
+
+    private func processKeyboardEvent(
+        type: CGEventType, event: CGEvent, keyCode: CGKeyCode, defaults: UserDefaults
+    ) -> Unmanaged<CGEvent>? {
         if keyCode == 53 {
             let enabled = defaults.object(forKey: Self.escapeCancelsRecordingKey) as? Bool
                 ?? Self.escapeCancelsRecordingDefault
@@ -1224,7 +1334,7 @@ final class HotkeyManager: NSObject {
             }
         case .tracking, .settling:
             gestureState = .disqualified
-        case .disqualified:
+        case .disqualified, .spaceChord:
             break
         }
     }
@@ -1306,7 +1416,7 @@ final class HotkeyManager: NSObject {
         case .candidate(let id, _, let token): return "candidate(\(id), token: \(String(describing: token)))"
         case .activeHold(let id, _): return "activeHold(\(id))"
         case .settling: return "settling"
-        case .disqualified: return "disqualified"
+        case .disqualified, .spaceChord: return "disqualified"
         }
     }
 
@@ -1358,8 +1468,12 @@ final class HotkeyManager: NSObject {
         if let hold = releaseAllHold, let binding = activeRecordingBinding() {
             let flags = CGEventFlags(rawValue: rawFlags ?? currentFlags.rawValue)
             if !hold.hasKeysDown(modifierFlags: flags) {
+                let spaceFirst = gestureState == .spaceChord && binding.keyCode == SpaceChordBuffer.keyCode
                 gestureState = current.isEmpty ? .idle : .settling
                 handleHoldRelease(binding: binding)
+                // The Space-first handler swallows only an unexposed modifier.
+                // Stopping the hold must not swallow another key's release.
+                if spaceFirst { didDispatchBindingCallback = false }
                 return false
             }
 
@@ -1377,7 +1491,7 @@ final class HotkeyManager: NSObject {
             switch gestureState {
             case .idle:
                 return false
-            case .tracking, .settling, .disqualified:
+            case .tracking, .settling, .disqualified, .spaceChord:
                 gestureState = .idle
                 return false
             case .candidate(let candidateId, let expected, _):
@@ -1403,7 +1517,7 @@ final class HotkeyManager: NSObject {
             }
         }
 
-        if gestureState == .disqualified {
+        if gestureState == .disqualified || gestureState == .spaceChord {
             return false
         }
 
@@ -1513,7 +1627,7 @@ final class HotkeyManager: NSObject {
 
             return shouldSwallow
 
-        case .settling, .disqualified:
+        case .settling, .disqualified, .spaceChord:
             return false
         }
     }
@@ -1690,12 +1804,28 @@ final class HotkeyManager: NSObject {
 
     // MARK: - Stuck Hold Recovery
 
+    private func clearReleasedSpaceChordGesture(flags: CGEventFlags) {
+        guard gestureState == .spaceChord, normalizedModifierFlags(flags).isEmpty else { return }
+        gestureState = .idle
+        previousModifierFlags = []
+        heldModifierKeyCodes.removeAll()
+    }
+
     /// After a tap re-enable, check if any held keys were released while the tap was disabled.
     internal func recoverStuckHolds(
         currentFlags: CGEventFlags = CGEventSource.flagsState(.combinedSessionState),
         isKeyDown: (CGKeyCode) -> Bool = { CGEventSource.keyState(.combinedSessionState, key: $0) }
     ) {
         consumedRegularKeyCodes = consumedRegularKeyCodes.filter(isKeyDown)
+        // Both the watchdog and the disabled-event callback can miss releases.
+        if (spaceChord.isPending || consumedSpace) && !isKeyDown(SpaceChordBuffer.keyCode) {
+            spaceChord.cancel()
+            consumedSpace = false
+        }
+        if let modifier = swallowedModifier, !isModifierPressed(keyCode: modifier, flags: currentFlags) {
+            swallowedModifier = nil
+        }
+        clearReleasedSpaceChordGesture(flags: currentFlags)
 
         for binding in bindings where binding.style == .hold {
             let id = binding.bindingId
@@ -1870,5 +2000,5 @@ private func hotkeyCallback(
 ) -> Unmanaged<CGEvent>? {
     guard let userInfo else { return Unmanaged.passUnretained(event) }
     let manager = Unmanaged<HotkeyManager>.fromOpaque(userInfo).takeUnretainedValue()
-    return manager.handleEvent(type: type, event: event)
+    return manager.handleEvent(type: type, event: event, proxy: proxy)
 }
