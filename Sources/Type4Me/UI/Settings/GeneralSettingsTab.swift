@@ -44,6 +44,17 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
     @AppStorage(CrossModeFinishPreference.storageKey) private var allowCrossModeFinish = CrossModeFinishPreference.defaultValue
     @AppStorage(HotkeyManager.escapeCancelsRecordingKey)
     private var escapeCancelsRecording = HotkeyManager.escapeCancelsRecordingDefault
+    @AppStorage(SpaceChordBuffer.enabledKey) private var spaceChordTolerance = false
+
+    static var spaceChordTitle: String {
+        L("允许先按空格键再按修饰键", "Allow Space Before Modifiers")
+    }
+
+    static var spaceChordSubtitle: String {
+        L("适用于 fn + 空格等快捷键。普通空格输入可能延迟最多 60 毫秒。",
+          "For shortcuts like fn + Space. Typing a space may take up to 60 ms longer.")
+    }
+
     @AppStorage(AudioInputDevicePreferenceStore.modeKey) private var microphonePreferenceMode = AudioInputDevicePreferenceMode.systemDefault.rawValue
     @AppStorage(AudioInputDevicePreferenceStore.priorityEntriesKey) private var microphonePriorityEntriesStorage = ""
     @AppStorage("tf_selectedSpeakerUID") private var selectedSpeakerUID = ""
@@ -97,6 +108,12 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                     L("Esc 取消录音或转写", "Esc Cancels Dictation"),
                     subtitle: L("关闭后，Esc 交给当前应用。", "When off, the current app receives Esc."),
                     isOn: $escapeCancelsRecording
+                )
+                SettingsDivider()
+                settingsToggleRow(
+                    Self.spaceChordTitle,
+                    subtitle: Self.spaceChordSubtitle,
+                    isOn: $spaceChordTolerance
                 )
                 SettingsDivider()
                 asrSampleArchiveRow
