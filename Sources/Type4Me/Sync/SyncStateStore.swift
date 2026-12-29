@@ -36,6 +36,8 @@ final class SyncStateStore {
             db = nil
             throw SyncError.stateUnavailable
         }
+        // An engine that was just stopped may still be finishing its last step.
+        sqlite3_busy_timeout(db, 5000)
         try execute("""
         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS files (name TEXT PRIMARY KEY);

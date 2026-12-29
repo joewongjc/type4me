@@ -42,14 +42,16 @@ extension HistoryStore {
         guard sqlite3_prepare_v2(db, updateSQL, -1, &updateStmt, nil) == SQLITE_OK else { return }
         defer { sqlite3_finalize(updateStmt) }
 
-        sqlite3_exec(db, "BEGIN TRANSACTION;", nil, nil, nil)
-        for u in updates {
-            sqlite3_bind_double(updateStmt, 1, u.newCost)
-            bind(updateStmt, 2, u.id)
-            sqlite3_step(updateStmt)
-            sqlite3_reset(updateStmt)
+        let updated = inTransaction("cost recalculation") {
+            for u in updates {
+                sqlite3_bind_double(updateStmt, 1, u.newCost)
+                bind(updateStmt, 2, u.id)
+                guard sqlite3_step(updateStmt) == SQLITE_DONE else { return false }
+                sqlite3_reset(updateStmt)
+            }
+            return true
         }
-        sqlite3_exec(db, "COMMIT;", nil, nil, nil)
+        guard updated == .saved else { return }
         NSLog("[HistoryStore] Recalculated cost for %d historical LLM records", updates.count)
         postLLMUsageDidChangeNotification()
     }

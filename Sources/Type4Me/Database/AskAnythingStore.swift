@@ -103,6 +103,9 @@ actor AskAnythingStore: SyncDatabaseHost {
             return
         }
 
+        // The Dev app shares this database, and a write that finds it locked is
+        // reported but not repeated. Nothing in a dictation waits for this store.
+        sqlite3_busy_timeout(db, 5000)
         do {
             try Self.execute(db, sql: "PRAGMA foreign_keys = ON;")
             _ = try? Self.execute(db, sql: "PRAGMA journal_mode = WAL;")

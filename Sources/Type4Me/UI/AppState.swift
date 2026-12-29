@@ -1616,12 +1616,12 @@ final class AppState {
     /// A non-session notice (for example, a microphone change) must never
     /// replace recording or processing UI. Keep only the newest notice until
     /// the current floating-bar lifecycle has finished.
+    private var pendingTransientNotification: TransientNotification?
     private struct TransientNotification {
         let message: String
-        var delay: Duration = .seconds(2)
-        var kind: FeedbackKind = .standard
+        let kind: FeedbackKind
+        let delay: Duration
     }
-    private var pendingTransientNotification: TransientNotification?
     var activityKind: RecordingActivityKind = .standard
     var latestReviseUndoTicketID: UUID? = nil
     var isQwen3OnlyMode: Bool {
@@ -2110,23 +2110,22 @@ final class AppState {
 
     /// Shown once the bar is free.
     func showCancelledTextMissing(keptFirstWords: Bool) {
-        showTransientNotification(TransientNotification(
-            message: keptFirstWords
+        showTransientNotification(
+            keptFirstWords
                 ? L("取消的那段只识别出开头", "Cancelled recording: only the start was kept")
                 : L("取消的那段没识别出来", "The cancelled recording couldn't be transcribed"),
-            delay: .seconds(3), kind: .warning
-        ))
+            kind: .warning, delay: .seconds(3)
+        )
     }
 
     /// Reuses the existing floating-bar completion presentation for a brief,
     /// application-local notification. It is intentionally deferred whenever
     /// a recognition or recovery session owns the bar.
-    func showTransientNotification(_ message: String, delay: Duration = .seconds(2)) {
+    func showTransientNotification(
+        _ message: String, kind: FeedbackKind = .standard, delay: Duration = .seconds(2)
+    ) {
         guard !message.isEmpty else { return }
-        showTransientNotification(TransientNotification(message: message, delay: delay))
-    }
-
-    private func showTransientNotification(_ notification: TransientNotification) {
+        let notification = TransientNotification(message: message, kind: kind, delay: delay)
         guard barPhase == .hidden else {
             pendingTransientNotification = notification
             return
@@ -2172,6 +2171,7 @@ final class AppState {
 
     func showReviseUndone(text: String) {
         activityKind = .revise
+        feedbackKind = .standard
         latestReviseUndoTicketID = nil
         segments = [TranscriptionSegment(text: text, isConfirmed: true)]
         showDone(message: L("已撤销", "Undone"), delay: .seconds(2.0))
@@ -2309,8 +2309,9 @@ final class AppState {
     }
 
     private func takePendingTransientNotification() -> TransientNotification? {
-        defer { pendingTransientNotification = nil }
-        return pendingTransientNotification
+        let notification = pendingTransientNotification
+        pendingTransientNotification = nil
+        return notification
     }
 
     private func showDone(message: String = L("已完成", "Done"), delay: Duration = .seconds(0.5), outcomeForLog: String? = nil) {

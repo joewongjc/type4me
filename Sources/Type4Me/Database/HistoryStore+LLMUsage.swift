@@ -184,13 +184,21 @@ extension HistoryStore {
 
     /// Inserts a new LLM usage entry into the database.
     public func insertLLMUsage(_ record: LLMUsageRecord) {
+        save("LLM usage") { store in
+            let result = store.inTransaction("LLM usage", wait: store.saveWait) { store.insertRow(record) }
+            if result == .saved { store.postLLMUsageDidChangeNotification() }
+            return result
+        }
+    }
+
+    private func insertRow(_ record: LLMUsageRecord) -> Bool {
         let sql = """
         INSERT OR REPLACE INTO llm_usage_history
         (id, created_at, feature_source, provider, model, prompt_tokens, completion_tokens, total_tokens, duration_seconds, cost_usd, status, is_estimated, mode_name)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
         defer { sqlite3_finalize(stmt) }
 
         let iso = ISO8601DateFormatter()
@@ -207,9 +215,7 @@ extension HistoryStore {
         bind(stmt, 11, record.status)
         sqlite3_bind_int(stmt, 12, record.isEstimated ? 1 : 0)
         bindOptional(stmt, 13, record.modeName)
-        if sqlite3_step(stmt) == SQLITE_DONE {
-            postLLMUsageDidChangeNotification()
-        }
+        return sqlite3_step(stmt) == SQLITE_DONE
     }
 
     /// Fetches the aggregated report for a given time window.
@@ -409,16 +415,15 @@ extension HistoryStore {
         // Check if llm_usage_history already has records
         let countSQL = "SELECT COUNT(*) FROM llm_usage_history;"
         var countStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, countSQL, -1, &countStmt, nil) == SQLITE_OK {
-            if sqlite3_step(countStmt) == SQLITE_ROW {
-                let count = sqlite3_column_int(countStmt, 0)
-                if count > 0 {
-                    UserDefaults.standard.set(true, forKey: defaultsKey)
-                    sqlite3_finalize(countStmt)
-                    return
-                }
-            }
-            sqlite3_finalize(countStmt)
+        guard sqlite3_prepare_v2(db, countSQL, -1, &countStmt, nil) == SQLITE_OK else { return }
+        // An unreadable table is not an empty one; the next launch tries again.
+        let hasCount = sqlite3_step(countStmt) == SQLITE_ROW
+        let count = sqlite3_column_int(countStmt, 0)
+        sqlite3_finalize(countStmt)
+        guard hasCount else { return }
+        if count > 0 {
+            UserDefaults.standard.set(true, forKey: defaultsKey)
+            return
         }
 
         // Query historical records that used LLM
@@ -434,7 +439,9 @@ extension HistoryStore {
         let iso = ISO8601DateFormatter()
         var recordsToInsert: [LLMUsageRecord] = []
 
-        while sqlite3_step(selectStmt) == SQLITE_ROW {
+        var step = sqlite3_step(selectStmt)
+        while step == SQLITE_ROW {
+            defer { step = sqlite3_step(selectStmt) }
             let id = column(selectStmt, 0)
             let createdAtStr = column(selectStmt, 1)
             let createdAt = iso.date(from: createdAtStr) ?? Date()
@@ -475,10 +482,16 @@ extension HistoryStore {
             ))
         }
 
+        guard step == SQLITE_DONE else { return }
+
         if !recordsToInsert.isEmpty {
-            for record in recordsToInsert {
-                insertLLMUsage(record)
+            // Not marked as completed when the database was the problem, so the
+            // next launch tries again. A row it can never take is left out.
+            let saved = inTransaction("LLM usage backfill") {
+                recordsToInsert.allSatisfy { insertRow($0) || !Self.isWorthRetrying(sqlite3_extended_errcode(db)) }
             }
+            guard saved == .saved else { return }
+            postLLMUsageDidChangeNotification()
             NSLog("[HistoryStore] Backfilled %d historical LLM usage records", recordsToInsert.count)
         }
 

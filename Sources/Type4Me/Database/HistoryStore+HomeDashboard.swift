@@ -139,18 +139,22 @@ extension HistoryStore {
         var update: OpaquePointer?
         guard sqlite3_prepare_v2(db, updateSQL, -1, &update, nil) == SQLITE_OK else { return }
         defer { sqlite3_finalize(update) }
-        sqlite3_exec(db, "BEGIN;", nil, nil, nil)
-        for row in pending {
-            if resolved[row.appName] == nil { resolved[row.appName] = .some(resolveBundleId(row.appName)) }
-            let bundleId = resolved[row.appName] ?? nil
-            sqlite3_reset(update)
-            bind(update, 1, row.appName)
-            bindOptional(update, 2, bundleId)
-            bind(update, 3, row.id)
-            sqlite3_step(update)
+        // Resolved first: building the app index reads the disk, and the
+        // transaction should not stay open for that.
+        for row in pending where resolved[row.appName] == nil {
+            resolved[row.appName] = .some(resolveBundleId(row.appName))
         }
-        sqlite3_exec(db, "COMMIT;", nil, nil, nil)
-        postDidChangeNotification()
+        let updated = inTransaction("target app backfill") {
+            for row in pending {
+                sqlite3_reset(update)
+                bind(update, 1, row.appName)
+                bindOptional(update, 2, resolved[row.appName] ?? nil)
+                bind(update, 3, row.id)
+                guard sqlite3_step(update) == SQLITE_DONE else { return false }
+            }
+            return true
+        }
+        if updated == .saved { postDidChangeNotification() }
     }
 
     private func bindRange(_ stmt: OpaquePointer?, _ start: Date, _ end: Date) {
