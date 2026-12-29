@@ -51,6 +51,22 @@ public enum ReviseDiffCalculator {
             return .failure(.diffBudgetExceeded)
         }
 
+        // Deleting everything is a single hunk. Without a search there is no time
+        // limit to exceed, so it cannot fail on a busy Mac.
+        if newChars.isEmpty, !oldChars.isEmpty {
+            return .success(ReviseDiffSummary(
+                hunks: [ReviseDiffHunk(
+                    sourceCharacterRange: 0..<oldChars.count,
+                    resultCharacterRange: 0..<0,
+                    removedText: target,
+                    insertedText: ""
+                )],
+                removedCharacterCount: oldChars.count,
+                insertedCharacterCount: 0,
+                changeRatio: 1
+            ))
+        }
+
         let clock = ContinuousClock()
         let start = clock.now
 

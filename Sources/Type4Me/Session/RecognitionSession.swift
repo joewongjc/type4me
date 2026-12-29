@@ -697,6 +697,12 @@ actor RecognitionSession {
         injectedLLMClient = client
     }
 
+    func completeReviseForTesting(prepared: RevisePreparedTarget, instruction: String) async {
+        await completeRevise(
+            prepared: prepared, rawInstruction: instruction, asrDuration: nil, myGeneration: sessionGeneration
+        )
+    }
+
     /// Exercise finishTextOutput's LLM budget and cancel handling without touching
     /// microphone, network ASR, AX, clipboard, or shared history.
     func processLLMPostProcessingForTesting(
@@ -5213,6 +5219,18 @@ actor RecognitionSession {
             return
         }
 
+        // Do not ask the model to guess what an unclear deletion means: its answer,
+        // even "已删除", would replace the text.
+        if let rejection = ReviseInstructionAnalyzer.analyze(
+            trimmedInstruction, targetText: prepared.currentText
+        ).unclearDeletion {
+            await ReviseCoordinator.shared.cancel(transactionID: prepared.transactionID)
+            DebugFileLogger.log("revise_diag: tx=\(prepared.transactionID.uuidString.prefix(8)) instLen=\(trimmedInstruction.count) targetLen=\(prepared.currentText.count) decision=reject rejection=\(rejection.rawValue) model=skipped")
+            onASREvent?(.reviseFailed(ReviseFailure(rejection)))
+            cleanupSessionAfterRevise(myGeneration: myGeneration)
+            return
+        }
+
         let resolvedRuntime = await resolveLLMRuntime()
         guard sessionGeneration == myGeneration else { return }
         guard let runtime = resolvedRuntime else {
@@ -5330,21 +5348,7 @@ actor RecognitionSession {
 
             case .reject(let rejection):
                 await ReviseCoordinator.shared.cancel(transactionID: prepared.transactionID)
-                let failure: ReviseFailure
-                switch rejection {
-                case .instructionTooLong: failure = .instructionTooLong
-                case .targetTooLong: failure = .targetTooLong
-                case .sensitiveContentLeak: failure = .sensitive
-                case .malformedJSON, .schemaVersionMismatch, .codeFence, .toolCall: failure = .malformedModelResponse
-                case .modelAmbiguous, .scopeMultipleMatchesWithoutOrdinal: failure = .instructionAmbiguous
-                case .implicitReplacementAmbiguous: failure = .implicitReplacementAmbiguous
-                case .protectedFactConflict, .protectedTokenRemovedWithoutAuthorization, .protectedTokenAddedWithoutAuthorization: failure = .protectedFactConflict
-                case .unsupportedIntent: failure = .unsupportedInstruction
-                case .responseTooLarge: failure = .responseTooLarge
-                case .diffBudgetExceeded: failure = .diffBudgetExceeded
-                default: failure = .validationRejected
-                }
-                onASREvent?(.reviseFailed(failure))
+                onASREvent?(.reviseFailed(ReviseFailure(rejection)))
             }
         } catch {
             await ReviseCoordinator.shared.cancel(transactionID: prepared.transactionID)

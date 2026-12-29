@@ -2,6 +2,7 @@ import os
 import XCTest
 @testable import Type4Me
 @testable import Type4MeIntelliSenseCore
+import Type4MeReviseCore
 
 final class RecognitionSessionTests: XCTestCase {
     override func tearDown() {
@@ -218,21 +219,48 @@ final class RecognitionSessionTests: XCTestCase {
         XCTAssertTrue(shouldFallback)
     }
 
-    func testRevisePurposeNeverRunsInputModeLLM() {
-        let prepared = RevisePreparedTarget(
+    private func revisePreparedTarget(text: String) -> RevisePreparedTarget {
+        RevisePreparedTarget(
             transactionID: UUID(),
             targetID: UUID(),
             targetGeneration: 0,
             sourceRecordID: "record-1",
-            currentText: "明天上午 9 点开会",
-            currentFullValue: "明天上午 9 点开会",
-            currentRange: NSRange(location: 0, length: 10),
+            currentText: text,
+            currentFullValue: text,
+            currentRange: NSRange(location: 0, length: (text as NSString).length),
             confidence: .exact,
             controlKind: .multiLine,
             sourceModeKind: .direct,
             learningResumePlan: nil,
             isDeletionTombstone: false
         )
+    }
+
+    func testUnclearDeletionIsRefusedWithoutAskingTheModel() async {
+        for (text, instruction, expected, calls) in [
+            ("今天开会。\n明天出差。", "整段删除", ReviseFailure.severalParagraphs, 0),
+            ("今天开会，明天出差。", "把这些都删了", .unclearDeletion, 0),
+            ("今天开会，明天出差。", "把逗号都删了", nil, 1),
+            ("今天开会，明天出差。", "整段删除", nil, 1),
+        ] as [(String, String, ReviseFailure?, Int)] {
+            let session = RecognitionSession()
+            let model = MockLLMProcessCounter()
+            await session.setInjectedLLMClientForTesting(model)
+            let failures = OSAllocatedUnfairLock(initialState: [ReviseFailure]())
+            await session.setOnASREvent { event in
+                if case .reviseFailed(let failure) = event { failures.withLock { $0.append(failure) } }
+            }
+
+            await session.completeReviseForTesting(prepared: revisePreparedTarget(text: text), instruction: instruction)
+
+            let processCalls = await model.processCallCount
+            XCTAssertEqual(processCalls, calls, instruction)
+            if let expected { XCTAssertEqual(failures.withLock { $0 }, [expected], instruction) }
+        }
+    }
+
+    func testRevisePurposeNeverRunsInputModeLLM() {
+        let prepared = revisePreparedTarget(text: "明天上午 9 点开会")
 
         XCTAssertFalse(RecognitionSession.shouldRunInputModeLLM(
             recordingPurpose: .revise(prepared),

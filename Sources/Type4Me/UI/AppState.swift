@@ -2088,14 +2088,14 @@ final class AppState {
         DebugFileLogger.log("floating bar: release → hidden \(elapsedMs)ms (path=\(stopRecordingPath), revealed=\(revealedStr), outcome=\(outcome))")
     }
 
-    func showError(_ message: String) {
+    func showError(_ message: String, for duration: Duration = .seconds(1.8)) {
         feedbackMessage = message
         audioLevel.current = 0
         recordingStartDate = nil
         pinsTranscriptPopup = false
         barPhase = .error
         onShowPanel?()
-        scheduleAutoHide(for: .error, delay: .seconds(1.8))
+        scheduleAutoHide(for: .error, delay: duration)
     }
 
     /// The session refused a new recording, because the previous one is still
@@ -2206,6 +2206,10 @@ final class AppState {
             msg = L("修改指令不够明确", "Instruction is ambiguous")
         case .implicitReplacementAmbiguous:
             msg = L("找到多个可修改位置，请说清楚要改哪一个", "Found multiple editable locations, please specify which one")
+        case .severalParagraphs:
+            msg = L("原文有多段，要全删请说「全部删除」", "To delete all paragraphs, say “delete everything”")
+        case .unclearDeletion:
+            msg = L("请说清要删什么，要全删请说「全部删除」", "Say what to delete, or “delete everything”")
         case .protectedFactConflict:
             msg = L("修改涉及未授权内容，已保留原文", "Modification involves unauthorized content, original kept")
         case .malformedModelResponse:
@@ -2227,7 +2231,15 @@ final class AppState {
         default:
             msg = L("修改失败，已保留原文本", "Revision failed, original kept")
         }
-        showError(msg)
+        showError(msg, for: Self.reviseErrorDuration(failure))
+    }
+
+    /// Hints that tell the user what to say instead take longer to read.
+    static func reviseErrorDuration(_ failure: ReviseFailure) -> Duration {
+        switch failure {
+        case .severalParagraphs, .unclearDeletion: .seconds(3)
+        default: .seconds(1.8)
+        }
     }
 
     func performReviseUndo() {

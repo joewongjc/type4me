@@ -167,7 +167,7 @@ public enum ReviseProtectedFactAnalyzer {
                             || normalizedFactText(token).contains(normalizedFactText(String(sub)))
                     }
                 case .whole:
-                    return analysis.allowsEmptyResult || analysis.allowsWholeRewrite
+                    return analysis.allowsFactRemoval || analysis.allowsWholeRewrite
                 case .semantic, .ambiguous:
                     return false
                 }

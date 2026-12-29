@@ -1,5 +1,6 @@
 import XCTest
 @testable import Type4Me
+import Type4MeReviseCore
 
 @MainActor
 final class AppStateTests: XCTestCase {
@@ -820,6 +821,25 @@ final class AppStateTests: XCTestCase {
 
         XCTAssertEqual(appState.barPhase, .error)
         XCTAssertEqual(appState.feedbackMessage, "找不到麦克风")
+    }
+
+    func testUnclearDeletionErrorsSayWhatToSayInstead() {
+        let previousLanguage = UserDefaults.standard.string(forKey: "tf_language")
+        defer { UserDefaults.standard.set(previousLanguage, forKey: "tf_language") }
+        let appState = AppState()
+
+        for (language, rejection, message) in [
+            ("zh", ReviseRejection.severalParagraphs, "原文有多段，要全删请说「全部删除」"),
+            ("en", .severalParagraphs, "To delete all paragraphs, say “delete everything”"),
+            ("zh", .unclearDeletion, "请说清要删什么，要全删请说「全部删除」"),
+            ("en", .unclearDeletion, "Say what to delete, or “delete everything”"),
+        ] {
+            UserDefaults.standard.set(language, forKey: "tf_language")
+            appState.showReviseError(ReviseFailure(rejection))
+            XCTAssertEqual(appState.barPhase, .error)
+            XCTAssertEqual(appState.feedbackMessage, message)
+            XCTAssertEqual(AppState.reviseErrorDuration(ReviseFailure(rejection)), .seconds(3))
+        }
     }
 
     func testTransientNotificationUsesExistingCompletionPresentationWhenIdle() {
