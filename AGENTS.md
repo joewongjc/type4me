@@ -309,6 +309,7 @@ Serverless sync through Type4Me's own iCloud Drive folder (container `iCloud.com
 | `Sources/Type4Me/Services/RecordingDisplayProfileStore.swift` | Per-mode recording-display overrides: Follow Global uses live Global Configuration values and disables controls; off copies globals, on removes the override. Preview labels show the selected mode. |
 | `Sources/Type4Me/UI/FloatingBar/FloatingBarView.swift` | Mode/action/transcript bubbles use active frosted blur with a fixed theme tint for contrast across focus changes; the main recording capsule retains native Liquid Glass. |
 | `Sources/Type4Me/UI/TFButtonStyles.swift` | Settings/setup button system: `.tf(role, size:)` text buttons, `.tfIcon(kind)` icon buttons, `TFCloseButton`, `TFSpinner` (foreground-colored loading arc) |
+| `Sources/Type4Me/Injection/LocalClipboard.swift` | The only way dictated text and temporary pastes reach the system clipboard: they stay on this Mac, not on Universal Clipboard. Never write them with `NSPasteboard` directly |
 | `Sources/Type4Me/Services/TextOutputFormatter.swift` | Shared final-output formatting, including punctuation policies |
 | `Sources/Type4Me/Services/ModelManager.swift` | SenseVoice model download, validation, selection |
 | `Sources/Type4Me/Services/KeychainService.swift` | Credential read/write (provider groups + migration) |

@@ -190,8 +190,7 @@ struct HomeTodayFeed: View {
     }
 
     private func copy(_ record: HistoryRecord) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(record.finalText, forType: .string)
+        LocalClipboard.write(record.finalText)
         copiedId = record.id
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
             if copiedId == record.id { copiedId = nil }

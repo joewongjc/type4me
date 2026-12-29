@@ -362,8 +362,7 @@ struct SelectionAskView: View {
 
     private func copyButton(text: String, systemImage: String) -> some View {
         Button {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
+            LocalClipboard.write(text)
         } label: {
             Image(systemName: systemImage)
                 .font(.system(size: 12, weight: .semibold))

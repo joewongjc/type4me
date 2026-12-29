@@ -45,19 +45,9 @@ struct ClipboardSnapshot: Sendable {
         expectedChangeCount: Int
     ) {
         guard pb.changeCount == expectedChangeCount else { return }
-        pb.clearContents()
-
-        let restoredItems = items.map { item in
-            let pbItem = NSPasteboardItem()
-            for type in item.types {
-                if let data = item.data[type] {
-                    pbItem.setData(data, forType: type)
-                }
-            }
-            PasteboardHistoryPolicy.markTransient(pbItem)
-            return pbItem
-        }
-        guard !restoredItems.isEmpty else { return }
-        pb.writeObjects(restoredItems)
+        LocalClipboard.restore(
+            items.map { item in item.types.compactMap { type in item.data[type].map { (type, $0) } } },
+            to: pb
+        )
     }
 }

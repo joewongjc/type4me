@@ -96,6 +96,48 @@ static void keep_clipboard_private(void) {
     });
 }
 
+static const char writeOptionsKey = 0;
+
+static void set_write_options(NSPasteboard *pasteboard, NSNumber *options) {
+    objc_setAssociatedObject(pasteboard, &writeOptionsKey, options, OBJC_ASSOCIATION_RETAIN);
+}
+
+/// Remembers how the contents of each pasteboard were begun. The system has no
+/// way to ask whether they may leave this Mac. Recorded after the original
+/// ran, because one of these may call another.
+static void record_write_options(void) {
+    Class cls = NSPasteboard.class;
+
+    SEL prepareSelector = @selector(prepareForNewContentsWithOptions:);
+    __block NSInteger (*prepare)(id, SEL, NSPasteboardContentsOptions);
+    prepare = (void *)replace(cls, prepareSelector, ^NSInteger(NSPasteboard *self, NSPasteboardContentsOptions options) {
+        NSInteger count = prepare(self, prepareSelector, options);
+        set_write_options(self, @(options));
+        return count;
+    });
+
+    SEL clearSelector = @selector(clearContents);
+    __block NSInteger (*clear)(id, SEL);
+    clear = (void *)replace(cls, clearSelector, ^NSInteger(NSPasteboard *self) {
+        NSInteger count = clear(self, clearSelector);
+        set_write_options(self, @0);
+        return count;
+    });
+
+    SEL declareSelector = @selector(declareTypes:owner:);
+    __block NSInteger (*declare)(id, SEL, NSArray *, id);
+    declare = (void *)replace(cls, declareSelector, ^NSInteger(NSPasteboard *self, NSArray *types, id owner) {
+        NSInteger count = declare(self, declareSelector, types, owner);
+        set_write_options(self, @0);
+        return count;
+    });
+}
+
+BOOL type4me_pasteboard_stays_on_this_mac(NSPasteboard *pasteboard) {
+    NSNumber *options = objc_getAssociatedObject(pasteboard, &writeOptionsKey);
+    return (options.unsignedIntegerValue & NSPasteboardContentsCurrentHostOnly) != 0;
+}
+
 /// Runs when the test bundle is loaded, before any test.
 __attribute__((constructor))
 static void quiet_appkit(void) {
@@ -103,6 +145,7 @@ static void quiet_appkit(void) {
         keep_windows_off_screen();
         keep_silent();
         keep_clipboard_private();
+        record_write_options();
         // Lives in the test target because it needs XCTest.
         Class guard = NSClassFromString(@"Type4MeQuietSuiteGuard");
         SEL install = NSSelectorFromString(@"install");

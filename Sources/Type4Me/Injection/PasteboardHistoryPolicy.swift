@@ -5,10 +5,6 @@ import AppKit
 enum PasteboardHistoryPolicy {
     static let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
 
-    static func markTransient(_ item: NSPasteboardItem) {
-        item.setData(Data(), forType: transientType)
-    }
-
     static func shouldRestoreTemporaryCopy(
         previousChangeCount: Int,
         currentChangeCount: Int

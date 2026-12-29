@@ -328,8 +328,7 @@ final class MenuBarActionCoordinator {
                 return
             }
             await MainActor.run {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(text, forType: .string)
+                LocalClipboard.write(text)
                 self?.model.showActionFeedback(L("已复制上一条结果", "Copied last result"))
             }
         }
