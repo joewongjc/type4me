@@ -10,6 +10,7 @@ final class FakeReviseAccessibilityClient: ReviseAccessibilityClient, @unchecked
     /// Where `paste()` reads from. Must be the engine's own pasteboard.
     var pasteboard: NSPasteboard?
     var pasteHandler: (() -> Void)?
+    var onSetSelectedText: (() -> Void)?
 
     init(
         element: AXUIElement,
@@ -74,6 +75,7 @@ final class FakeReviseAccessibilityClient: ReviseAccessibilityClient, @unchecked
     }
 
     func setSelectedText(_ text: String, on element: AXUIElement) throws {
+        onSetSelectedText?()
         guard selectedTextApplies else { return }
         guard let range = currentSelectedRange else { return }
         let ns = currentValue as NSString

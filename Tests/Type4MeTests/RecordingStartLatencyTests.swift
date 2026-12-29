@@ -11,11 +11,13 @@ final class MockAudioCaptureEngine: NSObject, AudioCapturing, @unchecked Sendabl
 
     var startCallCount = 0
     var stopCallCount = 0
+    var startError: Error?
     var onStart: (() -> Void)?
 
     func start() throws {
         startCallCount += 1
         onStart?()
+        if let startError { throw startError }
     }
 
     func stop() {

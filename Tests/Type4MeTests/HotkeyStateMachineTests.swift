@@ -366,6 +366,499 @@ final class HotkeyStateMachineTests: XCTestCase {
         }
     }
 
+    // MARK: - After Escape
+
+    private func send(
+        _ type: CGEventType, _ key: CGKeyCode, _ flags: CGEventFlags = [], repeats: Bool = false,
+        to manager: HotkeyManager
+    ) throws -> Bool {
+        let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: type != .keyUp))
+        event.flags = flags
+        event.setIntegerValueField(.keyboardEventAutorepeat, value: repeats ? 1 : 0)
+        return manager.handleKeyboardEvent(type: type, event: event) != nil
+    }
+
+    /// The app may take seconds to finish a cancelled recording. The next press
+    /// asks for a new recording all the same.
+    func testToggleShortcutStartsAgainAfterEscape() throws {
+        for wasProcessing in [false, true] {
+            let manager = makeManager()
+            let counters = BindingCounters()
+            let binding = makeToggleBinding(keyCode: 79, counters: counters)
+            manager.registerBindings([binding])
+            manager.onESCAbort = { true }
+
+            XCTAssertFalse(try send(.keyDown, 79, to: manager))
+            // Escape right after the press, with the key still down.
+            manager.isProcessing = wasProcessing
+            XCTAssertFalse(try send(.keyDown, 53, to: manager))
+            XCTAssertFalse(try send(.keyUp, 79, to: manager))
+            XCTAssertFalse(manager.isActiveRecordingBinding(binding.bindingId))
+
+            XCTAssertFalse(try send(.keyDown, 79, to: manager))
+            XCTAssertFalse(try send(.keyUp, 79, to: manager))
+            XCTAssertEqual(counters.startCount, 2)
+            XCTAssertEqual(counters.stopCount, 0)
+
+            XCTAssertFalse(try send(.keyDown, 79, to: manager))
+            XCTAssertEqual(counters.stopCount, 1, "The new recording is stopped as usual")
+        }
+    }
+
+    func testHoldShortcutAfterEscape() throws {
+        for releaseAllKeys in [false, true] {
+            let manager = makeManager()
+            let counters = BindingCounters()
+            let binding = ModeBinding(
+                bindingId: UUID(), modeId: UUID(), keyCode: 49, modifiers: .maskAlternate,
+                style: .hold, releaseAllKeys: releaseAllKeys,
+                onStart: { counters.recordStart() }, onStop: { counters.recordStop() },
+                onAbort: { counters.recordAbort() }
+            )
+            manager.registerBindings([binding])
+            manager.onESCAbort = { true }
+
+            _ = try send(.flagsChanged, 58, .maskAlternate, to: manager)
+            XCTAssertFalse(try send(.keyDown, 49, .maskAlternate, to: manager))
+            XCTAssertFalse(try send(.keyDown, 53, .maskAlternate, to: manager))
+            XCTAssertFalse(manager.hasPendingSafetyTimer(for: binding.bindingId))
+
+            // Still held: neither a repeat nor the release does anything, and
+            // no key reaches the app.
+            XCTAssertFalse(try send(.keyDown, 49, .maskAlternate, repeats: true, to: manager))
+            XCTAssertFalse(try send(.keyUp, 49, .maskAlternate, to: manager))
+            _ = try send(.flagsChanged, 58, to: manager)
+            XCTAssertEqual(counters.startCount, 1)
+            XCTAssertEqual(counters.stopCount, 0)
+
+            _ = try send(.flagsChanged, 58, .maskAlternate, to: manager)
+            XCTAssertFalse(try send(.keyDown, 49, .maskAlternate, to: manager))
+            XCTAssertEqual(counters.startCount, 2)
+            XCTAssertFalse(try send(.keyUp, 49, .maskAlternate, to: manager))
+            _ = try send(.flagsChanged, 58, to: manager)
+            XCTAssertEqual(counters.stopCount, 1)
+            XCTAssertEqual(counters.abortCount, 0)
+        }
+    }
+
+    /// Control+Shift+Space for dictation, and Control alone for another mode.
+    private struct ControlKeys {
+        let manager: HotkeyManager
+        let chord = BindingCounters()
+        let controlOnly = BindingCounters()
+        let controlId = UUID()
+        // With the bits a real keyboard sets for the left keys.
+        static let control = CGEventFlags(rawValue: CGEventFlags.maskControl.rawValue | 0x1)
+        static let shift = CGEventFlags(rawValue: CGEventFlags.maskShift.rawValue | 0x2)
+        static let both = control.union(shift)
+    }
+
+    /// - Parameters:
+    ///   - refusesChord: The app cannot start, and resets the manager right away.
+    ///   - resetsOnStop: The recording is over as soon as it is stopped.
+    private func makeControlKeys(
+        controlStyle: ProcessingMode.HotkeyStyle = .toggle, chordStyle: ProcessingMode.HotkeyStyle = .toggle,
+        releaseAllKeys: Bool = false, refusesChord: Bool = false, resetsOnStop: Bool = false
+    ) -> ControlKeys {
+        let keys = ControlKeys(manager: makeManager())
+        let (control, chord) = (keys.controlOnly, keys.chord)
+        let reset: @Sendable () -> Void = { [weak manager = keys.manager] in manager?.resetActiveState() }
+        keys.manager.registerBindings([
+            ModeBinding(
+                bindingId: UUID(), modeId: UUID(), keyCode: 49, modifiers: [.maskControl, .maskShift],
+                style: chordStyle, releaseAllKeys: releaseAllKeys,
+                onStart: { chord.recordStart(); if refusesChord { reset() } },
+                onStop: { chord.recordStop(); if resetsOnStop { reset() } }
+            ),
+            ModeBinding(
+                bindingId: keys.controlId, modeId: UUID(), keyCode: 59, modifiers: [], style: controlStyle,
+                onStart: { control.recordStart() },
+                onStop: { control.recordStop(); if resetsOnStop { reset() } },
+                onAbort: { control.recordAbort() }
+            ),
+        ])
+        keys.manager.onESCAbort = { true }
+        return keys
+    }
+
+    private func pressChord(_ keys: ControlKeys) throws {
+        _ = try send(.flagsChanged, 59, ControlKeys.control, to: keys.manager)
+        _ = try send(.flagsChanged, 56, ControlKeys.both, to: keys.manager)
+        XCTAssertFalse(try send(.keyDown, 49, ControlKeys.both, to: keys.manager))
+    }
+
+    private func tapControl(_ keys: ControlKeys) throws {
+        _ = try send(.flagsChanged, 59, ControlKeys.control, to: keys.manager)
+        _ = try send(.flagsChanged, 59, to: keys.manager)
+    }
+
+    /// Escape while the keys of the shortcut are still down: letting go of them one
+    /// by one leaves Control alone for a moment. The cancelled recording can end,
+    /// which resets the manager, at any time in between.
+    func testReleasingModifiersAfterEscapeStartsNothing() throws {
+        typealias Keys = ControlKeys
+        let spaceFirst: [(CGEventType, CGKeyCode, CGEventFlags)] = [
+            (.keyUp, 49, Keys.both), (.flagsChanged, 56, Keys.control), (.flagsChanged, 59, []),
+        ]
+        let spaceLast: [(CGEventType, CGKeyCode, CGEventFlags)] = [
+            (.flagsChanged, 56, Keys.control), (.flagsChanged, 59, []), (.keyUp, 49, []),
+        ]
+        for (order, releases) in [("space first", spaceFirst), ("space last", spaceLast)] {
+            for resetBefore in [nil, 0, 1, 2] {
+                let message = "\(order), reset before release \(resetBefore.map(String.init) ?? "-")"
+                let keys = makeControlKeys()
+                try pressChord(keys)
+                XCTAssertFalse(try send(.keyDown, 53, Keys.both, to: keys.manager))
+                for (index, release) in releases.enumerated() {
+                    if index == resetBefore { keys.manager.resetActiveState() }
+                    _ = try send(release.0, release.1, release.2, to: keys.manager)
+                }
+                XCTAssertEqual(keys.chord.startCount, 1, message)
+                XCTAssertEqual(keys.controlOnly.startCount, 0, message)
+
+                // Everything is released: Control alone works again.
+                try tapControl(keys)
+                XCTAssertEqual(keys.controlOnly.startCount, 1, message)
+                try tapControl(keys)
+                XCTAssertEqual(keys.controlOnly.stopCount, 1, message)
+            }
+        }
+    }
+
+    /// The modifiers may stay down for the next recording.
+    func testChordWorksAgainWithModifiersHeldSinceEscape() throws {
+        let keys = makeControlKeys()
+        try pressChord(keys)
+        XCTAssertFalse(try send(.keyDown, 53, ControlKeys.both, to: keys.manager))
+        XCTAssertFalse(try send(.keyUp, 49, ControlKeys.both, to: keys.manager))
+        keys.manager.resetActiveState()
+
+        XCTAssertFalse(try send(.keyDown, 49, ControlKeys.both, to: keys.manager))
+        XCTAssertFalse(try send(.keyUp, 49, ControlKeys.both, to: keys.manager))
+        _ = try send(.flagsChanged, 56, ControlKeys.control, to: keys.manager)
+        _ = try send(.flagsChanged, 59, to: keys.manager)
+        XCTAssertEqual(keys.chord.startCount, 2)
+        XCTAssertEqual(keys.chord.stopCount, 0)
+        XCTAssertEqual(keys.controlOnly.startCount, 0)
+    }
+
+    /// Control held for a recording and cancelled does not start another one while
+    /// it is still down. The timer would do that a quarter of a second later.
+    func testHeldModifierShortcutDoesNotRestartAfterEscape() throws {
+        let keys = makeControlKeys(controlStyle: .hold)
+        _ = try send(.flagsChanged, 59, ControlKeys.control, to: keys.manager)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        XCTAssertEqual(keys.controlOnly.startCount, 1)
+        _ = try send(.keyDown, 53, ControlKeys.control, to: keys.manager)
+        keys.manager.resetActiveState()
+        // Shift comes and goes while Control stays down.
+        _ = try send(.flagsChanged, 56, ControlKeys.both, to: keys.manager)
+        _ = try send(.flagsChanged, 56, ControlKeys.control, to: keys.manager)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        XCTAssertEqual(keys.controlOnly.startCount, 1)
+        _ = try send(.flagsChanged, 59, to: keys.manager)
+
+        _ = try send(.flagsChanged, 59, ControlKeys.control, to: keys.manager)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        XCTAssertEqual(keys.controlOnly.startCount, 2)
+        _ = try send(.flagsChanged, 59, to: keys.manager)
+        XCTAssertEqual(keys.controlOnly.stopCount, 1)
+    }
+
+    /// Without Escape, or with Escape pressed on its own, nothing is held back.
+    func testModifierShortcutsWithoutModifiersHeldAtEscape() throws {
+        for pressesEscape in [false, true] {
+            let keys = makeControlKeys()
+            try pressChord(keys)
+            XCTAssertFalse(try send(.keyUp, 49, ControlKeys.both, to: keys.manager))
+            _ = try send(.flagsChanged, 56, ControlKeys.control, to: keys.manager)
+            _ = try send(.flagsChanged, 59, to: keys.manager)
+            XCTAssertEqual(keys.controlOnly.startCount, 0)
+            if pressesEscape {
+                XCTAssertFalse(try send(.keyDown, 53, to: keys.manager))
+            } else {
+                try pressChord(keys)
+                XCTAssertFalse(try send(.keyUp, 49, ControlKeys.both, to: keys.manager))
+                _ = try send(.flagsChanged, 56, ControlKeys.control, to: keys.manager)
+                _ = try send(.flagsChanged, 59, to: keys.manager)
+                XCTAssertEqual(keys.chord.stopCount, 1)
+            }
+            keys.manager.resetActiveState()
+
+            try tapControl(keys)
+            XCTAssertEqual(keys.controlOnly.startCount, 1)
+            try tapControl(keys)
+            XCTAssertEqual(keys.controlOnly.stopCount, 1)
+            XCTAssertEqual(keys.chord.startCount, 1)
+        }
+    }
+
+    /// The release can be missed while the system has switched the event tap off.
+    func testMissedReleaseAfterEscapeDoesNotBlockTheNextTap() throws {
+        let keys = makeControlKeys()
+        try pressChord(keys)
+        XCTAssertFalse(try send(.keyDown, 53, ControlKeys.both, to: keys.manager))
+        keys.manager.recoverStuckHolds(currentFlags: [], isKeyDown: { _ in false })
+        try tapControl(keys)
+        XCTAssertEqual(keys.controlOnly.startCount, 1)
+    }
+
+    /// The same without Escape: the recording ends by itself while its shortcut is
+    /// still held. Either it was refused at once, e.g. without an API key, or it
+    /// ends a moment later.
+    func testReleasingModifiersAfterTheRecordingEndedStartsNothing() throws {
+        typealias Keys = ControlKeys
+        let spaceFirst: [(CGEventType, CGKeyCode, CGEventFlags)] = [
+            (.keyUp, 49, Keys.both), (.flagsChanged, 56, Keys.control), (.flagsChanged, 59, []),
+        ]
+        let spaceLast: [(CGEventType, CGKeyCode, CGEventFlags)] = [
+            (.flagsChanged, 56, Keys.control), (.flagsChanged, 59, []), (.keyUp, 49, []),
+        ]
+        let controlFirst: [(CGEventType, CGKeyCode, CGEventFlags)] = [
+            (.keyUp, 49, Keys.both), (.flagsChanged, 59, Keys.shift), (.flagsChanged, 56, []),
+        ]
+        for chordStyle in [ProcessingMode.HotkeyStyle.toggle, .hold] {
+            for controlStyle in [ProcessingMode.HotkeyStyle.toggle, .doubleTap] {
+                for (order, releases) in [("space first", spaceFirst), ("space last", spaceLast), ("control first", controlFirst)] {
+                    // -1: refused while the shortcut is still being handled.
+                    for resetBefore in -1...2 {
+                        let message = "\(chordStyle) \(controlStyle), \(order), reset before release \(resetBefore)"
+                        let keys = makeControlKeys(
+                            controlStyle: controlStyle, chordStyle: chordStyle, refusesChord: resetBefore == -1
+                        )
+                        try pressChord(keys)
+                        for (index, release) in releases.enumerated() {
+                            if index == resetBefore { keys.manager.resetActiveState() }
+                            _ = try send(release.0, release.1, release.2, to: keys.manager)
+                        }
+                        XCTAssertEqual(keys.chord.startCount, 1, message)
+                        XCTAssertEqual(keys.controlOnly.startCount, 0, message)
+                        XCTAssertFalse(keys.manager.hasPendingDoubleTap(for: keys.controlId), message)
+
+                        // Everything is released: Control alone works again.
+                        try tapControl(keys)
+                        if controlStyle == .doubleTap { try tapControl(keys) }
+                        XCTAssertEqual(keys.controlOnly.startCount, 1, message)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Held for the recording and released one key at a time, with nothing said.
+    /// Control held on for a while must not start its own hold shortcut either.
+    func testHoldingOnAfterTheRecordingEndedStartsNothing() throws {
+        for releaseAllKeys in [false, true] {
+            let keys = makeControlKeys(controlStyle: .hold, chordStyle: .hold, releaseAllKeys: releaseAllKeys)
+            try pressChord(keys)
+            _ = try send(.keyUp, 49, ControlKeys.both, to: keys.manager)
+            if !releaseAllKeys { XCTAssertEqual(keys.chord.stopCount, 1) }
+            keys.manager.resetActiveState()
+            _ = try send(.flagsChanged, 56, ControlKeys.control, to: keys.manager)
+            keys.manager.resetActiveState()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            _ = try send(.flagsChanged, 59, to: keys.manager)
+            XCTAssertEqual(keys.controlOnly.startCount, 0)
+            XCTAssertEqual(keys.chord.startCount, 1)
+
+            _ = try send(.flagsChanged, 59, ControlKeys.control, to: keys.manager)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            XCTAssertEqual(keys.controlOnly.startCount, 1)
+            _ = try send(.flagsChanged, 59, to: keys.manager)
+            XCTAssertEqual(keys.controlOnly.stopCount, 1)
+        }
+    }
+
+    /// A recording that ended normally does not get in the way of the next press,
+    /// whether it is reset during the stop or later.
+    func testNextPressWorksAfterARecordingEndedNormally() throws {
+        for style in [ProcessingMode.HotkeyStyle.toggle, .hold, .doubleTap] {
+            for resetsDuringStop in [false, true] {
+                let message = "Control \(style) \(resetsDuringStop)"
+                let keys = makeControlKeys(controlStyle: style, resetsOnStop: resetsDuringStop)
+                for round in 1...3 {
+                    for isStart in [true, false] {
+                        switch style {
+                        case .hold where isStart:
+                            _ = try send(.flagsChanged, 59, ControlKeys.control, to: keys.manager)
+                            RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+                        case .hold:
+                            _ = try send(.flagsChanged, 59, to: keys.manager)
+                        case .toggle:
+                            try tapControl(keys)
+                        case .doubleTap:
+                            try tapControl(keys)
+                            try tapControl(keys)
+                        }
+                    }
+                    XCTAssertEqual(keys.controlOnly.startCount, round, message)
+                    XCTAssertEqual(keys.controlOnly.stopCount, round, message)
+                    keys.manager.resetActiveState()
+                }
+                XCTAssertEqual(keys.chord.startCount, 0, message)
+            }
+        }
+        for style in [ProcessingMode.HotkeyStyle.toggle, .hold] {
+            for resetsDuringStop in [false, true] {
+                let message = "chord \(style) \(resetsDuringStop)"
+                let keys = makeControlKeys(chordStyle: style, resetsOnStop: resetsDuringStop)
+                for round in 1...3 {
+                    for _ in 0..<(style == .hold ? 1 : 2) {
+                        try pressChord(keys)
+                        _ = try send(.keyUp, 49, ControlKeys.both, to: keys.manager)
+                        _ = try send(.flagsChanged, 56, ControlKeys.control, to: keys.manager)
+                        _ = try send(.flagsChanged, 59, to: keys.manager)
+                    }
+                    XCTAssertEqual(keys.chord.startCount, round, message)
+                    XCTAssertEqual(keys.chord.stopCount, round, message)
+                    XCTAssertEqual(keys.controlOnly.startCount, 0, message)
+                    keys.manager.resetActiveState()
+                }
+            }
+        }
+    }
+
+    /// After Escape the previous recording ends at any moment, which resets the
+    /// manager. A modifier-only shortcut that is being pressed then still counts.
+    func testModifierShortcutPressedWhileTheCancelledRecordingEndsStillStarts() throws {
+        // Taps are 0.05 s down and 0.05 s up. The reset comes before event `reset`.
+        let press = (ControlKeys.control, 0.05), release = (CGEventFlags(), 0.05)
+        for (style, events) in [
+            (ProcessingMode.HotkeyStyle.toggle, [press, release]), (.doubleTap, [press, release, press, release]),
+        ] {
+            for reset in 0...events.count {
+                let message = "\(style), reset before event \(reset)"
+                let keys = makeControlKeys(controlStyle: style)
+                var time = 0.0
+                keys.manager.now = { time }
+                try pressChord(keys)
+                XCTAssertFalse(try send(.keyDown, 53, ControlKeys.both, to: keys.manager))
+                _ = try send(.keyUp, 49, ControlKeys.both, to: keys.manager)
+                _ = try send(.flagsChanged, 56, ControlKeys.control, to: keys.manager)
+                _ = try send(.flagsChanged, 59, to: keys.manager)
+                for (index, (flags, wait)) in events.enumerated() {
+                    if index == reset { keys.manager.resetActiveState() }
+                    _ = try send(.flagsChanged, 59, flags, to: keys.manager)
+                    time += wait
+                }
+                XCTAssertEqual(keys.controlOnly.startCount, 1, message)
+                XCTAssertEqual(keys.controlOnly.stopCount, 0, message)
+            }
+        }
+    }
+
+    /// Held down, the shortcut starts once the short delay after the press is over.
+    func testHeldModifierShortcutPressedWhileTheCancelledRecordingEndsStillStarts() throws {
+        for releasesEarly in [false, true] {
+            let keys = makeControlKeys(controlStyle: .hold)
+            _ = try send(.flagsChanged, 59, ControlKeys.control, to: keys.manager)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            keys.manager.resetActiveState()
+            XCTAssertEqual(keys.controlOnly.startCount, 0)
+            if releasesEarly { _ = try send(.flagsChanged, 59, to: keys.manager) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            XCTAssertEqual(keys.controlOnly.startCount, releasesEarly ? 0 : 1)
+            if !releasesEarly { _ = try send(.flagsChanged, 59, to: keys.manager) }
+            XCTAssertEqual(keys.controlOnly.stopCount, releasesEarly ? 0 : 1)
+        }
+    }
+
+    /// While a recording started with a shortcut ends by itself, the key that was
+    /// pressed to stop it does not start another one.
+    func testModifierShortcutPressedToStopARecordingThatEndsStartsNothing() throws {
+        for style in [ProcessingMode.HotkeyStyle.toggle, .doubleTap] {
+            let keys = makeControlKeys(controlStyle: style)
+            keys.manager.now = { 0 }
+            let taps = style == .toggle ? 1 : 2
+            for _ in 0..<taps { try tapControl(keys) }
+            XCTAssertEqual(keys.controlOnly.startCount, 1)
+
+            for _ in 1..<taps { try tapControl(keys) }
+            _ = try send(.flagsChanged, 59, ControlKeys.control, to: keys.manager)
+            keys.manager.resetActiveState()
+            _ = try send(.flagsChanged, 59, to: keys.manager)
+            XCTAssertEqual(keys.controlOnly.startCount, 1, "\(style)")
+            XCTAssertEqual(keys.controlOnly.stopCount, 0, "\(style)")
+
+            for _ in 0..<taps { try tapControl(keys) }
+            XCTAssertEqual(keys.controlOnly.startCount, 2, "\(style)")
+        }
+    }
+
+    /// The previous recording can end while the next shortcut is being pressed.
+    func testShortcutBeingPressedWhileThePreviousRecordingEnds() throws {
+        let keys = makeControlKeys()
+        let controlShift = BindingCounters()
+        let controlOnly = keys.controlOnly
+        let bindings = [
+            makeToggleBinding(keyCode: 59, counters: controlOnly),
+            makeToggleBinding(keyCode: 56, modifiers: .maskControl, counters: controlShift),
+        ]
+        keys.manager.registerBindings(bindings)
+        for (reset, keepsPress) in [({ keys.manager.resetActiveState() }, true), ({ keys.manager.registerBindings(bindings) }, false)] {
+            controlShift.reset()
+            _ = try send(.flagsChanged, 59, ControlKeys.control, to: keys.manager)
+            reset()
+            _ = try send(.flagsChanged, 56, ControlKeys.both, to: keys.manager)
+            _ = try send(.flagsChanged, 56, ControlKeys.control, to: keys.manager)
+            _ = try send(.flagsChanged, 59, to: keys.manager)
+            XCTAssertEqual(controlShift.startCount, 1)
+            XCTAssertEqual(controlOnly.startCount, 0)
+            keys.manager.resetActiveState()
+
+            // Shift is already down as well. New bindings forget the press.
+            _ = try send(.flagsChanged, 59, ControlKeys.control, to: keys.manager)
+            _ = try send(.flagsChanged, 56, ControlKeys.both, to: keys.manager)
+            reset()
+            _ = try send(.flagsChanged, 56, ControlKeys.control, to: keys.manager)
+            _ = try send(.flagsChanged, 59, to: keys.manager)
+            XCTAssertEqual(controlShift.startCount, keepsPress ? 2 : 1)
+            XCTAssertEqual(controlOnly.startCount, 0)
+            keys.manager.resetActiveState()
+        }
+    }
+
+    /// Once a shortcut has fired, more modifiers do not make another one of it.
+    func testAddingModifiersAfterTheRecordingEndedStartsNothing() throws {
+        for pressesEscape in [false, true] {
+            let (manager, chord, controlShift) = (makeManager(), BindingCounters(), BindingCounters())
+            manager.onESCAbort = { true }
+            manager.registerBindings([
+                makeToggleBinding(keyCode: 49, modifiers: .maskControl, counters: chord),
+                makeToggleBinding(keyCode: 56, modifiers: .maskControl, counters: controlShift),
+            ])
+            _ = try send(.flagsChanged, 59, ControlKeys.control, to: manager)
+            XCTAssertFalse(try send(.keyDown, 49, ControlKeys.control, to: manager))
+            if pressesEscape { XCTAssertFalse(try send(.keyDown, 53, ControlKeys.control, to: manager)) }
+            manager.resetActiveState()
+            _ = try send(.flagsChanged, 56, ControlKeys.both, to: manager)
+            _ = try send(.flagsChanged, 56, ControlKeys.control, to: manager)
+            _ = try send(.flagsChanged, 59, to: manager)
+            XCTAssertEqual(chord.startCount, 1)
+            XCTAssertEqual(controlShift.startCount, 0)
+        }
+    }
+
+    /// Releases that no event reported do not swallow the next press.
+    func testMissedReleaseAfterTheRecordingEndedDoesNotBlockTheNextTap() throws {
+        for resetsBefore in [true, false] {
+            let keys = makeControlKeys()
+            try pressChord(keys)
+            if resetsBefore { keys.manager.resetActiveState() }
+            keys.manager.recoverStuckHolds(currentFlags: [], isKeyDown: { _ in false })
+            keys.manager.resetActiveState()
+            try tapControl(keys)
+            XCTAssertEqual(keys.controlOnly.startCount, 1)
+        }
+    }
+
+    /// Escape that the app has no use for goes on to the front app.
+    func testUnusedEscapeIsPassedOn() throws {
+        let manager = makeManager()
+        manager.onESCAbort = { false }
+        XCTAssertTrue(try send(.keyDown, 53, to: manager))
+    }
+
     func testHoldSafetyTimerDoesNotRetainManager() {
         weak var retained: HotkeyManager?
         do {

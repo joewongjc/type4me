@@ -35,7 +35,7 @@ final class VolcClosingTests: XCTestCase {
         let unflagged = try await retry(.unflagged)
         XCTAssertEqual(unflagged, "把链接发给我。")
         let silence = try await retry(.noSpeech)
-        XCTAssertNil(silence)
+        XCTAssertEqual(silence, "")
     }
 
     /// `receive` fails with the same error as after a regular close.

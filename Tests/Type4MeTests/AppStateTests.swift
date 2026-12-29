@@ -834,6 +834,19 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(showCount, 1)
     }
 
+    /// Not a success: the compact bar puts a green checkmark in front of those.
+    func testMissingCancelledTextIsShownAsAWarning() {
+        let appState = AppState()
+        appState.showCancelledTextMissing(keptFirstWords: true)
+        XCTAssertEqual(appState.barPhase, .done)
+        XCTAssertEqual(appState.feedbackKind, .warning)
+
+        appState.showTransientNotification("输入设备已切换至 AirPods Pro")
+        appState.cancel()
+        XCTAssertEqual(appState.feedbackMessage, "输入设备已切换至 AirPods Pro")
+        XCTAssertEqual(appState.feedbackKind, .standard)
+    }
+
     func testTransientNotificationDefersUntilRecordingEnds() {
         let appState = AppState()
         appState.barPhase = .recording
@@ -936,6 +949,94 @@ final class AppStateTests: XCTestCase {
 
         XCTAssertEqual(appState.barPhase, .done)
         XCTAssertEqual(appState.feedbackMessage, InjectionOutcome.copiedToClipboard.completionMessage)
+    }
+
+    func testEndOfAHiddenCancellationKeepsTheNextRecordingVisible() {
+        let appState = AppState()
+        appState.barPhase = .recording
+        appState.stopRecording(suppressProcessingUI: true)
+        appState.startRecording()
+
+        let events: [RecognitionEvent] = [
+            .processingResult(text: ""), .completed, .error(AudioCaptureError.converterCreationFailed),
+            .finalized(text: "原始识别", injection: .copiedToClipboard, llmFailed: false),
+        ]
+        for event in events { XCTAssertFalse(appState.accepts(event), "\(event)") }
+
+        let requestID = appState.recordingRequestID
+        XCTAssertTrue(appState.accepts(.recordingStarted(requestID: requestID)))
+        for event in events { XCTAssertTrue(appState.accepts(event), "\(event)") }
+        appState.markRecordingReady(generation: 2)
+        XCTAssertEqual(appState.barPhase, .recording)
+    }
+
+    /// Pressed, released and pressed again: the first request can still reach the session.
+    func testAnswerToAnEarlierRequestIsNotTakenForTheLatest() {
+        let appState = AppState()
+        appState.startRecording()
+        let first = appState.recordingRequestID
+        appState.cancel()
+        appState.startReviseRecording()
+
+        XCTAssertFalse(appState.accepts(.recordingStarted(requestID: first)))
+        XCTAssertFalse(appState.accepts(.startBlocked(requestID: first)))
+        XCTAssertFalse(appState.accepts(.completed))
+        XCTAssertTrue(appState.awaitsRecordingStart)
+        XCTAssertTrue(appState.accepts(.startBlocked(requestID: appState.recordingRequestID)))
+        XCTAssertTrue(appState.accepts(.recordingStarted(requestID: appState.recordingRequestID)))
+        XCTAssertFalse(appState.awaitsRecordingStart)
+    }
+
+    func testBlockedStartShowsABriefHintThenCloses() async throws {
+        let previousLanguage = UserDefaults.standard.string(forKey: "tf_language")
+        defer { UserDefaults.standard.set(previousLanguage, forKey: "tf_language") }
+        let expected = [("zh", "上一段还在识别"), ("en", "Still transcribing the last one")]
+        for (language, message) in expected {
+            UserDefaults.standard.set(language, forKey: "tf_language")
+            let appState = AppState()
+            var hideCount = 0
+            appState.onHidePanel = { _ in hideCount += 1 }
+            appState.startRecording()
+
+            XCTAssertTrue(appState.showStartBlocked())
+            XCTAssertEqual(appState.barPhase, .error)
+            XCTAssertEqual(appState.feedbackMessage, message)
+            XCTAssertEqual(appState.feedbackKind, .standard)
+            XCTAssertEqual(hideCount, 0)
+
+            try await Task.sleep(for: .milliseconds(2300))
+            XCTAssertEqual(appState.barPhase, .hidden)
+            XCTAssertEqual(hideCount, 1)
+
+            appState.startRecording()
+            appState.markRecordingReady(generation: 1)
+            XCTAssertEqual(appState.barPhase, .recording)
+        }
+    }
+
+    func testBlockedStartHintDoesNotCloseARecordingStartedMeanwhile() async throws {
+        let appState = AppState()
+        appState.startRecording()
+        XCTAssertTrue(appState.showStartBlocked())
+
+        appState.startRecording()
+        appState.markRecordingReady(generation: 1)
+        try await Task.sleep(for: .milliseconds(2300))
+
+        XCTAssertEqual(appState.barPhase, .recording)
+    }
+
+    /// Released or cancelled while waiting, or showing something else by now.
+    func testBlockedStartIsIgnoredUnlessTheBarWaitsForIt() {
+        for phase in [FloatingBarPhase.hidden, .recording, .finishing, .processing, .recovering, .done, .error] {
+            let appState = AppState()
+            appState.barPhase = phase
+            let message = appState.feedbackMessage
+
+            XCTAssertFalse(appState.showStartBlocked())
+            XCTAssertEqual(appState.barPhase, phase)
+            XCTAssertEqual(appState.feedbackMessage, message)
+        }
     }
 
     func testFinalizeWithLLMFailureShowsWarningAndFallbackMessage() {

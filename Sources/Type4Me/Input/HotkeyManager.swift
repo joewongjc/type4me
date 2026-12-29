@@ -503,18 +503,48 @@ final class HotkeyManager: NSObject {
 
     /// Reset all active recording/hold state. Called when session ends (completed/error/finalized)
     /// to ensure hotkeys and ESC don't remain stuck.
+    ///
+    /// Without a shortcut's recording to end, a modifier-only shortcut that is being
+    /// pressed right now belongs to the next recording: after Escape the previous one
+    /// can end at any moment. That press still counts.
     func resetActiveState() {
         spaceChord.flush()
+        let endsRecording = activeRecordingBindingId != nil
         clearActiveRecordingState()
         for key in wasModifierDown.keys { wasModifierDown[key] = false }
         for key in holdState.keys { holdState[key] = false }
         holdSafetyTimers.values.forEach { $0.invalidate() }
         holdSafetyTimers = [:]
+        if endsRecording {
+            clearDoubleTapState()
+        } else if case .candidate = gestureState {
+            return
+        }
         cancelCandidateTimer()
-        clearDoubleTapState()
-        gestureState = .idle
-        previousModifierFlags = []
-        heldModifierKeyCodes.removeAll()
+        resetModifierGesture()
+    }
+
+    /// A recording can end while its shortcut is still being released: cancelled,
+    /// refused at the start, or without any speech. The modifiers that are down stay
+    /// known then. Forgotten, the last of them would look like a new press, and
+    /// letting go of it would start the shortcut of that modifier alone.
+    private func resetModifierGesture() {
+        guard !previousModifierFlags.isEmpty else {
+            gestureState = .idle
+            heldModifierKeyCodes.removeAll()
+            return
+        }
+        switch gestureState {
+        case .tracking, .candidate:
+            // Nothing has been triggered yet. More modifiers can still complete a
+            // shortcut, but releasing these does nothing.
+            gestureState = .tracking
+        case .idle, .activeHold, .settling, .disqualified:
+            gestureState = .disqualified
+        case .spaceChord:
+            // Also ignores the keys on their way up, and knows that Space came first.
+            break
+        }
     }
 
     /// Called when recording is finished by a different mode's hotkey.
@@ -606,9 +636,7 @@ final class HotkeyManager: NSObject {
         holdSafetyTimers = [:]
         cancelCandidateTimer()
         clearDoubleTapState()
-        gestureState = .idle
-        previousModifierFlags = []
-        heldModifierKeyCodes.removeAll()
+        resetModifierGesture()
         updateMediaKeySession()
     }
 
@@ -1125,7 +1153,15 @@ final class HotkeyManager: NSObject {
         guard passesEscapeToInputMethod?() != true else { return false }
 
         // URL and menu recordings may have no active hotkey binding.
-        if onESCAbort?() == true { return true }
+        if onESCAbort?() == true {
+            // The recording is over for the user, although the app may still be
+            // finishing it. Otherwise the next press of a toggle shortcut would
+            // only stop it again. Gesture tracking stays as it is: modifiers can
+            // still be held down, and letting go of them is not a new press.
+            clearActiveRecordingState()
+            isProcessing = false
+            return true
+        }
         if activeRecordingBindingId != nil || holdState.values.contains(true) || isProcessing {
             NSLog("[HotkeyManager] ESC abort not handled, resetting stale state")
             isProcessing = false
@@ -1826,6 +1862,13 @@ final class HotkeyManager: NSObject {
             swallowedModifier = nil
         }
         clearReleasedSpaceChordGesture(flags: currentFlags)
+        defer {
+            // Nothing is held any more, although no event said so.
+            if normalizedModifierFlags(currentFlags).isEmpty {
+                previousModifierFlags = []
+                resetModifierGesture()
+            }
+        }
 
         for binding in bindings where binding.style == .hold {
             let id = binding.bindingId

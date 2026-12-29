@@ -146,6 +146,14 @@ struct RecordingFinishHint: Equatable, Sendable {
 enum RecognitionEvent: Sendable {
     case ready
     case sessionReady(generation: UInt64)
+    /// The session has taken up a request to record. Whatever arrived before this
+    /// is about an earlier recording; failures of this one come after it.
+    case recordingStarted(requestID: Int?)
+    /// Nothing is being recorded, because the previous recording is still being finished.
+    case startBlocked(requestID: Int?)
+    /// A cancelled recording could not be recognized to the end, not even after the
+    /// session had moved on. Without `keptFirstWords` nothing of it is left.
+    case cancelledTextMissing(keptFirstWords: Bool)
     case finishHint(RecordingFinishHint)
     case useFinishingLabel
     case willInject

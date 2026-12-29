@@ -356,6 +356,40 @@ final class LLMPostProcessTimeoutTests: XCTestCase {
         }
     }
 
+    /// The time after Escape ends at once when the next recording is requested,
+    /// even if the client ignores cancellation. Without Escape it does not.
+    func testNextRecordingEndsTheGraceAfterCancel() async {
+        for useFinalTask in [false, true] {
+            let started = expectation(description: "LLM started")
+            let finished = expectation(description: "LLM wait released")
+            let client = NeverReturningTimeoutLLMClient(onStart: { started.fulfill() })
+            defer { client.releaseAll() }
+            let session = await makeSession(client: client)
+            let output = OSAllocatedUnfairLock<String?>(initialState: nil)
+
+            Task {
+                let text = await session.processLLMPostProcessingForTesting(
+                    text: "raw text",
+                    policy: .cancelProcessed,
+                    useFinalLLMTask: useFinalTask,
+                    timeoutOverride: .seconds(60)
+                )
+                output.withLock { $0 = text }
+                finished.fulfill()
+            }
+
+            await fulfillment(of: [started], timeout: 2)
+            await session.finishCancelledRecordingEarly()
+            await session.abortInjection()
+            try? await Task.sleep(for: .milliseconds(300))
+            XCTAssertNil(output.withLock { $0 }, "Escape alone leaves the AI its time")
+
+            await session.finishCancelledRecordingEarly()
+            await fulfillment(of: [finished], timeout: 2)
+            XCTAssertEqual(output.withLock { $0 }, "raw text")
+        }
+    }
+
     func testDefaultPolicyCancelDoesNotExtendShorterRemainingBudget() async {
         let started = expectation(description: "LLM started")
         let finished = expectation(description: "LLM wait finished at original deadline")
