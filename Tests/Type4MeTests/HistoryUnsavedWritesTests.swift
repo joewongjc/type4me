@@ -65,6 +65,32 @@ final class HistoryUnsavedWritesTests: XCTestCase {
         XCTAssertEqual(waiting, 0)
     }
 
+    /// A cancelled recording is saved with its first words, and completed later.
+    func testRecordIsCompletedAlthoughItIsStillWaitingItself() async throws {
+        lock()
+        await store.insert(record(id: "second"))
+        await store.replace(record(id: "second", text: "完整的原文"))
+        await store.replace(record(id: "first", text: "第一条的完整原文"))
+        let waiting = await store.unsavedWrites.map(\.label)
+        XCTAssertEqual(waiting, ["record", "record update", "record update"])
+
+        unlock()
+        try await waitUntilSaved()
+        let texts = await store.fetchAll().reduce(into: [:]) { $0[$1.id] = $1.finalText }
+        XCTAssertEqual(texts, ["first": "第一条的完整原文", "second": "完整的原文"])
+    }
+
+    func testDeletedRecordIsNotBroughtBack() async throws {
+        await store.delete(id: "first")
+        await store.replace(record(id: "first", text: "完整的原文"))
+        lock()
+        await store.replace(record(id: "first", text: "完整的原文"))
+        await store.insert(record(id: "second"))
+        unlock()
+        try await waitUntilSaved()
+        XCTAssertEqual(try savedIDs(), ["second"])
+    }
+
     func testWarnsOnceWhileTheLockLasts() async throws {
         let warned = expectation(forNotification: .historyStoreSaveDelayed, object: nil)
         warned.assertForOverFulfill = true
@@ -330,10 +356,10 @@ final class HistoryUnsavedWritesTests: XCTestCase {
         return ids
     }
 
-    private func record(id: String) -> HistoryRecord {
+    private func record(id: String, text: String = "原文") -> HistoryRecord {
         HistoryRecord(
-            id: id, createdAt: Date(), durationSeconds: 1, rawText: "原文", processingMode: nil,
-            processedText: nil, finalText: "原文", status: "completed", characterCount: 2, asrProvider: nil
+            id: id, createdAt: Date(), durationSeconds: 1, rawText: text, processingMode: nil,
+            processedText: nil, finalText: text, status: "completed", characterCount: text.count, asrProvider: nil
         )
     }
 
