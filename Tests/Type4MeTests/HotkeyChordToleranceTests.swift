@@ -417,6 +417,65 @@ final class HotkeyChordToleranceTests: XCTestCase {
         XCTAssertFalse(manager.hasPendingSafetyTimer(for: hold.bindingId))
     }
 
+    /// The cancelled recording can end, which resets the manager, at any time while
+    /// the keys go up one by one. None of them starts the shortcut of Control alone.
+    func testReleasingReverseChordAfterEscapeStartsNothing() throws {
+        enable()
+        manager.onESCAbort = { true }
+        let flag: [CGKeyCode: CGEventFlags] = [control: .maskControl, option: .maskAlternate]
+        let orders = [
+            [space, option, control], [space, control, option], [option, space, control],
+            [option, control, space], [control, space, option], [control, option, space],
+        ]
+        for (style, wait) in [(HotkeyStyle.toggle, false), (.hold, false), (.hold, true)] {
+            for order in orders {
+                for resetBefore in [nil, 0, 1, 2, 3] {
+                    let message = "\(style) \(wait) \(order), reset before release \(resetBefore.map(String.init) ?? "-")"
+                    let chord = binding([.maskControl, .maskAlternate], style: style, waitForAll: wait)
+                    let standalone = binding([], key: control)
+                    manager.registerBindings([standalone, chord])
+                    counters.reset()
+                    try passes(.flagsChanged, control, .maskControl)
+                    XCTAssertFalse(try passes(.keyDown, space, .maskControl), message)
+                    XCTAssertFalse(try passes(.flagsChanged, option, [.maskControl, .maskAlternate]), message)
+                    XCTAssertTrue(manager.isActiveRecordingBinding(chord.bindingId), message)
+                    XCTAssertFalse(try passes(.keyDown, 53, [.maskControl, .maskAlternate]), message)
+
+                    var held: CGEventFlags = [.maskControl, .maskAlternate]
+                    for (index, key) in (order + [0]).enumerated() {
+                        if index == resetBefore { manager.resetActiveState() }
+                        guard index < order.count else { break }
+                        if let flag = flag[key] {
+                            held.remove(flag)
+                            try passes(.flagsChanged, key, held)
+                        } else {
+                            XCTAssertFalse(try passes(.keyUp, space, held), message)
+                        }
+                    }
+                    XCTAssertEqual(counters.startCount, 1, message)
+                    XCTAssertEqual(counters.stopCount, 0, message)
+
+                    // Everything is released: both shortcuts work again.
+                    try passes(.flagsChanged, control, .maskControl)
+                    try passes(.flagsChanged, control)
+                    XCTAssertTrue(manager.isActiveRecordingBinding(standalone.bindingId), message)
+                    XCTAssertEqual(counters.startCount, 2, message)
+                    XCTAssertFalse(try passes(.keyDown, 53), message)
+                    try passes(.flagsChanged, control, .maskControl)
+                    XCTAssertFalse(try passes(.keyDown, space, .maskControl), message)
+                    XCTAssertFalse(try passes(.flagsChanged, option, [.maskControl, .maskAlternate]), message)
+                    XCTAssertTrue(manager.isActiveRecordingBinding(chord.bindingId), message)
+                    XCTAssertEqual(counters.startCount, 3, message)
+                    manager.resetActiveState()
+                    try passes(.flagsChanged, option, .maskControl)
+                    try passes(.flagsChanged, control)
+                    try passes(.keyUp, space)
+                }
+            }
+        }
+        XCTAssertTrue(posted.isEmpty)
+    }
+
     func testForwardingAnotherKeyExposesModifierSoReleasePassesThrough() throws {
         enable()
         XCTAssertFalse(try passes(.keyDown, space))
