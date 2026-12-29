@@ -141,6 +141,8 @@ actor StepFunASRClient: SpeechRecognizer {
 
             case .transcript(let transcript):
                 guard transcript != lastTranscript else { return }
+                // Unfinished text must not replace the complete text.
+                if lastTranscript.isFinal, !lastTranscript.authoritativeText.isEmpty, !transcript.isFinal { return }
                 lastTranscript = transcript
                 eventContinuation?.yield(.transcript(transcript))
                 if transcript.isFinal {

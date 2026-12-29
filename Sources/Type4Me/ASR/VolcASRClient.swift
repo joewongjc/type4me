@@ -264,6 +264,7 @@ actor VolcASRClient: SpeechRecognizer {
         totalAudioBytes = 0
         didRequestEnd = false
         receivedLastResponse = false
+        receivedCompleteText = false
         sessionStartTime = ContinuousClock.now
         lastTranscriptTime = nil
         transcriptAccumulator = VolcTranscriptAccumulator(cjkAwareJoin: tuning.cjkAwareJoin)
@@ -410,6 +411,8 @@ actor VolcASRClient: SpeechRecognizer {
     private var didRequestEnd = false
     /// The server flagged a response as its last one.
     private var receivedLastResponse = false
+    /// The last response came after the end packet and has text.
+    private var receivedCompleteText = false
     private var lastTranscript: RecognitionTranscript = .empty
     private var lastTranscriptTime: ContinuousClock.Instant?
     private var sessionStartTime: ContinuousClock.Instant?
@@ -578,12 +581,21 @@ actor VolcASRClient: SpeechRecognizer {
 
             do {
                 let response = try VolcProtocol.decodeServerResponse(data)
+                // The last response to the end packet is the complete text.
+                // Unfinished text after it would only take words away again.
+                if receivedCompleteText, !response.header.flags.marksLastMessage {
+                    DebugFileLogger.log("volc ignored unfinished text after the last response")
+                    return
+                }
                 if response.header.flags.marksLastMessage { receivedLastResponse = true }
                 let accumulation = transcriptAccumulator.apply(
                     result: response.result,
                     isFinal: response.header.flags.marksLastMessage
                 )
                 let transcript = accumulation.transcript
+                if didRequestEnd, transcript.isFinal, !transcript.authoritativeText.isEmpty {
+                    receivedCompleteText = true
+                }
                 if accumulation.transition == .blankHeld {
                     DebugFileLogger.log(
                         "ASR transcript transition=blankHeld canonical=\(transcript.authoritativeText.count)chars"
