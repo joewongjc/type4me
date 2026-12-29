@@ -107,6 +107,25 @@ final class LocalClipboardTests: XCTestCase {
         XCTAssertFalse(isTransient)
     }
 
+    /// The rest of a recording that was cancelled, recognized in the background.
+    func testTextOfACancelledRecordingStaysOnThisMac() {
+        let engine = engine()
+        let atEscape = engine.clipboardChangeCount
+        for text in ["first words", "first words and the rest"] {
+            XCTAssertTrue(engine.copyCancelled(text, recording: 1, ifUnchangedSince: atEscape))
+            XCTAssertEqual(pasteboard.string(forType: .string), text)
+            XCTAssertTrue(staysHere)
+            XCTAssertFalse(isTransient)
+        }
+    }
+
+    func testNoTextLeavesTheClipboardAlone() {
+        let before = pasteboard.changeCount
+        engine().copyToClipboard("")
+        XCTAssertEqual(pasteboard.changeCount, before)
+        XCTAssertEqual(pasteboard.string(forType: .string), "original")
+    }
+
     func testResultThatCouldNotBePastedStaysOnThisMac() {
         for engine in [engine(app: nil), engine(paste: { false })] {
             pasteboard.clearContents()
