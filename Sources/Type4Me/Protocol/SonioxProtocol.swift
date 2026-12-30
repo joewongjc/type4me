@@ -78,9 +78,9 @@ enum SonioxProtocol {
             "enable_endpoint_detection": true,
             "endpoint_sensitivity": config.endpointSensitivity,
             "max_endpoint_delay_ms": maxEndpointDelayMs,
-            "language_hints": ["zh", "en"],
-            "language_hints_strict": true,
         ]
+        payload.merge(languageParameters(hints: config.languageHints)) { _, new in new }
+
         let terms = sanitizedTerms(from: options.hotwords)
         if !terms.isEmpty {
             payload["context"] = ["terms": terms]
@@ -94,6 +94,16 @@ enum SonioxProtocol {
         }
 
         return message
+    }
+
+    /// Shared by the real-time and async APIs. Hints are sent strict so the
+    /// output stays in the chosen languages; no hints leaves detection to Soniox.
+    static func languageParameters(hints: [String]) -> [String: Any] {
+        guard !hints.isEmpty else { return [:] }
+        return [
+            "language_hints": hints,
+            "language_hints_strict": true,
+        ]
     }
 
     static func endOfStreamFrame() -> Data {
