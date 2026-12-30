@@ -528,15 +528,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             forName: .historyStoreSaveDelayed, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.appState.showTransientNotification(
-                    HistoryStore.saveDelayedMessage, kind: .warning, delay: .seconds(5))
+                self?.appState.showHistorySaveDelayed()
             }
         }
         NotificationCenter.default.addObserver(
             forName: .historyStoreSaveRecovered, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.appState.showTransientNotification(HistoryStore.saveRecoveredMessage, delay: .seconds(3))
+                self?.appState.showHistorySaved()
             }
         }
 

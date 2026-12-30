@@ -897,6 +897,39 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(appState.feedbackKind, .standard)
     }
 
+    /// It is given only once, and nothing else says that quitting would lose text.
+    func testWaitingHistoryWarningGivesWayOnlyToTheSavedNotice() {
+        let appState = AppState()
+        appState.barPhase = .recording
+        appState.showTransientNotification("输入设备已切换至 AirPods Pro")
+        appState.showHistorySaveDelayed()
+        appState.showCancelledTextMissing(keptFirstWords: false)
+        appState.showTransientNotification("输入设备已切换至 AirPods Pro")
+        appState.cancel()
+        XCTAssertEqual(appState.barPhase, .done)
+        XCTAssertEqual(appState.feedbackMessage, HistoryStore.saveDelayedMessage)
+        XCTAssertEqual(appState.feedbackKind, .warning)
+
+        // Once it is on screen, the next notice waits its turn as usual.
+        appState.showCancelledTextMissing(keptFirstWords: false)
+        appState.cancel()
+        XCTAssertNotEqual(appState.feedbackMessage, HistoryStore.saveDelayedMessage)
+
+        appState.barPhase = .recording
+        appState.showHistorySaveDelayed()
+        appState.showHistorySaved()
+        appState.cancel()
+        XCTAssertEqual(appState.feedbackMessage, HistoryStore.saveRecoveredMessage)
+        XCTAssertEqual(appState.feedbackKind, .standard)
+
+        // The saved notice is an ordinary one: the newest replaces it.
+        appState.barPhase = .recording
+        appState.showHistorySaved()
+        appState.showTransientNotification("输入设备已切换至 AirPods Pro")
+        appState.cancel()
+        XCTAssertEqual(appState.feedbackMessage, "输入设备已切换至 AirPods Pro")
+    }
+
     func testReconcileCurrentModeKeepsSupportedCustomModeForQuickOnlyProvider() {
         let appState = AppState()
         let customMode = ProcessingMode(

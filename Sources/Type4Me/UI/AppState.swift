@@ -1615,12 +1615,14 @@ final class AppState {
     private var awaitsSuppressedCancellationFinalization = false
     /// A non-session notice (for example, a microphone change) must never
     /// replace recording or processing UI. Keep only the newest notice until
-    /// the current floating-bar lifecycle has finished.
+    /// the current floating-bar lifecycle has finished; the warning about unsaved
+    /// history stays until the history is saved, because it is given only once.
     private var pendingTransientNotification: TransientNotification?
     private struct TransientNotification {
         let message: String
         let kind: FeedbackKind
         let delay: Duration
+        var isUnsavedHistoryWarning = false
     }
     var activityKind: RecordingActivityKind = .standard
     var latestReviseUndoTicketID: UUID? = nil
@@ -2118,6 +2120,19 @@ final class AppState {
         )
     }
 
+    func showHistorySaveDelayed() {
+        show(TransientNotification(
+            message: HistoryStore.saveDelayedMessage, kind: .warning, delay: .seconds(5),
+            isUnsavedHistoryWarning: true
+        ))
+    }
+
+    /// Takes the place of a warning that has not been shown yet.
+    func showHistorySaved() {
+        if pendingTransientNotification?.isUnsavedHistoryWarning == true { pendingTransientNotification = nil }
+        showTransientNotification(HistoryStore.saveRecoveredMessage, delay: .seconds(3))
+    }
+
     /// Reuses the existing floating-bar completion presentation for a brief,
     /// application-local notification. It is intentionally deferred whenever
     /// a recognition or recovery session owns the bar.
@@ -2125,9 +2140,14 @@ final class AppState {
         _ message: String, kind: FeedbackKind = .standard, delay: Duration = .seconds(2)
     ) {
         guard !message.isEmpty else { return }
-        let notification = TransientNotification(message: message, kind: kind, delay: delay)
+        show(TransientNotification(message: message, kind: kind, delay: delay))
+    }
+
+    private func show(_ notification: TransientNotification) {
         guard barPhase == .hidden else {
-            pendingTransientNotification = notification
+            if pendingTransientNotification?.isUnsavedHistoryWarning != true {
+                pendingTransientNotification = notification
+            }
             return
         }
         presentTransientNotification(notification)
