@@ -6,6 +6,7 @@ final class HotkeyChordToleranceTests: XCTestCase {
     private let fn: CGKeyCode = 63
     private let option: CGKeyCode = 58
     private let control: CGKeyCode = 59
+    private let shift: CGKeyCode = 56
     private let suite = "Type4MeTests.SpaceChord.\(UUID())"
     private lazy var defaults = UserDefaults(suiteName: suite)!
     private let manager = HotkeyManager()
@@ -420,13 +421,30 @@ final class HotkeyChordToleranceTests: XCTestCase {
     /// The cancelled recording can end, which resets the manager, at any time while
     /// the keys go up one by one. None of them starts the shortcut of Control alone.
     func testReleasingReverseChordAfterEscapeStartsNothing() throws {
+        try releaseReverseChordAfterEscape(flag: [
+            control: .maskControl, shift: .maskShift, option: .maskAlternate,
+        ])
+    }
+
+    /// Real keyboards also say which of the two keys it is.
+    func testReleasingReverseChordOfARealKeyboardAfterEscapeStartsNothing() throws {
+        func left(_ flag: CGEventFlags, _ side: UInt64) -> CGEventFlags {
+            CGEventFlags(rawValue: flag.rawValue | side)
+        }
+        try releaseReverseChordAfterEscape(flag: [
+            control: left(.maskControl, ModeBinding.deviceLeftControlMask),
+            shift: left(.maskShift, ModeBinding.deviceLeftShiftMask),
+            option: left(.maskAlternate, ModeBinding.deviceLeftOptionMask),
+        ])
+    }
+
+    private func releaseReverseChordAfterEscape(flag: [CGKeyCode: CGEventFlags]) throws {
         enable()
         manager.onESCAbort = { true }
-        let shift: CGKeyCode = 56
-        let flag: [CGKeyCode: CGEventFlags] = [control: .maskControl, shift: .maskShift, option: .maskAlternate]
         for (style, wait) in [(HotkeyStyle.toggle, false), (.hold, false), (.hold, true)] {
             for first in [[control], [control, shift]] {
-                let all = first.reduce(into: CGEventFlags.maskAlternate) { $0.insert(flag[$1]!) }
+                let all = first.reduce(into: flag[option]!) { $0.insert(flag[$1]!) }
+                let modifiers = CGEventFlags(rawValue: all.rawValue & ~ModeBinding.allDeviceModifierMasks)
                 func press(_ message: String) throws {
                     var held: CGEventFlags = []
                     for key in first {
@@ -452,7 +470,7 @@ final class HotkeyChordToleranceTests: XCTestCase {
                 for order in Self.orders(of: first + [option, space]) {
                     for resetBefore in [nil] + (0...order.count).map(Optional.some) {
                         let message = "\(style) \(wait) \(order), reset before release \(resetBefore.map(String.init) ?? "-")"
-                        let chord = binding(all, style: style, waitForAll: wait)
+                        let chord = binding(modifiers, style: style, waitForAll: wait)
                         let standalone = binding([], key: control)
                         manager.registerBindings([standalone, chord])
                         counters.reset()
@@ -464,7 +482,7 @@ final class HotkeyChordToleranceTests: XCTestCase {
                         XCTAssertEqual(counters.stopCount, 0, message)
 
                         // Everything is released: both shortcuts work again.
-                        try passes(.flagsChanged, control, .maskControl)
+                        try passes(.flagsChanged, control, flag[control]!)
                         try passes(.flagsChanged, control)
                         XCTAssertTrue(manager.isActiveRecordingBinding(standalone.bindingId), message)
                         XCTAssertEqual(counters.startCount, 2, message)
