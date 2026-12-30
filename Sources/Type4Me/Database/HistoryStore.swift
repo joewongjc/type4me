@@ -333,7 +333,7 @@ actor HistoryStore: SyncDatabaseHost {
                 guard let exists = hasRow(id: record.id) else { return false }
                 isDeleted = !exists
             }
-            return isDeleted || insertRow(record)
+            return isDeleted || writeRow(record, updates: replacesOnly)
         }
         guard result == .saved else { return result }
         if isDeleted { return .rejected }
@@ -355,12 +355,16 @@ actor HistoryStore: SyncDatabaseHost {
         }
     }
 
-    private func insertRow(_ record: HistoryRecord) -> Bool {
-        let sql = """
-        INSERT OR REPLACE INTO recognition_history
+    /// An existing row is updated in place: replacing it would first delete it, and
+    /// with it the user's quality mark and the revisions that belong to it.
+    private func writeRow(_ record: HistoryRecord, updates: Bool) -> Bool {
+        let columns = """
         (id, created_at, duration_seconds, raw_text, processing_mode, processed_text, final_text, status, character_count, asr_provider, asr_model, intelli_sense_trace, llm_provider, llm_model, asr_duration_seconds, llm_duration_seconds, user_edited_text, user_edit_status, user_edit_observed_at, user_edit_version, post_snippet_text, applied_snippets, processing_mode_id, target_bundle_id, target_app_name)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
+        let values = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        let sql = updates
+            ? "UPDATE recognition_history SET \(columns) = \(values) WHERE id = ?1;"
+            : "INSERT OR REPLACE INTO recognition_history \(columns) VALUES \(values);"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
         defer { sqlite3_finalize(stmt) }

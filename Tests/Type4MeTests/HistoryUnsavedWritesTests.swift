@@ -80,6 +80,25 @@ final class HistoryUnsavedWritesTests: XCTestCase {
         XCTAssertEqual(texts, ["first": "第一条的完整原文", "second": "完整的原文"])
     }
 
+    /// The user can mark a record, or revise it by voice, before it is completed.
+    func testCompletingARecordKeepsWhatBelongsToIt() async throws {
+        await store.setRecordQualityScore(recordID: "first", score: -1)
+        await store.insertRevision(revision(of: "first"))
+        await store.replace(record(id: "first", text: "完整的原文"))
+        lock()
+        await store.insert(record(id: "second"))
+        await store.replace(record(id: "first", text: "更完整的原文"))
+        unlock()
+        try await waitUntilSaved()
+
+        let text = await store.fetchAll().first { $0.id == "first" }?.finalText
+        XCTAssertEqual(text, "更完整的原文")
+        let scores = await store.fetchQualityScores()
+        XCTAssertEqual(scores, ["first": -1])
+        let revisions = await store.fetchRevisions(sourceRecordID: "first")
+        XCTAssertEqual(revisions.count, 1)
+    }
+
     func testDeletedRecordIsNotBroughtBack() async throws {
         await store.delete(id: "first")
         await store.replace(record(id: "first", text: "完整的原文"))
