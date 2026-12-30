@@ -72,6 +72,7 @@
 
 - [模式与功能详解](usage/modes.md) / [Modes & Features](usage/modes.en.md)：八种默认模式的示例、选择建议、自定义模式、词汇管理与语音改口。
 - [URL Scheme 命令参考](usage/url-scheme.md) / [URL Scheme reference](usage/url-scheme.en.md)：录音控制、设置与词汇命令及参数限制。
+- [用 Azure 作为文本模型](usage/azure-llm.md)（仅中文）：通过「自定义 (OpenAI 兼容)」接入，说明地址格式、部署名称和推理强度。
 
 从源码构建、签名和架构概览见 [.github/CONTRIBUTING.md](../.github/CONTRIBUTING.md)。README 头图由 `scripts/readme/gen_header.py` 生成。
 

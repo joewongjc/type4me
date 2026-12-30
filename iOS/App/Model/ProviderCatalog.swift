@@ -14,6 +14,9 @@ struct LLMProviderPreset: Identifiable, Hashable {
     var models: [String] { provider.modelOptions.map(\.value) }
     var reasoningSplit: Bool { provider.needsReasoningSplit }
     var isCustom: Bool { provider == .custom }
+    /// Custom endpoints may serve reasoning models whose effort the user picks
+    /// (same options as the Mac); other providers use the thinking-off hint.
+    var supportsReasoningEffort: Bool { isCustom }
     /// Anthropic's Messages API instead of OpenAI's chat completions.
     var usesMessagesAPI: Bool { !provider.isOpenAICompatible }
 
@@ -43,12 +46,17 @@ struct LLMProviderPreset: Identifiable, Hashable {
         }
     }
 
-    func endpoint(apiKey: String, model: String, baseURL: String) -> Type4MeTransferPayload.Endpoint {
+    func endpoint(apiKey: String, model: String, baseURL: String,
+                  reasoningEffort: String = "") -> Type4MeTransferPayload.Endpoint {
         var fields = [
             "apiKey": apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
             "model": model.trimmingCharacters(in: .whitespacesAndNewlines),
             "baseURL": baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
         ]
+        let effort = reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+        if supportsReasoningEffort, !effort.isEmpty {
+            fields["reasoningEffort"] = effort
+        }
         if let hint = thinkingOff(for: fields["model"] ?? "") {
             fields[Type4MeTransferSupport.LLMHint.thinkingOff] = hint
         }
