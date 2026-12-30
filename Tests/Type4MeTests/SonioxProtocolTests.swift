@@ -92,6 +92,25 @@ final class SonioxProtocolTests: XCTestCase {
         XCTAssertNil(autoPayload["language_hints_strict"])
     }
 
+    func testBuildStartMessage_isUnchangedForConfigsSavedWithoutALanguage() throws {
+        let legacy = try XCTUnwrap(SonioxASRConfig(credentials: [
+            "apiKey": "soniox_test_key",
+            "endpointSensitivity": "-0.5",
+        ]))
+
+        XCTAssertEqual(try startPayload(for: legacy) as NSDictionary, [
+            "model": "stt-rt-v6",
+            "audio_format": "pcm_s16le",
+            "sample_rate": 16000,
+            "num_channels": 1,
+            "enable_endpoint_detection": true,
+            "endpoint_sensitivity": -0.5,
+            "max_endpoint_delay_ms": 2000,
+            "language_hints": ["zh", "en"],
+            "language_hints_strict": true,
+        ] as NSDictionary)
+    }
+
     func testLanguageParameters_emptyHintsSendNothing() {
         XCTAssertTrue(SonioxProtocol.languageParameters(hints: []).isEmpty)
 

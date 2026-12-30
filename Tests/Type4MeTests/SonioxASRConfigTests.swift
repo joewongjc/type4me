@@ -54,7 +54,7 @@ final class SonioxASRConfigTests: XCTestCase {
     }
 
     func testLanguage_defaultsToChineseEnglishForLegacyAndInvalidValues() throws {
-        for value in [nil, "", "  ", "中文", "zh-Hans", "toolong"] as [String?] {
+        for value in [nil, "", "  ", "中文", "toolong", "x-DE, 中文-CN, -, _US"] as [String?] {
             var credentials = ["apiKey": "soniox_test_key"]
             credentials["language"] = value
             let config = try XCTUnwrap(SonioxASRConfig(credentials: credentials))
@@ -91,6 +91,41 @@ final class SonioxASRConfigTests: XCTestCase {
 
             XCTAssertEqual(config.language, expected, "input: \(input)")
             XCTAssertEqual(config.toCredentials()["language"], expected)
+        }
+    }
+
+    func testLanguage_readsRegionAndScriptCodesAsTheirLanguage() throws {
+        let cases: [(String, [String])] = [
+            ("de-DE", ["de"]),
+            ("en_US", ["en"]),
+            ("zh-Hans", ["zh"]),
+            ("zh-Hant-TW", ["zh"]),
+            ("fil-PH", ["fil"]),
+        ]
+        for (input, expected) in cases {
+            let config = try XCTUnwrap(SonioxASRConfig(credentials: [
+                "apiKey": "soniox_test_key",
+                "language": input,
+            ]))
+
+            XCTAssertEqual(config.languageHints, expected, "input: \(input)")
+            XCTAssertEqual(config.toCredentials()["language"], expected.joined(separator: ","))
+        }
+    }
+
+    func testLanguage_dedupesRegionCodesAndKeepsTheirOrder() throws {
+        let cases: [(String, [String])] = [
+            ("de-DE, en, EN-us", ["de", "en"]),
+            ("en_GB，zh-Hans en-US zh", ["en", "zh"]),
+            ("toolong-DE, fr-CA, x-FR", ["fr"]),
+        ]
+        for (input, expected) in cases {
+            let config = try XCTUnwrap(SonioxASRConfig(credentials: [
+                "apiKey": "soniox_test_key",
+                "language": input,
+            ]))
+
+            XCTAssertEqual(config.languageHints, expected, "input: \(input)")
         }
     }
 
