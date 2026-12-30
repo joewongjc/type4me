@@ -81,7 +81,7 @@ iPhone 上的 Type4Me 是一个语音键盘：切到 Type4Me，按住说话、�
 
 ## 功能扩展
 
-- **本地、云端语音识别**：下载本地版，可用 SenseVoice + Qwen3-ASR 识别，完全免费；云端支持火山引擎（豆包）、DeepSeek、Soniox、OpenAI、Groq、Mistral AI、腾讯云等 19 家服务。阶跃星辰、百炼、Gemini、ElevenLabs、Grok 和 Azure MAI 可切换实时流式或批量识别，也可接入自定义 HTTP 批量接口。
+- **本地、云端语音识别**：下载本地版，可用 SenseVoice + Qwen3-ASR 识别，完全免费；云端支持火山引擎（豆包）、DeepSeek、Soniox、OpenAI、Groq、Mistral AI、腾讯云等 19 家服务。阶跃星辰、百炼、Gemini、ElevenLabs、Grok、Azure MAI、Mistral AI 和腾讯云可切换实时流式或批量识别，也可接入自定义 HTTP 批量接口。
 - **大模型随意换**：豆包、DeepSeek、Kimi、智谱、MiniMax、小米 MiMo、OpenAI、Claude、Gemini、OpenRouter，也可以接 Ollama、本机 Magpie 网关或任意 OpenAI 兼容接口，或通过 Codex CLI 使用本机已登录账号；兼容接口还可设置推理强度。
 - **Magpie 联动插件**：在 [Magpie](https://usemagpie.ai) 插件市场安装社区插件「Type4Me」（或运行 `magpie plugin add @magpie-community/agent-type4me`），可将 Type4Me 接入 Magpie 的 Agent 页。直接复用已配置的大模型订阅与 API Key，并在两边菜单栏双向实时同步模型。
   <br />
@@ -232,7 +232,7 @@ Examples and use cases for each mode: [Modes & Features](docs/usage/modes.en.md)
 
 ## Extended features
 
-- **Local and cloud recognition**: the Local edition runs SenseVoice + Qwen3-ASR on your Mac, completely free; in the cloud, choose from 19 services including Volcano Engine (Doubao), DeepSeek, Soniox, OpenAI, Groq, Mistral AI, and Tencent Cloud. StepFun, Bailian, Gemini, ElevenLabs, Grok and Azure MAI offer a choice of real-time streaming or batch recognition, and custom HTTP batch endpoints are supported too.
+- **Local and cloud recognition**: the Local edition runs SenseVoice + Qwen3-ASR on your Mac, completely free; in the cloud, choose from 19 services including Volcano Engine (Doubao), DeepSeek, Soniox, OpenAI, Groq, Mistral AI, and Tencent Cloud. StepFun, Bailian, Gemini, ElevenLabs, Grok, Azure MAI, Mistral AI, and Tencent Cloud offer a choice of real-time streaming or batch recognition, and custom HTTP batch endpoints are supported too.
 - **Any LLM**: Doubao, DeepSeek, Kimi, Zhipu, MiniMax, Xiaomi MiMo, OpenAI, Claude, Gemini and OpenRouter, plus Ollama, the local Magpie gateway and any OpenAI-compatible endpoint. You can also use your locally signed-in account through Codex CLI. Compatible endpoints can set reasoning effort.
 - **Magpie integration plugin**: install the community plugin "Type4Me" from the [Magpie](https://usemagpie.ai) plugin marketplace (or run `magpie plugin add @magpie-community/agent-type4me`) to add Type4Me to Magpie's Agents page. It lets you reuse subscriptions and API keys already configured in Magpie, with two-way real-time model syncing between both menu bars.
   <br />

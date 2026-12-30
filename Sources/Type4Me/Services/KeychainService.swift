@@ -789,6 +789,15 @@ enum KeychainService {
                 values["authMode"] = VolcanoASRConfig.inferredAuthMode(in: values)
             }
         }
+        if provider == .mistral, !values.isEmpty {
+            let explicitMode = (stored[ASRRecognitionMode.credentialKey] ?? legacy[ASRRecognitionMode.credentialKey])?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let storedModel = stored["model"] ?? legacy["model"]
+            if explicitMode.isEmpty && MistralVoxtralModel.isLegacyBatchOnlyModel(storedModel) {
+                values[ASRRecognitionMode.credentialKey] = ASRRecognitionMode.batch.rawValue
+            }
+            values["model"] = (MistralVoxtralModel.resolve(storedModel) ?? MistralASRConfig.defaultModel).rawValue
+        }
         return values
     }
 

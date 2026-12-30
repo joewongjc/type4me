@@ -209,11 +209,12 @@ enum ASRProviderRegistry {
             ),
             .mistral: ProviderEntry(
                 configType: MistralASRConfig.self,
-                createClient: { BufferedBatchASRClient(transcriber: MistralBatchTranscriber()) },
-                capabilities: .batch(),
+                createClient: { MistralASRClient() },
+                capabilities: .streaming(),
                 validateCredentials: { config, options in
-                    try await BatchASRHTTP.validate(with: MistralBatchTranscriber(), config: config, options: options)
-                }
+                    try await MistralASRClient.validateCredentials(config: config, options: options)
+                },
+                batch: .buffered(MistralBatchTranscriber())
             ),
             .soniox: ProviderEntry(
                 configType: SonioxASRConfig.self,
