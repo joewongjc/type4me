@@ -21,12 +21,14 @@ enum SonioxAsyncClient {
     ///   - audioData: Raw PCM s16le 16kHz mono audio
     ///   - apiKey: Soniox API key
     ///   - hotwords: Optional hotword list for context.terms
+    ///   - languageHints: Language codes to restrict output to; empty lets Soniox detect
     ///   - bypassProxy: Whether to bypass system proxy
     /// - Returns: Transcribed text, or nil if failed
     static func transcribe(
         audioData: Data,
         apiKey: String,
         hotwords: [String] = [],
+        languageHints: [String],
         bypassProxy: Bool = false
     ) async -> TranscriptionResult? {
         let startTime = ContinuousClock.now
@@ -55,6 +57,7 @@ enum SonioxAsyncClient {
                 fileId: fileId!,
                 apiKey: apiKey,
                 hotwords: hotwords,
+                languageHints: languageHints,
                 session: session
             )
             NSLog("[SonioxAsync] Created transcription: %@", transcriptionId!)
@@ -135,6 +138,7 @@ enum SonioxAsyncClient {
         fileId: String,
         apiKey: String,
         hotwords: [String],
+        languageHints: [String],
         session: URLSession
     ) async throws -> String {
         let url = URL(string: "\(baseURL)/v1/transcriptions")!
@@ -146,9 +150,8 @@ enum SonioxAsyncClient {
         var config: [String: Any] = [
             "model": SonioxASRConfig.asyncModel,
             "file_id": fileId,
-            "language_hints": ["zh", "en"],
-            "language_hints_strict": true,
         ]
+        config.merge(SonioxProtocol.languageParameters(hints: languageHints)) { _, new in new }
 
         var context: [String: Any] = [:]
         context["general"] = [
