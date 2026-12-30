@@ -51,6 +51,13 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     deinit {
+        // iOS holds on to the view of every keyboard it has shown until the
+        // process ends, and a new app gets a new keyboard in the same
+        // process. Emptied, a kept view costs next to nothing; with the
+        // panel in it, about 2.5 MB each time. An app that is closed doesn't
+        // make the keyboard disappear first, so this is the only place that
+        // sees all of them.
+        host?.view.removeFromSuperview()
         SharedLog.add(L("键盘#\(instance) 释放", "Keyboard #\(instance) released"))
     }
 

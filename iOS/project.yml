@@ -210,7 +210,38 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         PRODUCT_BUNDLE_IDENTIFIER: $(T4M_BUNDLE_ID_PREFIX).ios.uitests
         GENERATE_INFOPLIST_FILE: YES
+  # The keyboard's own code, without the app or an extension around it.
+  Type4MeKeyboardTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: KeyboardTests
+      - path: Keyboard
+        excludes: [Info.plist, "*.entitlements"]
+      - path: Shared
+      - path: ../Sources/Type4Me/Models/TranslationLanguage.swift
+      - path: SharedUI
+      - path: ../Sources/Type4Me/UI/FloatingBar/LiquidGlass/OrbMetalSource.swift
+        group: SharedUI/Mac
+      - path: ../Sources/Type4Me/UI/FloatingBar/LiquidGlass/OrbPreset.swift
+        group: SharedUI/Mac
+      - path: ../Sources/Type4Me/UI/FloatingBar/LiquidGlass/LiquidGlassMotion.swift
+        group: SharedUI/Mac
+    dependencies:
+      - target: Type4MeCorrectionCore
+    settings:
+      base:
+        TARGETED_DEVICE_FAMILY: "1"
+        PRODUCT_BUNDLE_IDENTIFIER: $(T4M_BUNDLE_ID_PREFIX).ios.keyboardtests
+        GENERATE_INFOPLIST_FILE: YES
 schemes:
+  Type4MeKeyboardTests:
+    build:
+      targets:
+        Type4MeKeyboardTests: [test]
+    test:
+      targets:
+        - Type4MeKeyboardTests
   Type4MeiOS:
     build:
       targets:
