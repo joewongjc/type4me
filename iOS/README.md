@@ -11,16 +11,16 @@ iPhone 上的 Type4Me 是一个语音键盘：在输入框切到 Type4Me 键盘�
 
 <table>
   <tr>
-    <td width="25%"><img src="../docs/screenshots/ios-1.1-keyboard.png" alt="键盘：按住说话，松手出字" /></td>
-    <td width="25%"><img src="../docs/screenshots/ios-home.png" alt="首页：用量与我的模式" /></td>
+    <td width="25%"><img src="../docs/screenshots/ios-keyboard.png" alt="键盘：按住说话，松手出字" /></td>
+    <td width="25%"><img src="../docs/screenshots/ios-home.png" alt="首页：用量与最近说过的话" /></td>
     <td width="25%"><img src="../docs/screenshots/ios-settings.png" alt="设置：识别、模型与词汇" /></td>
-    <td width="25%"><img src="../docs/screenshots/ios-scan-sync.jpg" alt="扫码同步 Mac 上的配置" /></td>
+    <td width="25%"><img src="../docs/screenshots/ios-import.png" alt="勾选要从 Mac 同步的内容" /></td>
   </tr>
   <tr>
     <td align="center"><sub>键盘：按住说话，松手出字</sub></td>
-    <td align="center"><sub>首页：用量与我的模式</sub></td>
+    <td align="center"><sub>首页：用量与最近说过的话</sub></td>
     <td align="center"><sub>设置：识别、模型与词汇</sub></td>
-    <td align="center"><sub>扫码同步 Mac 上的配置</sub></td>
+    <td align="center"><sub>勾选要从 Mac 同步的内容</sub></td>
   </tr>
 </table>
 
