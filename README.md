@@ -104,7 +104,7 @@ iPhone 上的 Type4Me 是一个语音键盘：切到 Type4Me，按住说话、�
   </tr>
   <tr>
     <td><img src="docs/screenshots/mac-llm-usage.png" alt="历史与大模型用量看板" /></td>
-    <td><img src="https://github.com/user-attachments/assets/63e0bd41-3d79-482f-a0e0-e48c6037dbf0" alt="外观设置：录音条实时预览" /></td>
+    <td><img src="docs/screenshots/mac-appearance.png" alt="外观设置：录音条实时预览" /></td>
   </tr>
 </table>
 
