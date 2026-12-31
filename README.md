@@ -44,13 +44,13 @@ iPhone 上的 Type4Me 是一个语音键盘：切到 Type4Me，按住说话、�
 <table>
   <tr>
     <td width="25%"><img src="docs/screenshots/ios-keyboard.png" alt="键盘：按住说话，松手出字" /></td>
-    <td width="25%"><img src="docs/screenshots/ios-home.png" alt="首页：用量与我的模式" /></td>
+    <td width="25%"><img src="docs/screenshots/ios-home.png" alt="首页：用量与最近说过的话" /></td>
     <td width="25%"><img src="docs/screenshots/ios-settings.png" alt="设置：识别、模型与词汇" /></td>
     <td width="25%"><img src="docs/screenshots/ios-import.png" alt="勾选要从 Mac 同步的内容" /></td>
   </tr>
   <tr>
     <td align="center"><sub>键盘：按住说话，松手出字</sub></td>
-    <td align="center"><sub>首页：用量与我的模式</sub></td>
+    <td align="center"><sub>首页：用量与最近说过的话</sub></td>
     <td align="center"><sub>设置：识别、模型与词汇</sub></td>
     <td align="center"><sub>勾选要从 Mac 同步的内容</sub></td>
   </tr>
@@ -190,18 +190,16 @@ You can also build and install it yourself with Xcode; see [iOS/README.md](iOS/R
 
 An Android build lives in [Android/](Android/README.md). It follows Android's input-method model and records in the keyboard process, so the app doesn't need to stay open; that README (in Chinese) covers build steps and the current feature scope.
 
-The keyboard screenshot shows the previous layout; see the app for the 1.1.0 mode dial and recording gestures.
-
 <table>
   <tr>
     <td width="25%"><img src="docs/screenshots/ios-keyboard-en.png" alt="Keyboard: hold to talk, release to type" /></td>
-    <td width="25%"><img src="docs/screenshots/ios-home-en.png" alt="Home: usage and your modes" /></td>
+    <td width="25%"><img src="docs/screenshots/ios-home-en.png" alt="Home: usage and recent dictation" /></td>
     <td width="25%"><img src="docs/screenshots/ios-settings-en.png" alt="Settings: speech, models and vocabulary" /></td>
     <td width="25%"><img src="docs/screenshots/ios-import-en.png" alt="Pick what to sync from your Mac" /></td>
   </tr>
   <tr>
     <td align="center"><sub>Keyboard: hold to talk, release to type</sub></td>
-    <td align="center"><sub>Home: usage and your modes</sub></td>
+    <td align="center"><sub>Home: usage and recent dictation</sub></td>
     <td align="center"><sub>Settings: speech, models and vocabulary</sub></td>
     <td align="center"><sub>Pick what to sync from your Mac</sub></td>
   </tr>
