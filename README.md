@@ -43,16 +43,16 @@ iPhone 上的 Type4Me 是一个语音键盘：切到 Type4Me，按住说话、�
 
 <table>
   <tr>
-    <td width="25%"><img src="docs/screenshots/ios-1.1-keyboard.png" alt="键盘：按住说话，松手出字" /></td>
-    <td width="25%"><img src="docs/screenshots/ios-home.png" alt="首页：用量与我的模式" /></td>
+    <td width="25%"><img src="docs/screenshots/ios-keyboard.png" alt="键盘：按住说话，松手出字" /></td>
+    <td width="25%"><img src="docs/screenshots/ios-home.png" alt="首页：用量与最近说过的话" /></td>
     <td width="25%"><img src="docs/screenshots/ios-settings.png" alt="设置：识别、模型与词汇" /></td>
-    <td width="25%"><img src="docs/screenshots/ios-scan-sync.jpg" alt="扫码同步 Mac 上的配置" /></td>
+    <td width="25%"><img src="docs/screenshots/ios-import.png" alt="勾选要从 Mac 同步的内容" /></td>
   </tr>
   <tr>
     <td align="center"><sub>键盘：按住说话，松手出字</sub></td>
-    <td align="center"><sub>首页：用量与我的模式</sub></td>
+    <td align="center"><sub>首页：用量与最近说过的话</sub></td>
     <td align="center"><sub>设置：识别、模型与词汇</sub></td>
-    <td align="center"><sub>扫码同步 Mac 上的配置</sub></td>
+    <td align="center"><sub>勾选要从 Mac 同步的内容</sub></td>
   </tr>
 </table>
 
@@ -90,7 +90,7 @@ iPhone 上的 Type4Me 是一个语音键盘：切到 Type4Me，按住说话、�
 - **词汇管理**：热词提高专有名词的识别率，片段替换可以把「我的邮箱」换成真实地址。装上 [type4me-vocab-skill](https://github.com/joewongjc/type4me-vocab-skill) 后，对 AI Agent 说一句「Qwen3.5 不要识别成 Queen 3.5」，它会帮你把词库维护好。
 - **菜单栏控制中心**：在菜单栏查看录音状态，切换模式、麦克风、识别引擎、文本处理模型和翻译目标语言。
 - **录音显示按模式定制**：为每种模式设置独立的录音球、录音条和提示；也可以拖动录音条到屏幕上的合适位置并吸附边缘。
-- **历史与用量**：保存每次的原始识别和处理结果，支持搜索和导出 CSV；用量看板按模型统计 Token、预估费用和耗时。首页显示输入时长、字数和活跃热力图。
+- **历史与用量**：保存每次的原始识别和处理结果，支持搜索和导出 CSV；用量看板按模型统计 Token、预估费用和耗时。首页显示输入时长、字数和累计字数曲线。
 - **多台 Mac 同步**：历史记录、随便问对话、模式、词汇和设置通过你自己的 iCloud 在多台 Mac 之间保持一致，不经过 Type4Me 服务器，也不用另设密码。
 - **本地备份**：每天自动备份历史、模式、词汇、快捷键和配置，保留最近 7 份。
 - **URL Scheme**：用 `type4me://toggle` 等命令接入 Stream Deck、快捷指令、Raycast、Alfred 或脚本，后台调用不会抢走焦点。见 [命令参考](docs/usage/url-scheme.md)。
@@ -99,12 +99,12 @@ iPhone 上的 Type4Me 是一个语音键盘：切到 Type4Me，按住说话、�
 
 <table>
   <tr>
-    <td width="50%"><img src="https://github.com/user-attachments/assets/ed1b714f-fbaf-41ac-92dc-546e0f0e5428" alt="首页：使用概览、活跃热力图和我的模式" /></td>
-    <td width="50%"><img src="docs/screenshots/screenshot-askit.png" alt="随便问：选中内容直接提问" /></td>
+    <td width="50%"><img src="docs/screenshots/mac-home.png" alt="首页：最近说过的话、使用概览和我的模式" /></td>
+    <td width="50%"><img src="docs/screenshots/mac-ask.png" alt="随便问：语音提问，会话会保存下来" /></td>
   </tr>
   <tr>
-    <td><img src="https://github.com/user-attachments/assets/3008f47a-7718-4f83-9961-7a0339568ceb" alt="历史与大模型用量看板" /></td>
-    <td><img src="https://github.com/user-attachments/assets/63e0bd41-3d79-482f-a0e0-e48c6037dbf0" alt="外观设置：录音条实时预览" /></td>
+    <td><img src="docs/screenshots/mac-llm-usage.png" alt="历史与大模型用量看板" /></td>
+    <td><img src="docs/screenshots/mac-appearance.png" alt="外观设置：录音条实时预览" /></td>
   </tr>
 </table>
 
@@ -190,18 +190,16 @@ You can also build and install it yourself with Xcode; see [iOS/README.md](iOS/R
 
 An Android build lives in [Android/](Android/README.md). It follows Android's input-method model and records in the keyboard process, so the app doesn't need to stay open; that README (in Chinese) covers build steps and the current feature scope.
 
-The keyboard screenshot shows the previous layout; see the app for the 1.1.0 mode dial and recording gestures.
-
 <table>
   <tr>
     <td width="25%"><img src="docs/screenshots/ios-keyboard-en.png" alt="Keyboard: hold to talk, release to type" /></td>
-    <td width="25%"><img src="docs/screenshots/ios-home-en.png" alt="Home: usage and your modes" /></td>
+    <td width="25%"><img src="docs/screenshots/ios-home-en.png" alt="Home: usage and recent dictation" /></td>
     <td width="25%"><img src="docs/screenshots/ios-settings-en.png" alt="Settings: speech, models and vocabulary" /></td>
     <td width="25%"><img src="docs/screenshots/ios-import-en.png" alt="Pick what to sync from your Mac" /></td>
   </tr>
   <tr>
     <td align="center"><sub>Keyboard: hold to talk, release to type</sub></td>
-    <td align="center"><sub>Home: usage and your modes</sub></td>
+    <td align="center"><sub>Home: usage and recent dictation</sub></td>
     <td align="center"><sub>Settings: speech, models and vocabulary</sub></td>
     <td align="center"><sub>Pick what to sync from your Mac</sub></td>
   </tr>
@@ -241,7 +239,7 @@ Examples and use cases for each mode: [Modes & Features](docs/usage/modes.en.md)
 - **Vocabulary**: hotwords improve recognition of names and jargon; snippets expand phrases like "my email" into the real address. With [type4me-vocab-skill](https://github.com/joewongjc/type4me-vocab-skill) installed, tell your AI agent "don't transcribe Qwen3.5 as Queen 3.5" and it maintains your vocabulary for you.
 - **Menu bar control center**: see recording status and switch mode, microphone, speech engine, LLM and translation target from the menu bar.
 - **Recording display per mode**: choose a different orb, bar style and hints for each mode, then drag the recording bar where it works best and snap it to screen edges.
-- **History & usage**: every raw transcript and processed result is saved, searchable and exportable to CSV; the usage dashboard tracks tokens, estimated cost and latency per model. The home page shows time spoken, word count and an activity heatmap.
+- **History & usage**: every raw transcript and processed result is saved, searchable and exportable to CSV; the usage dashboard tracks tokens, estimated cost and latency per model. The home page shows time spoken, word count and a chart of your total characters over time.
 - **Sync between Macs**: history, Ask Anything conversations, modes, vocabulary and settings stay the same on all your Macs through your own iCloud, with no Type4Me server and no extra password.
 - **Local backups**: history, modes, vocabulary, hotkeys and settings are snapshotted daily; the latest seven are kept.
 - **URL Scheme**: drive recording from Stream Deck, Shortcuts, Raycast, Alfred or scripts with commands like `type4me://toggle`, without stealing focus. See the [command reference](docs/usage/url-scheme.en.md).
