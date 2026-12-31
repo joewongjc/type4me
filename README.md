@@ -99,11 +99,11 @@ iPhone 上的 Type4Me 是一个语音键盘：切到 Type4Me，按住说话、�
 
 <table>
   <tr>
-    <td width="50%"><img src="https://github.com/user-attachments/assets/ed1b714f-fbaf-41ac-92dc-546e0f0e5428" alt="首页：使用概览、活跃热力图和我的模式" /></td>
-    <td width="50%"><img src="docs/screenshots/screenshot-askit.png" alt="随便问：选中内容直接提问" /></td>
+    <td width="50%"><img src="docs/screenshots/mac-home.png" alt="首页：最近说过的话、使用概览和我的模式" /></td>
+    <td width="50%"><img src="docs/screenshots/mac-ask.png" alt="随便问：语音提问，会话会保存下来" /></td>
   </tr>
   <tr>
-    <td><img src="https://github.com/user-attachments/assets/3008f47a-7718-4f83-9961-7a0339568ceb" alt="历史与大模型用量看板" /></td>
+    <td><img src="docs/screenshots/mac-llm-usage.png" alt="历史与大模型用量看板" /></td>
     <td><img src="https://github.com/user-attachments/assets/63e0bd41-3d79-482f-a0e0-e48c6037dbf0" alt="外观设置：录音条实时预览" /></td>
   </tr>
 </table>
