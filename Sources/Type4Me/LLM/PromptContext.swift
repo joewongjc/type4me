@@ -210,7 +210,7 @@ struct PromptContext: Sendable {
         TextInjectionEngine.pressKey(0x08, flags: .maskCommand, send: send)
     }
 
-    private struct PasteboardSnapshot {
+    struct PasteboardSnapshot {
         private let items: [[NSPasteboard.PasteboardType: Data]]
 
         @MainActor
@@ -226,18 +226,7 @@ struct PromptContext: Sendable {
         @MainActor
         func restore(to pasteboard: NSPasteboard, expectedChangeCount: Int) {
             guard pasteboard.changeCount == expectedChangeCount else { return }
-            pasteboard.clearContents()
-            guard !items.isEmpty else { return }
-
-            let restoredItems = items.map { storedItem in
-                let item = NSPasteboardItem()
-                for (type, data) in storedItem {
-                    item.setData(data, forType: type)
-                }
-                PasteboardHistoryPolicy.markTransient(item)
-                return item
-            }
-            pasteboard.writeObjects(restoredItems)
+            LocalClipboard.restore(items.map { $0.map { ($0.key, $0.value) } }, to: pasteboard)
         }
     }
 }

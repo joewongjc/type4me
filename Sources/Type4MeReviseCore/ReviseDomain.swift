@@ -154,6 +154,8 @@ public enum ReviseValidationWarning: String, Codable, Equatable, Sendable {
 public enum ReviseRejection: String, Error, Codable, Equatable, Sendable {
     case emptyOutput
     case disallowedEmptyOutput
+    case severalParagraphs
+    case unclearDeletion
     case malformedJSON
     case schemaVersionMismatch
     case modelAmbiguous
@@ -219,6 +221,26 @@ public enum ReviseFailure: String, Error, Codable, Sendable {
     case noEditableTarget
     case responseTooLarge
     case diffBudgetExceeded
+    case severalParagraphs
+    case unclearDeletion
+
+    public init(_ rejection: ReviseRejection) {
+        switch rejection {
+        case .instructionTooLong: self = .instructionTooLong
+        case .targetTooLong: self = .targetTooLong
+        case .sensitiveContentLeak: self = .sensitive
+        case .malformedJSON, .schemaVersionMismatch, .codeFence, .toolCall: self = .malformedModelResponse
+        case .modelAmbiguous, .scopeMultipleMatchesWithoutOrdinal: self = .instructionAmbiguous
+        case .implicitReplacementAmbiguous: self = .implicitReplacementAmbiguous
+        case .protectedFactConflict, .protectedTokenRemovedWithoutAuthorization, .protectedTokenAddedWithoutAuthorization: self = .protectedFactConflict
+        case .unsupportedIntent: self = .unsupportedInstruction
+        case .responseTooLarge: self = .responseTooLarge
+        case .diffBudgetExceeded: self = .diffBudgetExceeded
+        case .severalParagraphs: self = .severalParagraphs
+        case .unclearDeletion: self = .unclearDeletion
+        default: self = .validationRejected
+        }
+    }
 }
 
 public struct ReviseProcessingResult: Equatable, Sendable {

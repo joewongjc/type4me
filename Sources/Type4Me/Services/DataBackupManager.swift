@@ -173,13 +173,19 @@ enum DataBackupManager {
 
     private static func copyDatabase(from source: URL, to target: URL) throws {
         var handle: OpaquePointer?
-        guard sqlite3_open_v2(source.path, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
+        // Not `SQLITE_OPEN_READONLY`, although nothing is written here: while a
+        // read-only connection in the same process is reading, the store's own
+        // writes fail with "disk I/O error" instead of "locked". SQLite only
+        // waits for the latter, so a dictation finished during the backup was
+        // lost.
+        guard sqlite3_open_v2(source.path, &handle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
               let handle
         else {
             sqlite3_close(handle)
             throw BackupError.databaseUnreadable(source.lastPathComponent)
         }
         defer { sqlite3_close(handle) }
+        sqlite3_busy_timeout(handle, 5000)
 
         let quoted = target.path.replacingOccurrences(of: "'", with: "''")
         guard sqlite3_exec(handle, "VACUUM INTO '\(quoted)';", nil, nil, nil) == SQLITE_OK else {

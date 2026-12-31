@@ -108,9 +108,9 @@ actor ReviseCoordinator {
     private var undoTicket: ReviseUndoTicket?
     private var expiryTask: Task<Void, Never>?
 
-    private let accessibilityClient: ReviseAccessibilityClient
-    private let replacementEngine: TrackedTextReplacementEngine
-    private let settingsStore: ReviseSettingsStore
+    private var accessibilityClient: ReviseAccessibilityClient
+    private var replacementEngine: TrackedTextReplacementEngine
+    private var settingsStore: ReviseSettingsStore
 
     init(
         accessibilityClient: ReviseAccessibilityClient = SystemReviseAccessibilityClient.shared,
@@ -486,4 +486,19 @@ actor ReviseCoordinator {
     func getLatestUndoTicketID() -> UUID? {
         undoTicket?.id
     }
+
+    #if DEBUG
+    /// Test seams: `prepareForRecording` needs a focused text field.
+    func beginTransactionForTesting(_ prepared: RevisePreparedTarget) {
+        transaction = ReviseTransaction(prepared: prepared, phase: .recording, startedAt: Date())
+    }
+    func isBusyForTesting() -> Bool { transaction != nil }
+    /// Lets the session's own coordinator work on a scripted text field.
+    func useForTesting(accessibilityClient: ReviseAccessibilityClient, settingsStore: ReviseSettingsStore) {
+        clearTarget()
+        self.accessibilityClient = accessibilityClient
+        replacementEngine = TrackedTextReplacementEngine(accessibilityClient: accessibilityClient)
+        self.settingsStore = settingsStore
+    }
+    #endif
 }

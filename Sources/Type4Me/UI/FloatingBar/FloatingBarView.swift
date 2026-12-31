@@ -591,6 +591,8 @@ struct FloatingBarView<S: FloatingBarState>: View {
         case .done:
             let textW = measure(presentedFeedbackMessage)
             var actionW: CGFloat = 0
+            // The filled symbols are wider than the plain checkmark.
+            let iconWidth = feedbackIcon == nil ? iconWidth : 24.0
             if presentedActivityKind == .revise && presentedShowsReviseUndo {
                 actionW = measure(L("撤销", "Undo")) + 22.0
             }

@@ -105,6 +105,27 @@ final class StepFunASRClientTests: XCTestCase {
         }.filter(\.isFinal).count, 1)
     }
 
+    /// The Mac stops reading at `.completed`, but the iPhone app reads on until it
+    /// disconnects, so the client itself must not replace the complete text.
+    func testUnfinishedTextAfterTheFinalIsIgnored() async throws {
+        let socket = MockStepFunWebSocket()
+        let client = makeClient(socket: socket)
+        try await connect(client, socket: socket)
+        let events = await client.events
+
+        try await client.endAudio()
+        await socket.push(#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"你好，世界"}"#)
+        await socket.push(#"{"type":"conversation.item.input_audio_transcription.delta","text":"你好，","stash":"世"}"#)
+        await socket.failReceive(with: URLError(.networkConnectionLost)) // Ends the stream.
+
+        var texts: [String] = []
+        for await event in events {
+            if case .transcript(let transcript) = event { texts.append(transcript.displayText) }
+        }
+        XCTAssertEqual(texts, ["你好，世界"])
+        await client.disconnect()
+    }
+
     func testTransportFailureBeforeReadyFailsConnect() async throws {
         let socket = MockStepFunWebSocket()
         let client = makeClient(socket: socket)

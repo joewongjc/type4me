@@ -35,7 +35,7 @@ final class VolcClosingTests: XCTestCase {
         let unflagged = try await retry(.unflagged)
         XCTAssertEqual(unflagged, "把链接发给我。")
         let silence = try await retry(.noSpeech)
-        XCTAssertNil(silence)
+        XCTAssertEqual(silence, "")
     }
 
     /// `receive` fails with the same error as after a regular close.
@@ -49,6 +49,88 @@ final class VolcClosingTests: XCTestCase {
         XCTAssertEqual(noCloseFrame, ["把链接", "把链接发给我。 (final)", "completed"])
         let noFlag = try await eventsAfterEndPacket(.unflagged)
         XCTAssertEqual(noFlag, ["把链接", "把链接发给我。", "completed"])
+    }
+
+    /// The real service has never been seen doing this, but unfinished text after
+    /// the last response used to replace the complete text.
+    func testUnfinishedTextAfterTheLastResponseIsIgnored() async throws {
+        let events = try await eventsAfterEndPacket(.lastResponseThenPartial)
+        XCTAssertEqual(events, ["把链接", "把链接发给我。 (final)", "completed"])
+        let retried = try await retry(.lastResponseThenPartial)
+        XCTAssertEqual(retried, "把链接发给我。")
+    }
+
+    /// Sending the end packet takes a moment here, so everything the server says
+    /// has arrived when the session begins to wait for the last response.
+    func testUnfinishedTextAfterTheLastResponseDoesNotShortenTheResult() async throws {
+        let server = try await LocalVolcServer.start(ending: .lastResponseThenPartial)
+        defer { server.stop() }
+        for short in [false, true] {
+            let client = RedirectedVolcClient(url: server.options.cloudProxyURL, endPacketDelay: .milliseconds(60))
+            try await client.connect(config: try config(), options: ASRRequestOptions())
+            let retries = OSAllocatedUnfairLock(initialState: 0)
+            let session = RecognitionSession()
+            await session.prepareRecordingStopForTesting(client: client, config: try config(), provider: .volcano) {
+                retries.withLock { $0 += 1 }
+                return nil
+            }
+            // `.ready` restarts the recording clock, which makes it a short recording.
+            if short { await session.ingestASREventForTesting(.ready) }
+            await session.stopRecording()
+            let text = await session.stoppedTextForTesting()
+            XCTAssertEqual(text, "把链接发给我。", "short=\(short)")
+            XCTAssertEqual(retries.withLock { $0 }, 0)
+        }
+    }
+
+    /// Sentences that are complete while the user is still speaking do not end
+    /// the text, not even if the service flagged them as its last response.
+    func testTheNextSentenceIsShownWhileSpeaking() async throws {
+        for flagged in [false, true] {
+            let server = try await LocalVolcServer.start(ending: .sentencesWhileSpeaking(flagged: flagged))
+            defer { server.stop() }
+            let client = VolcASRClient()
+            try await client.connect(config: try config(), options: server.options)
+            // Ends the stream, so that a missing event fails the test instead of blocking it.
+            let limit = Task {
+                try await Task.sleep(for: .seconds(5))
+                await client.disconnect()
+            }
+            defer { limit.cancel() }
+            var events = await client.events.makeAsyncIterator()
+            try await client.sendAudio(Data(count: 6400))
+            var seen: [String] = []
+            while seen.count < 3, case .transcript(let transcript)? = await events.next() {
+                seen.append(transcript.displayText)
+            }
+            XCTAssertEqual(seen, ["第一句。", "第一句。第二", "第一句。第二句"], "flagged=\(flagged)")
+            try await client.endAudio()
+            guard case .transcript(let last)? = await events.next() else { return XCTFail("No last response") }
+            XCTAssertEqual(last.displayText, "第一句。第二句。")
+            XCTAssertTrue(last.isFinal)
+            await client.disconnect()
+        }
+
+        // Flagged while speaking, but not after the end packet: the rest still counts.
+        let server = try await LocalVolcServer.start(ending: .flaggedOnlyWhileSpeaking)
+        defer { server.stop() }
+        let client = VolcASRClient()
+        try await client.connect(config: try config(), options: server.options)
+        let limit = Task {
+            try await Task.sleep(for: .seconds(5))
+            await client.disconnect()
+        }
+        defer { limit.cancel() }
+        var events = await client.events.makeAsyncIterator()
+        try await client.sendAudio(Data(count: 6400))
+        guard case .transcript(let first)? = await events.next() else { return XCTFail("No first sentence") }
+        XCTAssertEqual(first.displayText, "第一句。")
+        XCTAssertTrue(first.isFinal)
+        try await client.endAudio()
+        var rest: [String] = []
+        while case .transcript(let transcript)? = await events.next() { rest.append(transcript.displayText) }
+        XCTAssertEqual(rest, ["第一句。第二", "第一句。第二句。"])
+        await client.disconnect()
     }
 
     /// Issue #465: the retry used to go out without any hotwords. It follows the
@@ -230,9 +312,13 @@ final class VolcClosingTests: XCTestCase {
 private actor RedirectedVolcClient: SpeechRecognizer {
     private let client = VolcASRClient()
     private let url: String?
+    private let endPacketDelay: Duration
     nonisolated var finishesWithoutFinalTranscript: Bool { client.finishesWithoutFinalTranscript }
 
-    init(url: String?) { self.url = url }
+    init(url: String?, endPacketDelay: Duration = .zero) {
+        self.url = url
+        self.endPacketDelay = endPacketDelay
+    }
 
     var events: AsyncStream<RecognitionEvent> { get async { await client.events } }
     func connect(config: any ASRProviderConfig, options: ASRRequestOptions) async throws {
@@ -241,13 +327,16 @@ private actor RedirectedVolcClient: SpeechRecognizer {
         try await client.connect(config: config, options: options)
     }
     func sendAudio(_ data: Data) async throws { try await client.sendAudio(data) }
-    func endAudio() async throws { try await client.endAudio() }
+    func endAudio() async throws {
+        try await client.endAudio()
+        if endPacketDelay > .zero { try await Task.sleep(for: endPacketDelay) }
+    }
     func disconnect() async { await client.disconnect() }
 }
 
 /// Answers the end packet with the frames captured from the real service.
 private final class LocalVolcServer: @unchecked Sendable {
-    enum Ending: Sendable {
+    enum Ending: Sendable, Equatable {
         /// What the real service does: a partial, the full text flagged as the
         /// last response, then a close frame with code 1000.
         case regular
@@ -257,6 +346,14 @@ private final class LocalVolcServer: @unchecked Sendable {
         case unflagged
         /// The last response without a close frame, as behind some proxies.
         case lastResponseThenCut
+        /// Unfinished text after the last response, then a close frame.
+        case lastResponseThenPartial
+        /// A complete sentence and the beginning of the next one before the end
+        /// packet. `flagged` marks the first one as the last response.
+        case sentencesWhileSpeaking(flagged: Bool)
+        /// A sentence flagged as the last response before the end packet, and the
+        /// rest after it without the flag.
+        case flaggedOnlyWhileSpeaking
         /// A partial, then the connection drops.
         case cut
         /// No answer at all.
@@ -330,19 +427,38 @@ private final class LocalVolcServer: @unchecked Sendable {
                 send([packetTimeoutError()], on: connection) { connection.forceCancel() }
                 return
             }
+            func response(_ text: String, definite: Bool, flags: VolcMessageFlags) -> Data {
+                Self.response(text, definite: definite, flags: flags, compression: compression)
+            }
             let header = try? VolcHeader.decode(from: data)
             guard header?.messageType == .audioOnlyRequest, header?.flags == .lastPacketNoSequence else {
+                if case .sentencesWhileSpeaking(let flagged) = ending {
+                    send([
+                        response("第一句。", definite: true, flags: flagged ? .negativeSequenceLast : .positiveSequence),
+                        response("第一句。第二", definite: false, flags: .positiveSequence),
+                        response("第一句。第二句", definite: false, flags: .positiveSequence),
+                    ], on: connection) {}
+                } else if ending == .flaggedOnlyWhileSpeaking {
+                    send([response("第一句。", definite: true, flags: .negativeSequenceLast)], on: connection) {}
+                }
                 receive(on: connection, ending: ending, uploadKbps: uploadKbps, compression: compression)
                 return
             }
             if ending == .never { return }
-            func response(_ text: String, definite: Bool, flags: VolcMessageFlags) -> Data {
-                Self.response(text, definite: definite, flags: flags, compression: compression)
-            }
             var responses = [response("把链接", definite: false, flags: .positiveSequence)]
             switch ending {
             case .regular, .lastResponseThenCut:
                 responses.append(response("把链接发给我。", definite: true, flags: .negativeSequenceLast))
+            case .lastResponseThenPartial:
+                responses.append(response("把链接发给我。", definite: true, flags: .negativeSequenceLast))
+                responses.append(response("把链接发", definite: false, flags: .positiveSequence))
+            case .sentencesWhileSpeaking:
+                responses = [response("第一句。第二句。", definite: true, flags: .negativeSequenceLast)]
+            case .flaggedOnlyWhileSpeaking:
+                responses = [
+                    response("第一句。第二", definite: false, flags: .positiveSequence),
+                    response("第一句。第二句。", definite: true, flags: .positiveSequence),
+                ]
             case .noSpeech:
                 responses = [response("", definite: false, flags: .negativeSequenceLast)]
             case .unflagged:

@@ -146,6 +146,82 @@ final class ReviseCoordinatorTests: XCTestCase {
         }
     }
 
+    func testWholeDeletionRemovesOnlyTheTrackedTextAndCanBeUndone() async throws {
+        let prefix = "前面的字不能动。\n"
+        let injected = "我想吃香蕉。"
+        // With and without a control that accepts AXSelectedText writes.
+        for selectedTextSettable in [true, false] {
+            let fakeAX = FakeReviseAccessibilityClient(
+                element: dummyElement,
+                initialValue: prefix + injected
+            )
+            fakeAX.selectedTextSettable = selectedTextSettable
+            let settingsStore = ReviseSettingsStore(
+                fileURL: tempDirectory.appendingPathComponent("revise-settings.json"),
+                userDefaultsSuiteName: UUID().uuidString
+            )
+            let coordinator = ReviseCoordinator(accessibilityClient: fakeAX, settingsStore: settingsStore)
+            await coordinator.registerTarget(
+                context: TrackedInjectionContext(
+                    element: dummyElement,
+                    processIdentifier: 1234,
+                    bundleIdentifier: "com.apple.TextEdit",
+                    baselineValue: prefix + injected,
+                    injectedRange: NSRange(
+                        location: (prefix as NSString).length,
+                        length: (injected as NSString).length
+                    ),
+                    beforeSelectedRange: nil,
+                    afterSelectedRange: nil,
+                    placeholderCandidates: [],
+                    sourceText: injected,
+                    injectedText: injected,
+                    sourceRecordID: "rec_1",
+                    modeID: UUID()
+                ),
+                sourceModeKind: .direct
+            )
+            guard case .success(let prepared) = await coordinator.prepareForRecording() else {
+                return XCTFail("Expected prepare success")
+            }
+
+            let validation = ReviseOutputValidator.validate(
+                request: ReviseRequest(
+                    targetText: prepared.currentText,
+                    instruction: "整段删除。",
+                    controlKind: prepared.controlKind,
+                    sourceLanguage: ReviseLanguageProfile.detect(in: prepared.currentText),
+                    sourceModeKind: prepared.sourceModeKind
+                ),
+                rawModelResponse: """
+                {"schema_version":1,"intent":"delete","scope":{"kind":"whole","selector":null,"ordinal":null},\
+                "ambiguous":false,"external_action_requested":false,"result":""}
+                """,
+                candidateTransform: { TextOutputFormatter.format($0) }
+            )
+            guard case .accept = validation.decision else {
+                return XCTFail("Expected accept, got \(validation.decision)")
+            }
+            let candidate = try XCTUnwrap(validation.candidateText)
+            guard case .success = await coordinator.commit(
+                transactionID: prepared.transactionID,
+                candidate: candidate
+            ) else {
+                return XCTFail("Expected commit success")
+            }
+            XCTAssertEqual(fakeAX.currentValue, prefix)
+
+            // Undo pastes when the control does not accept AXSelectedText writes;
+            // keep the test away from the real clipboard.
+            fakeAX.selectedTextSettable = true
+            guard case .success(let restored) = await coordinator.undo() else {
+                return XCTFail("Expected undo success")
+            }
+            XCTAssertEqual(restored, injected)
+            XCTAssertEqual(fakeAX.currentValue, prefix + injected)
+        }
+    }
+
     func testUndoDuringActiveTransactionClearsTransaction() async throws {
         let initial = "明天开会。"
         let fakeAX = FakeReviseAccessibilityClient(element: dummyElement, initialValue: initial)

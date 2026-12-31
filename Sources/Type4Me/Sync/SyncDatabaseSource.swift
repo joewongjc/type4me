@@ -3,7 +3,7 @@ import SQLite3
 
 /// A store whose connection sync may borrow. Sync never opens a second
 /// connection to a live database: a write lock held by one would make the app's
-/// own insert fail and lose a dictation.
+/// own insert wait, and with it the end of a dictation.
 protocol SyncDatabaseHost: Actor {
     func withSyncDatabase<T: Sendable>(_ body: @Sendable (OpaquePointer) throws -> T) throws -> T
 }

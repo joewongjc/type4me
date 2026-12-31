@@ -424,7 +424,7 @@ private final class PasteFixture: @unchecked Sendable {
     }
 }
 
-private final class StubRunningApplication: NSRunningApplication, @unchecked Sendable {
+final class StubRunningApplication: NSRunningApplication, @unchecked Sendable {
     private let testBundleIdentifier: String
     private let testIsTerminated: Bool
 

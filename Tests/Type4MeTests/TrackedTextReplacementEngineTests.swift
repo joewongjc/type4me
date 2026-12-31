@@ -1,3 +1,4 @@
+import TestBootstrap
 import XCTest
 @testable import Type4Me
 
@@ -10,6 +11,8 @@ final class FakeReviseAccessibilityClient: ReviseAccessibilityClient, @unchecked
     /// Where `paste()` reads from. Must be the engine's own pasteboard.
     var pasteboard: NSPasteboard?
     var pasteHandler: (() -> Void)?
+    var onSetSelectedText: (() -> Void)?
+    var beforePaste: (() -> Void)?
 
     init(
         element: AXUIElement,
@@ -74,6 +77,7 @@ final class FakeReviseAccessibilityClient: ReviseAccessibilityClient, @unchecked
     }
 
     func setSelectedText(_ text: String, on element: AXUIElement) throws {
+        onSetSelectedText?()
         guard selectedTextApplies else { return }
         guard let range = currentSelectedRange else { return }
         let ns = currentValue as NSString
@@ -87,6 +91,7 @@ final class FakeReviseAccessibilityClient: ReviseAccessibilityClient, @unchecked
     }
 
     func paste() throws {
+        beforePaste?()
         if let handler = pasteHandler {
             handler()
             return
@@ -182,6 +187,11 @@ final class TrackedTextReplacementEngineTests: XCTestCase {
         fakeAX.selectedTextSettable = true
         fakeAX.selectedTextApplies = false
         fakeAX.pasteboard = pasteboard
+        var stayedHereAtPaste: Bool?
+        fakeAX.beforePaste = { [pasteboard = pasteboard!] in
+            stayedHereAtPaste = type4me_pasteboard_stays_on_this_mac(pasteboard)
+                && pasteboard.types?.contains(PasteboardHistoryPolicy.transientType) == true
+        }
 
         let engine = TrackedTextReplacementEngine(accessibilityClient: fakeAX, pasteboard: pasteboard)
         let req = TrackedTextReplacementRequest(
@@ -203,6 +213,8 @@ final class TrackedTextReplacementEngineTests: XCTestCase {
         XCTAssertEqual(success.afterFullValue, replacement)
         XCTAssertEqual(fakeAX.currentValue, replacement)
         XCTAssertEqual(pasteboard.string(forType: .string), "original")
+        XCTAssertEqual(stayedHereAtPaste, true)
+        XCTAssertTrue(type4me_pasteboard_stays_on_this_mac(pasteboard))
     }
 
     func testFailedFallbackRestoresOriginalSelection() async throws {

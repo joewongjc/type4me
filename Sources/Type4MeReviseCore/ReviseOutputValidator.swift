@@ -47,6 +47,18 @@ public enum ReviseOutputValidator {
         let instructionAnalysis = ReviseInstructionAnalyzer.analyze(request.instruction, targetText: request.targetText)
         var warnings: [ReviseValidationWarning] = []
 
+        // The app does not ask the model in this case. Whatever it answered must not
+        // replace the text.
+        if let rejection = instructionAnalysis.unclearDeletion {
+            return rejectResult(
+                request: request,
+                response: response,
+                rejection: rejection,
+                scopeKind: response.scope.kind,
+                warnings: warnings
+            )
+        }
+
         // Resolve deterministic local replacements before trusting any model
         // metadata or output. If the instruction and target identify exactly one
         // slot, the locally constructed candidate is safer and more reliable than
@@ -128,19 +140,32 @@ public enum ReviseOutputValidator {
             )
         }
 
-        let trimmedCandidate = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 4. Empty candidate handling. Punctuation alone counts as blank, unless the
+        // instruction names it as the replacement or the target has nothing else.
+        let isBlankCandidate = consists(of: blankCharacters, candidate)
+            || (!hasDeterministicLocalCandidate
+                && consists(of: blankCharacters.union(.punctuationCharacters), candidate)
+                && !consists(of: blankCharacters.union(.punctuationCharacters), request.targetText))
+        if isBlankCandidate != instructionAnalysis.allowsEmptyResult {
+            // Either the text would be lost without being asked for, or the model
+            // answers a deletion with something like "已删除" that must not be inserted.
+            return rejectResult(
+                request: request,
+                response: response,
+                rejection: isBlankCandidate ? .disallowedEmptyOutput : .intentMismatch,
+                scopeKind: response.scope.kind,
+                warnings: warnings
+            )
+        }
 
-        // 4. Empty candidate handling
-        if trimmedCandidate.isEmpty {
-            if !instructionAnalysis.allowsEmptyResult {
-                return rejectResult(
-                    request: request,
-                    response: response,
-                    rejection: .disallowedEmptyOutput,
-                    scopeKind: response.scope.kind,
-                    warnings: warnings
-                )
-            }
+        // A blank candidate that gets here is exactly what the user asked for, so the
+        // checks below that compare it with the target (language, scope, protected
+        // facts) do not apply: a complete deletion always loses the script and every
+        // fact.
+        let isAuthorizedWholeDeletion = isBlankCandidate
+        if isAuthorizedWholeDeletion {
+            // Whitespace from the model must not be left behind in place of the text.
+            candidate = ""
         }
 
         // 5. Single line constraint
@@ -181,7 +206,10 @@ public enum ReviseOutputValidator {
         }
 
         // 8. Answer / explanation / execution claims
-        if looksLikeAnswerOrExplanation(target: request.targetText, candidate: candidate) {
+        if looksLikeAnswerOrExplanation(target: request.targetText, candidate: candidate)
+            || (!hasDeterministicLocalCandidate && !isAuthorizedWholeDeletion && ReviseVagueDeletion.isAcknowledgement(
+                candidate, instruction: request.instruction, targetText: request.targetText
+            )) {
             return rejectResult(
                 request: request,
                 response: response,
@@ -201,7 +229,9 @@ public enum ReviseOutputValidator {
         }
 
         // 9. Language change check
-        if !instructionAnalysis.allowsLanguageChange && response.intent != .translate {
+        if !isAuthorizedWholeDeletion
+            && !instructionAnalysis.allowsLanguageChange
+            && response.intent != .translate {
             if didChangePrimaryScript(target: request.targetText, candidate: candidate) {
                 return rejectResult(
                     request: request,
@@ -213,9 +243,11 @@ public enum ReviseOutputValidator {
             }
         }
 
-        // 10. Model scope resolution. A deterministic local range takes
-        // precedence, so model scope is advisory in that case.
-        let scopeResolution = ReviseScopeResolver.resolve(scope: response.scope, targetText: request.targetText)
+        // 10. Model scope resolution. A deterministic local range or an explicit
+        // whole deletion takes precedence, so model scope is advisory in that case.
+        let scopeResolution = isAuthorizedWholeDeletion
+            ? .whole
+            : ReviseScopeResolver.resolve(scope: response.scope, targetText: request.targetText)
         if localAuthRanges == nil {
             if case .ambiguous(let failure) = scopeResolution {
                 let rejection: ReviseRejection
@@ -294,14 +326,16 @@ public enum ReviseOutputValidator {
         }
 
         // 12. Protected facts validation
-        let factsResult = ReviseProtectedFactAnalyzer.validateFacts(
-            target: request.targetText,
-            candidate: candidate,
-            instruction: request.instruction,
-            analysis: instructionAnalysis,
-            scopeResolution: scopeResolution,
-            authorizedRanges: localAuthRanges
-        )
+        let factsResult: Result<Void, ReviseRejection> = isAuthorizedWholeDeletion
+            ? .success(())
+            : ReviseProtectedFactAnalyzer.validateFacts(
+                target: request.targetText,
+                candidate: candidate,
+                instruction: request.instruction,
+                analysis: instructionAnalysis,
+                scopeResolution: scopeResolution,
+                authorizedRanges: localAuthRanges
+            )
         if case .failure(let rejection) = factsResult {
             return rejectResult(
                 request: request,
@@ -340,6 +374,13 @@ public enum ReviseOutputValidator {
             decision: .accept(warnings: warnings),
             trace: trace
         )
+    }
+
+    /// Whitespace and invisible characters such as a zero-width space.
+    private static let blankCharacters = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
+
+    private static func consists(of characters: CharacterSet, _ text: String) -> Bool {
+        text.unicodeScalars.allSatisfy(characters.contains)
     }
 
     private static func candidateByApplyingLocalReplacement(

@@ -42,6 +42,25 @@ final class SentenceFinalStopTests: XCTestCase {
         XCTAssertLessThan(result.elapsed, .milliseconds(8500)) // 2 s + 5 s drain
     }
 
+    /// After Escape the wait for later words counts towards the 3 seconds that a
+    /// cancelled recording has, and the next recording ends it at once.
+    func testEscapeLimitsTheWaitForLaterWords() async throws {
+        let words = try await stop(replies: [["第一句。", "第二句。"]], pressesEscape: true)
+        XCTAssertEqual(words.text, "第一句。第二句。")
+        XCTAssertLessThan(words.elapsed, .seconds(1))
+
+        let silent = try await stop(replies: [], completes: false, pressesEscape: true)
+        XCTAssertEqual(silent.text, "第一句。")
+        XCTAssertEqual(silent.retries, 0)
+        XCTAssertGreaterThan(silent.elapsed, .milliseconds(2900))
+        XCTAssertLessThan(silent.elapsed, .milliseconds(3700))
+
+        let next = try await stop(replies: [], completes: false, pressesEscape: true, nextRecordingAfter: .milliseconds(370))
+        XCTAssertEqual(next.text, "第一句。")
+        XCTAssertEqual(next.retries, 0)
+        XCTAssertLessThan(next.elapsed, .milliseconds(870))
+    }
+
     func testOtherClientsStillEndOnTheirFinal() async throws {
         let result = try await stop(replies: [], completes: false, marksEverySentenceFinal: false)
         XCTAssertEqual(result.text, "第一句。")
@@ -61,7 +80,8 @@ final class SentenceFinalStopTests: XCTestCase {
 
     /// `replies` are the confirmed sentences of each final sent after the end packet.
     private func stop(
-        replies: [[String]], completes: Bool = true, marksEverySentenceFinal: Bool = true, short: Bool = false
+        replies: [[String]], completes: Bool = true, marksEverySentenceFinal: Bool = true, short: Bool = false,
+        pressesEscape: Bool = false, nextRecordingAfter: Duration? = nil
     ) async throws -> (text: String?, retries: Int, elapsed: Duration) {
         let retries = OSAllocatedUnfairLock(initialState: 0)
         let config = try XCTUnwrap(DeepgramASRConfig(credentials: ["apiKey": "test-not-used"]))
@@ -82,6 +102,13 @@ final class SentenceFinalStopTests: XCTestCase {
             await session.ingestASREventForTesting(.transcript(.sentences(["第一句。"])))
         }
         let start = ContinuousClock.now
+        if pressesEscape { await session.abortInjection() }
+        if let nextRecordingAfter {
+            Task {
+                try await Task.sleep(for: nextRecordingAfter)
+                await session.finishCancelledRecordingEarly()
+            }
+        }
         await session.stopRecording()
         let elapsed = ContinuousClock.now - start
         return (await session.stoppedTextForTesting(), retries.withLock { $0 }, elapsed)
