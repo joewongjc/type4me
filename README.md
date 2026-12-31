@@ -46,13 +46,13 @@ iPhone 上的 Type4Me 是一个语音键盘：切到 Type4Me，按住说话、�
     <td width="25%"><img src="docs/screenshots/ios-keyboard.png" alt="键盘：按住说话，松手出字" /></td>
     <td width="25%"><img src="docs/screenshots/ios-home.png" alt="首页：用量与我的模式" /></td>
     <td width="25%"><img src="docs/screenshots/ios-settings.png" alt="设置：识别、模型与词汇" /></td>
-    <td width="25%"><img src="docs/screenshots/ios-import.png" alt="扫码同步 Mac 上的配置" /></td>
+    <td width="25%"><img src="docs/screenshots/ios-import.png" alt="勾选要从 Mac 同步的内容" /></td>
   </tr>
   <tr>
     <td align="center"><sub>键盘：按住说话，松手出字</sub></td>
     <td align="center"><sub>首页：用量与我的模式</sub></td>
     <td align="center"><sub>设置：识别、模型与词汇</sub></td>
-    <td align="center"><sub>扫码同步 Mac 上的配置</sub></td>
+    <td align="center"><sub>勾选要从 Mac 同步的内容</sub></td>
   </tr>
 </table>
 
@@ -90,7 +90,7 @@ iPhone 上的 Type4Me 是一个语音键盘：切到 Type4Me，按住说话、�
 - **词汇管理**：热词提高专有名词的识别率，片段替换可以把「我的邮箱」换成真实地址。装上 [type4me-vocab-skill](https://github.com/joewongjc/type4me-vocab-skill) 后，对 AI Agent 说一句「Qwen3.5 不要识别成 Queen 3.5」，它会帮你把词库维护好。
 - **菜单栏控制中心**：在菜单栏查看录音状态，切换模式、麦克风、识别引擎、文本处理模型和翻译目标语言。
 - **录音显示按模式定制**：为每种模式设置独立的录音球、录音条和提示；也可以拖动录音条到屏幕上的合适位置并吸附边缘。
-- **历史与用量**：保存每次的原始识别和处理结果，支持搜索和导出 CSV；用量看板按模型统计 Token、预估费用和耗时。首页显示输入时长、字数和活跃热力图。
+- **历史与用量**：保存每次的原始识别和处理结果，支持搜索和导出 CSV；用量看板按模型统计 Token、预估费用和耗时。首页显示输入时长、字数和累计字数曲线。
 - **多台 Mac 同步**：历史记录、随便问对话、模式、词汇和设置通过你自己的 iCloud 在多台 Mac 之间保持一致，不经过 Type4Me 服务器，也不用另设密码。
 - **本地备份**：每天自动备份历史、模式、词汇、快捷键和配置，保留最近 7 份。
 - **URL Scheme**：用 `type4me://toggle` 等命令接入 Stream Deck、快捷指令、Raycast、Alfred 或脚本，后台调用不会抢走焦点。见 [命令参考](docs/usage/url-scheme.md)。
@@ -241,7 +241,7 @@ Examples and use cases for each mode: [Modes & Features](docs/usage/modes.en.md)
 - **Vocabulary**: hotwords improve recognition of names and jargon; snippets expand phrases like "my email" into the real address. With [type4me-vocab-skill](https://github.com/joewongjc/type4me-vocab-skill) installed, tell your AI agent "don't transcribe Qwen3.5 as Queen 3.5" and it maintains your vocabulary for you.
 - **Menu bar control center**: see recording status and switch mode, microphone, speech engine, LLM and translation target from the menu bar.
 - **Recording display per mode**: choose a different orb, bar style and hints for each mode, then drag the recording bar where it works best and snap it to screen edges.
-- **History & usage**: every raw transcript and processed result is saved, searchable and exportable to CSV; the usage dashboard tracks tokens, estimated cost and latency per model. The home page shows time spoken, word count and an activity heatmap.
+- **History & usage**: every raw transcript and processed result is saved, searchable and exportable to CSV; the usage dashboard tracks tokens, estimated cost and latency per model. The home page shows time spoken, word count and a chart of your total characters over time.
 - **Sync between Macs**: history, Ask Anything conversations, modes, vocabulary and settings stay the same on all your Macs through your own iCloud, with no Type4Me server and no extra password.
 - **Local backups**: history, modes, vocabulary, hotkeys and settings are snapshotted daily; the latest seven are kept.
 - **URL Scheme**: drive recording from Stream Deck, Shortcuts, Raycast, Alfred or scripts with commands like `type4me://toggle`, without stealing focus. See the [command reference](docs/usage/url-scheme.en.md).
