@@ -107,14 +107,15 @@ struct SonioxASRConfig: ASRProviderConfig, Sendable {
         self.language = Self.normalizedLanguage(credentials["language"])
     }
 
-    /// Lowercases and dedupes codes separated by commas or spaces; anything
+    /// Lowercases and dedupes codes separated by commas or spaces. Soniox takes
+    /// plain language codes, so `de-DE` or `zh_Hans` counts as `de` or `zh`. Anything
     /// that isn't a 2-3 letter code is dropped, and nothing left means the default.
     static func normalizedLanguage(_ raw: String?) -> String {
         let value = sanitized(raw)?.lowercased() ?? ""
         if value == autoLanguage { return autoLanguage }
         var codes: [String] = []
         for part in value.split(whereSeparator: { $0 == "," || $0 == "，" || $0.isWhitespace }) {
-            let code = String(part)
+            let code = String(part.prefix { $0 != "-" && $0 != "_" })
             guard (2...3).contains(code.count),
                   code.allSatisfy({ ("a"..."z").contains($0) }),
                   !codes.contains(code)
