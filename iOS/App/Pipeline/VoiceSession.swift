@@ -42,6 +42,8 @@ final class VoiceSession: ObservableObject {
         let mode: DictationMode
         let startedAt = Date()
         let historyID = UUID()
+        /// Set when recording ends so history excludes upload and LLM time.
+        var durationSeconds: TimeInterval?
         var chunks: AsyncStream<Data>.Continuation?
         var client: (any SpeechRecognizer)?
         /// False for services that upload the whole recording at the end.
@@ -402,6 +404,7 @@ final class VoiceSession: ObservableObject {
         guard current === run, status == .recording else { return }
         run.maxDurationTask?.cancel()
         run.maxDurationTask = nil
+        run.durationSeconds = max(0, Date().timeIntervalSince(run.startedAt))
         let tail = microphone.endForwarding()
         if !tail.isEmpty { run.chunks?.yield(tail) }
         run.chunks?.finish()
@@ -533,7 +536,7 @@ final class VoiceSession: ObservableObject {
         if let text {
             history.add(HistoryEntry(
                 id: run.historyID, mode: run.mode, rawText: raw, finalText: text,
-                delivered: .inserted, note: error
+                delivered: .inserted, note: error, durationSeconds: run.durationSeconds
             ))
             deliveredRuns[run.requestID] = run.historyID
         }
