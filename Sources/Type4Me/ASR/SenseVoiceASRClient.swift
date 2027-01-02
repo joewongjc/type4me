@@ -77,6 +77,24 @@ actor SenseVoiceASRClient: SpeechRecognizer {
 
     /// Whether a partial recognition is currently running in the background.
     private var partialRecognitionInFlight = false
+
+    /// Restarting 1.7B to the standard model must finish inside this window.
+    /// RecognitionSession allows the sherpa client 125 s; the rest is left
+    /// for `/transcribe`.
+    static let calibrationEndpointDeadline: Duration = .seconds(30)
+    static let calibrationOverallBudget: Duration = .seconds(115)
+
+    #if DEBUG
+    /// Test overrides so calibration can run without models or a live server.
+    private var testCalibrationEnabled: Bool?
+    private var testPortAvailable: Bool?
+    private var testEndpointDeadline: Duration?
+    private var testOverallBudget: Duration?
+    private var testEndpointResolver: (@Sendable () async throws -> Int)?
+    private var testTranscribe: (@Sendable (Data, Int) async -> String?)?
+    private var testBackgroundStart: (@Sendable () async -> Void)?
+    private(set) var testBackgroundStartCount = 0
+    #endif
     /// Set to true in endAudio() to reject late-arriving partial results.
     private var finalized = false
     /// Number of confirmed segment decodes currently in flight.
@@ -635,14 +653,45 @@ actor SenseVoiceASRClient: SpeechRecognizer {
     }
 
     private func runQwen3Calibration(fallbackText: String) async -> String? {
-        let qwen3Enabled = UserDefaults.standard.object(forKey: "tf_qwen3FinalEnabled") as? Bool ?? true
-        guard qwen3Enabled, let port = SenseVoiceServerManager.currentQwen3Port, allAudioData.count > 3200 else {
-            DebugFileLogger.log("Qwen3 calibration skipped: enabled=\(qwen3Enabled) port=\(SenseVoiceServerManager.currentQwen3Port ?? -1) bytes=\(allAudioData.count)")
+        let qwen3Enabled = qwen3CalibrationEnabled
+        guard qwen3Enabled, allAudioData.count > 3200 else {
+            DebugFileLogger.log("Qwen3 calibration skipped: enabled=\(qwen3Enabled) bytes=\(allAudioData.count)")
+            return nil
+        }
+
+        // A missing port used to skip calibration immediately. Launching here
+        // would hold endAudio for a cold start and can exhaust the 125 s
+        // sherpa budget, dropping a good SenseVoice result.
+        guard calibrationServerPortExists else {
+            DebugFileLogger.log("Qwen3 calibration skipped: no server port")
+            kickBackgroundStandardServerStart()
+            return nil
+        }
+
+        let overallDeadline = ContinuousClock.now + calibrationOverallBudget
+        let endpointBudget = min(calibrationEndpointDeadline, overallDeadline - ContinuousClock.now)
+        guard endpointBudget > .zero else { return nil }
+
+        let port: Int
+        switch await resolveStandardCalibrationEndpoint(deadline: endpointBudget) {
+        case .port(let resolved):
+            port = resolved
+        case .failed:
+            DebugFileLogger.log("Qwen3 calibration skipped: standard server unavailable")
+            logger.info("Qwen3 calibration skipped, keeping SenseVoice text")
+            return nil
+        }
+
+        let remaining = overallDeadline - ContinuousClock.now
+        guard remaining > .zero else {
+            DebugFileLogger.log("Qwen3 calibration skipped: no budget left for /transcribe")
             return nil
         }
 
         DebugFileLogger.log("Qwen3 calibration starting (\(allAudioData.count) bytes)")
-        guard let calibratedText = await qwen3Calibrate(audio: allAudioData, port: port) else {
+        guard let calibratedText = await qwen3Calibrate(
+            audio: allAudioData, port: port, timeout: remaining
+        ) else {
             DebugFileLogger.log("Qwen3 calibration failed, using fallback")
             return nil
         }
@@ -661,22 +710,132 @@ actor SenseVoiceASRClient: SpeechRecognizer {
         return sanitizedText
     }
 
-    private func qwen3Calibrate(audio: Data, port: Int) async -> String? {
-        let url = URL(string: "http://127.0.0.1:\(port)/transcribe")!
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        request.httpBody = audio
-        request.timeoutInterval = 120  // 10 min audio needs ~60-90s on M1/M2
-        do {
-            let (data, _) = try await URLSession.shared.data(for: request)
-            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let text = json["text"] as? String, !text.isEmpty else { return nil }
-            return text
-        } catch {
-            logger.error("Qwen3 calibration failed: \(error.localizedDescription)")
-            return nil
+    private var qwen3CalibrationEnabled: Bool {
+        #if DEBUG
+        if let testCalibrationEnabled { return testCalibrationEnabled }
+        #endif
+        return UserDefaults.standard.object(forKey: "tf_qwen3FinalEnabled") as? Bool ?? true
+    }
+
+    private var calibrationServerPortExists: Bool {
+        #if DEBUG
+        if let testPortAvailable { return testPortAvailable }
+        #endif
+        return SenseVoiceServerManager.currentQwen3Port != nil
+    }
+
+    private var calibrationEndpointDeadline: Duration {
+        #if DEBUG
+        if let testEndpointDeadline { return testEndpointDeadline }
+        #endif
+        return Self.calibrationEndpointDeadline
+    }
+
+    private var calibrationOverallBudget: Duration {
+        #if DEBUG
+        if let testOverallBudget { return testOverallBudget }
+        #endif
+        return Self.calibrationOverallBudget
+    }
+
+    private func kickBackgroundStandardServerStart() {
+        #if DEBUG
+        if testCalibrationEnabled != nil {
+            testBackgroundStartCount += 1
+            if let testBackgroundStart {
+                Task { await testBackgroundStart() }
+            }
+            return
         }
+        #endif
+        Task {
+            try? await SenseVoiceServerManager.shared.start()
+        }
+    }
+
+    private enum EndpointResolution: Sendable {
+        case port(Int)
+        case failed
+    }
+
+    /// Resolve the standard calibration port only when audio is about to be
+    /// sent. Streaming preview never waits on this check. The wait is a hard
+    /// deadline: a hung `start()` or health check cannot pin `endAudio`.
+    private func resolveStandardCalibrationEndpoint(deadline: Duration) async -> EndpointResolution {
+        let resolver: @Sendable () async throws -> Int
+        #if DEBUG
+        if let testEndpointResolver {
+            resolver = testEndpointResolver
+        } else {
+            resolver = { try await SenseVoiceServerManager.shared.ensureStandardQwen3Endpoint() }
+        }
+        #else
+        resolver = { try await SenseVoiceServerManager.shared.ensureStandardQwen3Endpoint() }
+        #endif
+        let resolved = await awaitWithHardDeadline(deadline) {
+            do {
+                return EndpointResolution.port(try await resolver())
+            } catch {
+                return EndpointResolution.failed
+            }
+        }
+        return resolved ?? .failed
+    }
+
+    #if DEBUG
+    func configureStandardCalibrationTest(
+        enabled: Bool = true,
+        portAvailable: Bool = true,
+        endpointDeadline: Duration? = nil,
+        overallBudget: Duration? = nil,
+        resolveEndpoint: @escaping @Sendable () async throws -> Int,
+        transcribe: @escaping @Sendable (Data, Int) async -> String?,
+        backgroundStart: (@Sendable () async -> Void)? = nil
+    ) {
+        testCalibrationEnabled = enabled
+        testPortAvailable = portAvailable
+        testEndpointDeadline = endpointDeadline
+        testOverallBudget = overallBudget
+        testEndpointResolver = resolveEndpoint
+        testTranscribe = transcribe
+        testBackgroundStart = backgroundStart
+        testBackgroundStartCount = 0
+    }
+
+    func seedCalibrationAudioForTest(_ audio: Data) {
+        allAudioData = audio
+    }
+
+    func runQwen3CalibrationForTest(fallbackText: String) async -> String? {
+        await runQwen3Calibration(fallbackText: fallbackText)
+    }
+    #endif
+
+    private func qwen3Calibrate(audio: Data, port: Int, timeout: Duration) async -> String? {
+        let timeoutSeconds = max(0.05, timeout / .seconds(1))
+        #if DEBUG
+        if let testTranscribe {
+            return await awaitWithHardDeadline(timeout) {
+                await testTranscribe(audio, port)
+            } ?? nil
+        }
+        #endif
+        return await awaitWithHardDeadline(timeout) {
+            let url = URL(string: "http://127.0.0.1:\(port)/transcribe")!
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+            request.httpBody = audio
+            request.timeoutInterval = timeoutSeconds
+            do {
+                let (data, _) = try await URLSession.shared.data(for: request)
+                guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let text = json["text"] as? String, !text.isEmpty else { return nil }
+                return text
+            } catch {
+                return nil
+            }
+        } ?? nil
     }
 
     // MARK: - Audio Conversion
@@ -688,6 +847,42 @@ actor SenseVoiceASRClient: SpeechRecognizer {
             let int16Ptr = raw.bindMemory(to: Int16.self)
             return (0..<sampleCount).map { Float(int16Ptr[$0]) / 32768.0 }
         }
+    }
+}
+
+/// Returns as soon as `operation` finishes or `timeout` elapses. The operation
+/// runs in an unstructured task so a hung await cannot delay the deadline.
+private func awaitWithHardDeadline<T: Sendable>(
+    _ timeout: Duration,
+    operation: @escaping @Sendable () async -> T
+) async -> T? {
+    await withCheckedContinuation { continuation in
+        let once = HardDeadlineResume(continuation)
+        Task {
+            let value = await operation()
+            once.resume(value)
+        }
+        Task {
+            try? await Task.sleep(for: timeout)
+            once.resume(nil)
+        }
+    }
+}
+
+private final class HardDeadlineResume<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T?, Never>?
+
+    init(_ continuation: CheckedContinuation<T?, Never>) {
+        self.continuation = continuation
+    }
+
+    func resume(_ value: T?) {
+        lock.lock()
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume(returning: value)
     }
 }
 

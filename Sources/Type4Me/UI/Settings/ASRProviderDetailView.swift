@@ -29,7 +29,15 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
     @State private var qwen3Toggling = false
     @AppStorage("tf_qwen3FinalEnabled") private var qwen3FinalEnabled = true
     @AppStorage("tf_sensevoiceEnabled") private var sensevoiceEnabled = true
+    @AppStorage(LocalASREngine.defaultsKey) private var localEngineRaw = LocalASREngine.standard.rawValue
     @State private var qwen3StartError: String?
+    @State private var qwen3LargeInstaller = Qwen3LargeModelInstaller.shared
+
+    /// The 1.7B single-model engine is selected and installed, so the
+    /// standard SenseVoice / Qwen3 0.6B toggles do not apply.
+    private var isQwen3LargeActive: Bool {
+        localEngineRaw == LocalASREngine.qwen3Large.rawValue && qwen3LargeInstaller.state == .installed
+    }
 
     private var currentASRFields: [CredentialField] {
         ASRProviderRegistry.configType(for: provider)?.credentialFields ?? []
@@ -766,6 +774,8 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
                         isToggling: false,
                         onToggle: toggleSenseVoice
                     )
+                    .disabled(isQwen3LargeActive)
+                    .opacity(isQwen3LargeActive ? 0.45 : 1)
 
                     #if arch(arm64)
                     if hasQwen3ASR {
@@ -780,6 +790,14 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
                             errorMessage: qwen3StartError,
                             onToggle: toggleQwen3
                         )
+                        .disabled(isQwen3LargeActive)
+                        .opacity(isQwen3LargeActive ? 0.45 : 1)
+                    }
+                    if isQwen3LargeActive {
+                        Text(Qwen3LargeSettingsCopy.standardEnginesInactive)
+                            .font(.system(size: 10))
+                            .foregroundStyle(TF.settingsTextSecondary)
+                            .padding(.bottom, 8)
                     }
                     #endif
                 } else {
@@ -800,7 +818,13 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
                 }
             }
 
-            if localModelAvailable && !sensevoiceEnabled && !qwen3FinalEnabled {
+            #if arch(arm64)
+            if localModelAvailable && hasQwen3ASR {
+                Qwen3LargeModelCard(isLocalProviderDefault: isDefault)
+            }
+            #endif
+
+            if localModelAvailable && !sensevoiceEnabled && !qwen3FinalEnabled && !isQwen3LargeActive {
                 Text(L("至少需要启用一个本地引擎", "At least one local engine must be enabled"))
                     .font(.system(size: 11))
                     .foregroundStyle(TF.settingsAccentAmber)
@@ -947,12 +971,29 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
             let mgr = SenseVoiceServerManager.shared
             guard !Task.isCancelled else { return }
             let start = ContinuousClock.now
-            let qwen3Healthy = await mgr.isHealthy()
+            let engine = LocalASREngine.effective
+            let qwen3Healthy: Bool
+            var wrongModel = false
+            if engine == .qwen3Large {
+                // The single-model engine must be served by the installed 1.7B model.
+                var health: SenseVoiceServerManager.Health?
+                if let port = SenseVoiceServerManager.currentQwen3Port {
+                    health = await SenseVoiceServerManager.health(port: port)
+                }
+                qwen3Healthy = SenseVoiceServerManager.healthMatches(
+                    health, engine: engine, expectedLargeModelPath: Qwen3LargeModel.installedModelPath()
+                )
+                wrongModel = health != nil && !qwen3Healthy
+            } else {
+                qwen3Healthy = await mgr.isHealthy()
+            }
             let latency = ContinuousClock.now - start
             guard !Task.isCancelled else { return }
             if qwen3Healthy {
                 asrTestStatus = .success(latency)
                 onTestSucceeded?(latency)
+            } else if wrongModel {
+                asrTestStatus = .failed(Qwen3LargeASRError.wrongModelLoaded.localizedDescription)
             } else {
                 let q3Port = SenseVoiceServerManager.currentQwen3Port
                 if q3Port == nil {
