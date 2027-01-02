@@ -509,6 +509,52 @@ final class DoubaoChatClientTests: XCTestCase {
         XCTAssertEqual(streamed["reasoning_effort"] as? String, "high")
     }
 
+    func testReasoningEffortOptionsValues() throws {
+        let field = try XCTUnwrap(
+            OpenAICompatibleLLMConfig<CustomLLMTag>.credentialFields.first { $0.key == "reasoningEffort" }
+        )
+        XCTAssertEqual(field.options.map(\.value), ["", "none", "minimal", "low", "medium", "high", "xhigh", "max"])
+    }
+
+    func testReasoningEffortOptionsAreLocalized() throws {
+        func reasoningEffortField() throws -> CredentialField {
+            try XCTUnwrap(
+                OpenAICompatibleLLMConfig<CustomLLMTag>.credentialFields.first { $0.key == "reasoningEffort" }
+            )
+        }
+        let previousLanguage = UserDefaults.standard.string(forKey: "tf_language")
+        defer {
+            if let previousLanguage { UserDefaults.standard.set(previousLanguage, forKey: "tf_language") }
+            else { UserDefaults.standard.removeObject(forKey: "tf_language") }
+        }
+
+        UserDefaults.standard.set("zh", forKey: "tf_language")
+        let zhField = try reasoningEffortField()
+        XCTAssertTrue(zhField.options.allSatisfy { !$0.label.isEmpty })
+        XCTAssertEqual(zhField.options.first { $0.value == "xhigh" }?.label, "超高（xhigh）")
+        XCTAssertEqual(zhField.options.first { $0.value == "max" }?.label, "最高（max）")
+
+        UserDefaults.standard.set("en", forKey: "tf_language")
+        let enField = try reasoningEffortField()
+        XCTAssertTrue(enField.options.allSatisfy { !$0.label.isEmpty })
+        XCTAssertEqual(enField.options.first { $0.value == "xhigh" }?.label, "Extra High (xhigh)")
+        XCTAssertEqual(enField.options.first { $0.value == "max" }?.label, "Max")
+    }
+
+    func testCustomProviderSendsXHighAndMaxReasoningEffortOnBothRequestPaths() async throws {
+        for effort in ["xhigh", "max"] {
+            let polish = try await sentRequestBody(
+                provider: .custom, config: try customConfig(reasoningEffort: effort), streaming: false
+            )
+            XCTAssertEqual(polish["reasoning_effort"] as? String, effort)
+
+            let streamed = try await sentRequestBody(
+                provider: .custom, config: try customConfig(reasoningEffort: effort), streaming: true
+            )
+            XCTAssertEqual(streamed["reasoning_effort"] as? String, effort)
+        }
+    }
+
     func testCustomProviderOmitsReasoningEffortWhenNotSet() async throws {
         let body = try await sentRequestBody(
             provider: .custom, config: try customConfig(reasoningEffort: nil), streaming: false
