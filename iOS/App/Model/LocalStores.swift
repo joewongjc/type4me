@@ -9,6 +9,15 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
     /// Inserted into the text field, or only copied because the field changed.
     var delivered: Delivery
     var note: String?
+    /// Measured talking duration in seconds; nil on entries saved before tracking.
+    var durationSeconds: TimeInterval?
+
+    /// Measured talking duration, falling back to an estimate at 200 chars/min
+    /// for entries saved before duration tracking (same assumption as StatsCard).
+    var talkedSeconds: TimeInterval {
+        if let durationSeconds, durationSeconds >= 0 { return durationSeconds }
+        return Double(finalText.count) / 200.0 * 60.0
+    }
 
     enum Delivery: String, Codable {
         case inserted
@@ -70,6 +79,17 @@ final class HistoryStore: ObservableObject {
 
     var totalCharacterCount: Int {
         entries.filter { $0.delivered != .failed }.reduce(0) { $0 + $1.finalText.count }
+    }
+
+    var todayTalkedSeconds: TimeInterval {
+        let calendar = Calendar.current
+        return entries
+            .filter { calendar.isDateInToday($0.date) && $0.delivered != .failed }
+            .reduce(0) { $0 + $1.talkedSeconds }
+    }
+
+    var totalTalkedSeconds: TimeInterval {
+        entries.filter { $0.delivered != .failed }.reduce(0) { $0 + $1.talkedSeconds }
     }
 
     private func persist() {

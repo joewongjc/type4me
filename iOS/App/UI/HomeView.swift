@@ -291,8 +291,8 @@ struct StatsCard: View {
     var body: some View {
         Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 16) {
             GridRow {
-                stat("sun.max", chars(history.todayCharacterCount), L("今天", "Today"))
-                stat("mic", chars(history.totalCharacterCount), L("累计", "All time"))
+                stat("sun.max", durationText(history.todayTalkedSeconds), L("今天", "Today"))
+                stat("mic", durationText(history.totalTalkedSeconds), L("累计", "All time"))
             }
             GridRow {
                 let count = history.entries.filter { $0.delivered != .failed }.count.formatted()
@@ -306,15 +306,21 @@ struct StatsCard: View {
     }
 
     private var savedText: String {
-        let minutes = savedMinutes
+        Self.minutesText(savedMinutes)
+    }
+
+    private func durationText(_ seconds: TimeInterval) -> String {
+        if seconds <= 0 { return L("0 分钟", "0 min") }
+        let minutes = Int((seconds / 60).rounded())
+        if minutes < 1 { return L("< 1 分钟", "< 1 min") }
+        return Self.minutesText(minutes)
+    }
+
+    private static func minutesText(_ minutes: Int) -> String {
         if minutes < 60 { return L("\(minutes) 分钟", "\(minutes) min") }
         let hours = minutes / 60, rest = minutes % 60
         if rest == 0 { return L("\(hours) 小时", "\(hours) hr") }
         return L("\(hours) 小时 \(rest) 分", "\(hours) hr \(rest) min")
-    }
-
-    private func chars(_ count: Int) -> String {
-        L("\(count.formatted()) 字", "\(count.formatted()) chars")
     }
 
     private func stat(_ symbol: String, _ value: String, _ label: String) -> some View {
