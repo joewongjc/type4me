@@ -38,6 +38,8 @@
 		<key>NSExtensionPrincipalClass</key>
 		<string>$(PRODUCT_MODULE_NAME).KeyboardViewController</string>
 	</dict>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>只在你按住键盘上的麦克风说话时录音，把声音转成文字。其他时候不开麦克风。 Records only while you hold the mic on the keyboard, to turn your speech into text. The mic is off the rest of the time.</string>
 	<key>T4MAppGroup</key>
 	<string>group.$(T4M_BUNDLE_ID_PREFIX).ios</string>
 	<key>T4MURLScheme</key>

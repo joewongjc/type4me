@@ -22,4 +22,19 @@ final class KeyboardReleaseTests: XCTestCase {
         }
         XCTAssertEqual(kept.count, 3)
     }
+
+    /// In-keyboard recording puts its web view next to the panel.
+    func testNothingElseStaysInTheKeptView() {
+        var kept: UIView?
+        weak var recorder: UIView?
+        autoreleasepool {
+            let keyboard = KeyboardViewController()
+            let added = UIView()
+            keyboard.view.insertSubview(added, at: 0)
+            kept = keyboard.view
+            recorder = added
+        }
+        XCTAssertNotNil(kept)
+        XCTAssertNil(recorder, "The recording view should be gone with its controller")
+    }
 }

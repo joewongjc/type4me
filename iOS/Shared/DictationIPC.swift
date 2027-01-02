@@ -1,11 +1,19 @@
 import Foundation
 
-// The keyboard cannot record audio, so every dictation runs in the app while
-// it sits in the background. The two processes talk through files in the App
+// The keyboard process cannot open the microphone, so every dictation runs in
+// the app while it sits in the background. The two processes talk through files in the App
 // Group container, with Darwin notifications as the doorbell:
 //
 //   keyboard ── command file + "command" ──▶ app
 //   keyboard ◀──── state.json + "state" ──── app
+//
+// With the experimental in-keyboard recording on, a web view in the keyboard
+// records and the keyboard recognizes, processes and inserts by itself; the
+// app needn't run. What it did waits for the app in `KeyboardInbox`. Only
+// when recognition fails, or the keyboard has no copy of the setup, does the
+// audio go to the app, if its session is on:
+//
+//   keyboard ── audio files + "audio" ──▶ app      (KeyboardAudio.swift)
 //
 // A Darwin notification carries no payload and is only delivered to a process
 // that is running, which is exactly the liveness test the keyboard needs: if a
@@ -15,6 +23,9 @@ import Foundation
 enum DarwinName {
     static let command = "com.type4me.ios.command"
     static let state = "com.type4me.ios.state"
+    static let audio = "com.type4me.ios.audio"
+    /// Something new in `KeyboardInbox`.
+    static let inbox = "com.type4me.ios.inbox"
     static let keyboardAppeared = "com.type4me.ios.keyboardAppeared"
 }
 
@@ -26,6 +37,9 @@ struct KeyboardCommand: Codable, Equatable, Sendable {
         case stop
         /// Drop the recording without output.
         case cancel
+        /// The keyboard's own recording broke off: carry `requestID` on
+        /// with the app's microphone.
+        case takeOver
         /// Are you there? The app answers with a state write carrying `pongFor`.
         case ping
         /// The keyboard reports what it did with the text for `requestID`.
@@ -50,6 +64,12 @@ struct KeyboardCommand: Codable, Equatable, Sendable {
     var field: FieldContext?
     /// On start: correct this selection instead of dictating.
     var correction: CorrectionRequest?
+    /// On start: the keyboard records and sends the audio; leave the
+    /// microphone closed.
+    var audioFromKeyboard: Bool?
+    /// On start: the recording is already complete, sent again because the
+    /// keyboard couldn't recognize it.
+    var replaysAudio: Bool?
     var hotword: String?
     var sentAt = Date()
 }

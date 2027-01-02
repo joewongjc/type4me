@@ -1,6 +1,7 @@
 import Foundation
 import Type4MeCorrectionCore
 import Type4MeIntelliSenseCore
+import Type4MeTransferCore
 
 /// Turns "the selection is wrong, and here is what I said" into the text to
 /// write, with the text model when there is one.
@@ -11,7 +12,12 @@ enum CorrectionRunner {
         case failed(String)
     }
 
-    static func run(spoken: String, request: CorrectionRequest, log: DiagnosticsLog) async -> Result {
+    static func run(
+        spoken: String,
+        request: CorrectionRequest,
+        llm: Type4MeTransferPayload.Endpoint?,
+        log: @MainActor (String) -> Void
+    ) async -> Result {
         var request = request
         // The same rule Intelli Sense follows: context that looks like a
         // credential stays on the phone.
@@ -21,10 +27,10 @@ enum CorrectionRunner {
             request.after = ""
         }
 
-        guard let endpoint = ConfigStore.llm, let config = LLMEndpointConfig(endpoint: endpoint) else {
+        guard let config = llm.flatMap(LLMEndpointConfig.init(endpoint:)) else {
             // Without a model, saying it again is the whole correction.
             guard spoken != request.selected else { return .failed(unclear) }
-            log.add(L("纠正完成：没有处理模型，用了识别原文", "Correction done: no text model, so the recognized words were used"))
+            log(L("纠正完成：没有处理模型，用了识别原文", "Correction done: no text model, so the recognized words were used"))
             return .replace(CorrectionOutcome(replacement: spoken))
         }
 
@@ -40,17 +46,17 @@ enum CorrectionRunner {
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             switch CorrectionResponse.resolve(raw, selected: request.selected, attempts: request.attempts, occurrenceCount: occurrences.count) {
             case .replace(let text, let also):
-                log.add(L(
+                log(L(
                     "纠正完成，用时 \(ms) ms，另有 \(also.count) 处一起改",
                     "Correction done in \(ms) ms, \(also.count) more places to change"
                 ))
                 return .replace(CorrectionOutcome(replacement: text, also: also))
             case .unclear:
-                log.add(L("纠正没有结果，用时 \(ms) ms", "Correction gave no answer in \(ms) ms"))
+                log(L("纠正没有结果，用时 \(ms) ms", "Correction gave no answer in \(ms) ms"))
                 return .failed(unclear)
             }
         } catch {
-            log.add(L("纠正失败：\(error.localizedDescription)", "Correction failed: \(error.localizedDescription)"))
+            log(L("纠正失败：\(error.localizedDescription)", "Correction failed: \(error.localizedDescription)"))
             return .failed(L("纠正失败：\(error.localizedDescription)", "Correction failed: \(error.localizedDescription)"))
         }
     }

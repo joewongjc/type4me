@@ -6,6 +6,7 @@ import UIKit
 /// and writes into the host text field through the document proxy.
 @MainActor
 final class KeyboardModel: ObservableObject {
+    /// The app's side of it; with `dictatesHere` the app isn't needed.
     enum Liveness: Equatable {
         case checking
         /// The app answered a ping and its voice session is open.
@@ -33,6 +34,11 @@ final class KeyboardModel: ObservableObject {
             diag("连接状态 \(oldValue) → \(liveness)", "Liveness \(oldValue) → \(liveness)")
         }
     }
+    /// "Record in Keyboard" is on and the app has left its setup here, so a
+    /// dictation needs nothing from the app.
+    @Published private(set) var dictatesHere = false
+    /// What the mic shows.
+    var micState: Liveness { dictatesHere ? .ready : liveness }
     @Published var phase: Phase = .idle {
         didSet { phaseDidChange(from: oldValue) }
     }
@@ -61,6 +67,10 @@ final class KeyboardModel: ObservableObject {
     @Published var holdPull: CGFloat = 0
 
     enum HoldZone { case none, cancel, lock }
+
+    /// Something in the keyboard failed and the app took over; shown under
+    /// the orb for the rest of the run.
+    @Published private(set) var captureNotice: String?
 
     /// What holding the mic corrects instead of dictating.
     enum Correction: Equatable {
@@ -143,6 +153,20 @@ final class KeyboardModel: ObservableObject {
     private var loggedAppInstance: UUID?
     /// The field changed under a run in flight; logged once per run.
     private var loggedFieldChange = false
+    /// In-keyboard recording. nil while the switch is off, and after a
+    /// failure until the keyboard next appears.
+    private var webCapture: WebAudioCapture?
+    private var webCaptureFailed = false
+    /// Set while a run's audio comes from `webCapture`.
+    private var webAudio: KeyboardAudio.Writer?
+    /// The run in flight when the keyboard does all of it.
+    private var dictation: KeyboardDictation?
+    /// A run the app is recognizing again, with what the keyboard got out of
+    /// it in case the app fails too.
+    private var handedOver: (dictation: KeyboardDictation, heard: SpeechRun.Outcome, note: String?)?
+    /// Text that was ready only after the keyboard had gone. Outlives the
+    /// controller, as the process often does.
+    private static var missed: (text: String, at: Date)?
 
     init(controller: KeyboardViewController) {
         self.controller = controller
@@ -214,6 +238,9 @@ final class KeyboardModel: ObservableObject {
         refreshSelection()
         refreshClipboard()
         onScreen = true
+        prepareWebCapture()
+        dictatesHere = keyboardSetup() != nil
+        offerMissedText()
     }
 
     func disappeared() {
@@ -221,9 +248,17 @@ final class KeyboardModel: ObservableObject {
         ClipboardMemory.hiddenAt = Date()
         if case .recording = phase, let requestID {
             diag("键盘消失，取消录音 \(KeyboardDiagnostics.short(requestID))", "Keyboard went away, cancelling \(KeyboardDiagnostics.short(requestID))")
-            DictationChannel.send(KeyboardCommand(kind: .cancel, requestID: requestID))
+            if dictation == nil { DictationChannel.send(KeyboardCommand(kind: .cancel, requestID: requestID)) }
+        }
+        if phase == .processing, dictation != nil {
+            // Recognition starts once the microphone has closed; this says so.
+            webCapture?.tearDown()
+            webCapture = nil
+            detachDictation()
         }
         resetToIdle()
+        webCapture?.tearDown()
+        webCapture = nil
         correction = .none
         // Not handled: the same copy is offered again while it is recent.
         clipboardSuggestion = nil
@@ -326,12 +361,13 @@ final class KeyboardModel: ObservableObject {
         diag("按下麦克风（\(phaseDescription)，\(liveness)）", "Mic pressed (\(phaseDescription), \(liveness))")
         switch phase {
         case .idle:
-            if liveness == .ready {
+            let setup = setupForNewRun()
+            if setup != nil || liveness == .ready {
                 // A new dictation replaces whatever an undo took out.
                 redo = nil
                 clearRedoDocument = nil
                 canRedo = false
-                startRecording()
+                startRecording(setup: setup)
             } else {
                 openApp(reason: L("会话未就绪", "session not ready"))
             }
@@ -435,7 +471,7 @@ final class KeyboardModel: ObservableObject {
         cancelRecording()
     }
 
-    private func startRecording() {
+    private func startRecording(setup: KeyboardSetup?) {
         dropClipboardSuggestion()
         #if DEBUG
         if SharedSettings.keyboardDemo { startDemo(); return }
@@ -455,10 +491,17 @@ final class KeyboardModel: ObservableObject {
         )
         phase = .recording(locked: false)
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        let recordsHere = startWebCapture(for: id)
+        if recordsHere, let setup, startDictation(id, setup: setup) { return }
+        sendStart(id, audioFromKeyboard: recordsHere)
+    }
+
+    private func sendStart(_ id: UUID, audioFromKeyboard: Bool) {
         DictationChannel.send(KeyboardCommand(
             kind: .start, requestID: id, mode: mode,
             field: correctionInFlight == nil ? fieldContext() : nil,
-            correction: correctionInFlight?.request
+            correction: correctionInFlight?.request,
+            audioFromKeyboard: audioFromKeyboard ? true : nil
         ))
         // If the app does not acknowledge, it is gone: fall back to opening it.
         watchdog?.cancel()
@@ -479,12 +522,27 @@ final class KeyboardModel: ObservableObject {
         #if DEBUG
         if SharedSettings.keyboardDemo { stopDemo(); return }
         #endif
+        if let dictation {
+            finishHere(dictation)
+            return
+        }
         guard let requestID else { return }
         diag("结束录音 \(KeyboardDiagnostics.short(requestID))，等结果", "Stopped \(KeyboardDiagnostics.short(requestID)), waiting for the result")
         phase = .processing
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         // Read again on release, as the Mac refreshes before processing.
-        DictationChannel.send(KeyboardCommand(kind: .stop, requestID: requestID, field: fieldContext()))
+        let stop = KeyboardCommand(kind: .stop, requestID: requestID, field: fieldContext())
+        if webAudio != nil, let webCapture {
+            // The app stops listening on this command, so the last audio
+            // has to be there first.
+            webCapture.stop {
+                var stop = stop
+                stop.sentAt = Date()
+                DictationChannel.send(stop)
+            }
+        } else {
+            DictationChannel.send(stop)
+        }
         watchdog?.cancel()
         watchdog = Task {
             try? await Task.sleep(for: .seconds(30))
@@ -498,19 +556,371 @@ final class KeyboardModel: ObservableObject {
     private func cancelRecording() {
         guard let requestID else { return }
         diag("取消录音 \(KeyboardDiagnostics.short(requestID))", "Cancelled \(KeyboardDiagnostics.short(requestID))")
-        DictationChannel.send(KeyboardCommand(kind: .cancel, requestID: requestID))
+        if dictation == nil { DictationChannel.send(KeyboardCommand(kind: .cancel, requestID: requestID)) }
         // Like the Mac bar: cancelling simply puts the keyboard back.
         resetToIdle()
     }
 
+    // MARK: - In-keyboard recording (experimental)
+
+    /// Loads the hidden page ahead of the first press. The microphone stays
+    /// closed until then.
+    private func prepareWebCapture() {
+        guard webCapture == nil, SharedSettings.keyboardRecording, let view = controller?.view else { return }
+        #if DEBUG
+        if SharedSettings.keyboardDemo { return }
+        #endif
+        webCaptureFailed = false
+        let capture = WebAudioCapture(in: view)
+        capture.onStarted = { [weak self] rate in
+            self?.diag("键盘内录音已开麦（\(Int(rate)) Hz，\(SharedLog.memorySummary)）", "In-keyboard mic open (\(Int(rate)) Hz, \(SharedLog.memorySummary))")
+        }
+        capture.onAudio = { [weak self] pcm in self?.sendWebAudio(pcm) }
+        capture.onFailure = { [weak self] reason in self?.webCaptureDidFail(reason) }
+        webCapture = capture
+        diag("键盘内录音已准备（\(SharedLog.memorySummary)）", "In-keyboard recording prepared (\(SharedLog.memorySummary))")
+    }
+
+    /// False when the app's microphone should record this run.
+    private func startWebCapture(for id: UUID) -> Bool {
+        guard let webCapture,
+              KeyboardCapturePolicy.recordsInKeyboard(enabled: SharedSettings.keyboardRecording, failed: webCaptureFailed)
+        else { return false }
+        KeyboardAudio.removeAll()
+        guard let writer = KeyboardAudio.Writer(requestID: id) else {
+            diag("键盘内录音建不了音频目录，改用 App 录音", "Couldn't create the folder for in-keyboard audio; using the app's mic")
+            captureNotice = Self.captureNotice(midway: false)
+            return false
+        }
+        webAudio = writer
+        webCapture.start()
+        diag("键盘内录音启动 \(KeyboardDiagnostics.short(id))", "Starting in-keyboard recording \(KeyboardDiagnostics.short(id))")
+        return true
+    }
+
+    private func sendWebAudio(_ pcm: Data) {
+        if let dictation {
+            recognizeHere(pcm, in: dictation)
+            return
+        }
+        guard webAudio != nil else { return }
+        do {
+            try webAudio?.append(pcm)
+            DarwinNotifier.post(DarwinName.audio)
+        } catch {
+            webCaptureDidFail("write-failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// The app carries the same run on with its own microphone, so what was
+    /// already said is kept.
+    private func webCaptureDidFail(_ reason: String) {
+        let chunks = dictation?.chunks ?? webAudio?.count ?? 0
+        webCaptureFailed = true
+        webAudio = nil
+        // Whatever went wrong, no web view means no open microphone.
+        webCapture?.tearDown()
+        webCapture = nil
+        diag(
+            "键盘内录音失败：\(reason)（\(phaseDescription)，已发 \(chunks) 段）",
+            "In-keyboard recording failed: \(reason) (\(phaseDescription), \(chunks) chunks sent)"
+        )
+        guard case .recording = phase, let requestID else { return }
+        if let dictation {
+            captureFailed(in: dictation)
+            return
+        }
+        captureNotice = Self.captureNotice(midway: chunks > 0)
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        DictationChannel.send(KeyboardCommand(kind: .takeOver, requestID: requestID))
+    }
+
+    private static func captureNotice(midway: Bool) -> String {
+        midway
+            ? L("键盘录音中断，已改用 App 录音", "Keyboard mic cut out; using the app's")
+            : L("键盘录音没启动，已改用 App 录音", "Keyboard mic didn't start; using the app's")
+    }
+
+    /// Closes the microphone and drops audio the app no longer wants.
+    private func endWebCapture() {
+        captureNotice = nil
+        guard webAudio != nil else { return }
+        webAudio = nil
+        webCapture?.stop()
+        KeyboardAudio.removeAll()
+    }
+
     private func resetToIdle() {
         watchdog?.cancel()
+        endWebCapture()
+        if dictation != nil || handedOver != nil {
+            dictation?.cancel()
+            dictation = nil
+            handedOver = nil
+            KeyboardAudio.removeAll()
+        }
         requestID = nil
         correctionInFlight = nil
         phase = .idle
         liveText = ""
         level = 0
         meter.current = 0
+    }
+
+    // MARK: - Dictating without the app (experimental)
+
+    /// The copy of the app's setup, nil while the switch is off.
+    private func keyboardSetup() -> KeyboardSetup? {
+        guard SharedSettings.keyboardRecording else { return nil }
+        #if DEBUG
+        if SharedSettings.keyboardDemo { return nil }
+        #endif
+        guard let setup = KeyboardSetupStore.load(), PhoneASR.config(for: setup.asr) != nil else { return nil }
+        return setup
+    }
+
+    /// Read for every run, so a service changed or an agreement withdrawn in
+    /// the app counts at once. nil leaves the run to the app.
+    private func setupForNewRun() -> KeyboardSetup? {
+        let setup = keyboardSetup()
+        dictatesHere = setup != nil
+        // After a failed recording the app's microphone does the next run if
+        // it can; otherwise trying again here beats opening the app.
+        guard let setup, !webCaptureFailed || liveness != .ready else { return nil }
+        prepareWebCapture()
+        return webCapture == nil ? nil : setup
+    }
+
+    private func startDictation(_ id: UUID, setup: KeyboardSetup) -> Bool {
+        guard let run = KeyboardDictation(
+            requestID: id, mode: mode,
+            field: correctionInFlight == nil ? fieldContext() : nil,
+            correction: correctionInFlight?.request,
+            setup: setup,
+            log: { [weak self] in self?.diag($0, $0) },
+            onText: { [weak self] in
+                guard let self, self.dictation?.requestID == id else { return }
+                self.liveText = $0
+            }
+        ) else { return false }
+        dictation = run
+        if !run.isStreaming { liveText = L("录音中 · 松手后识别", "Recording · text when you let go") }
+        if let limit = run.recordingLimit {
+            run.limitTask = Task { [weak self, weak run] in
+                try? await Task.sleep(for: .seconds(limit))
+                guard !Task.isCancelled, let self, let run else { return }
+                self.finishHere(run, note: L("到了单次录音的时长上限，已自动结束", "Reached the recording limit, so recording stopped"))
+            }
+        }
+        diag("在键盘内识别（\(run.service)，\(run.isStreaming ? "实时" : "整段")）", "Recognizing in the keyboard (\(run.service), \(run.isStreaming ? "streaming" : "batch"))")
+        return true
+    }
+
+    private func recognizeHere(_ pcm: Data, in run: KeyboardDictation) {
+        run.send(pcm)
+        do {
+            try webAudio?.append(pcm)
+        } catch {
+            // Only costs the second chance in the app.
+            run.isSaved = false
+        }
+        guard case .recording = phase else { return }
+        level = KeyboardAudio.level(of: pcm)
+        meter.current = level
+        if run.chunks.isMultiple(of: 10), KeyboardRunPolicy.isLowOnMemory(availableMB: SharedLog.availableMB) {
+            diag("内存不够了，提前结束（\(SharedLog.memorySummary)）", "Low on memory, stopping early (\(SharedLog.memorySummary))")
+            finishHere(run, note: L("内存不足，录音提前结束", "Low on memory, so recording stopped early"))
+        }
+    }
+
+    private func captureFailed(in run: KeyboardDictation) {
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        switch KeyboardRunPolicy.afterCaptureFailure(chunks: run.chunks, appReady: liveness == .ready) {
+        case .finish:
+            finishHere(run, note: L("录音中断，只识别了前面的内容", "Recording was cut off, so only the first part was used"))
+        case .useApp:
+            run.cancel()
+            dictation = nil
+            liveText = ""
+            captureNotice = Self.captureNotice(midway: false)
+            sendStart(run.requestID, audioFromKeyboard: false)
+        case .fail:
+            resetToIdle()
+            show(L("键盘录音没启动，请再按一次", "Keyboard mic didn't start. Try again"), kind: .error)
+        }
+    }
+
+    private func finishHere(_ run: KeyboardDictation, note: String? = nil) {
+        guard dictation === run, case .recording = phase else { return }
+        diag("结束录音 \(KeyboardDiagnostics.short(run.requestID))，在键盘内识别（\(SharedLog.memorySummary)）", "Stopped \(KeyboardDiagnostics.short(run.requestID)), recognizing in the keyboard (\(SharedLog.memorySummary))")
+        run.limitTask?.cancel()
+        if let field = fieldContext() { run.field = field }
+        phase = .processing
+        level = 0
+        meter.current = 0
+        if !run.isStreaming { liveText = "" }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        // Holds on to the model: the text has to end up somewhere even when
+        // the keyboard is gone by then.
+        let recognize = {
+            run.task = Task {
+                let heard = await run.recognize()
+                await self.settle(run, heard: heard, note: note, canHandOver: true)
+            }
+        }
+        if let webCapture { webCapture.stop(then: recognize) } else { recognize() }
+    }
+
+    /// `heard` is final: use it, or let the app try, or say what went wrong.
+    private func settle(_ run: KeyboardDictation, heard: SpeechRun.Outcome, note: String?, canHandOver: Bool) async {
+        guard run.isDetached || dictation === run else { return }
+        diag(
+            "键盘内识别结束：\(heard.text.count) 字\(heard.error.map { "，\($0)" } ?? "")（\(SharedLog.memorySummary)）",
+            "Recognition in the keyboard ended: \(heard.text.count) characters\(heard.error.map { ", \($0)" } ?? "") (\(SharedLog.memorySummary))"
+        )
+        let step = KeyboardRunPolicy.next(
+            text: heard.text, error: heard.error,
+            canHandOver: canHandOver && !run.isDetached && run.isSaved && run.chunks > 0 && liveness == .ready
+        )
+        var note = note
+        switch step {
+        case .handOver:
+            handOver(run, heard: heard, note: note)
+            return
+        case .fail:
+            if run.isDetached { return }
+            resetToIdle()
+            show(heard.error ?? L("没有听到内容", "Didn't hear anything"), kind: .error)
+            return
+        case .use(let isPartial):
+            if isPartial { note = L("识别中断，可能不完整", "Recognition broke off, so this may be incomplete") }
+        }
+
+        if let request = run.correction {
+            let result = await run.correct(request, spoken: heard.text)
+            guard dictation === run else { return }
+            switch result {
+            case .replace(let outcome):
+                let again = correctionInFlight?.again ?? false
+                correctionInFlight = nil
+                await applyCorrection(outcome, request: request, again: again)
+                resetToIdle()
+            case .failed(let message):
+                resetToIdle()
+                show(message, kind: .error)
+            }
+            return
+        }
+
+        let result = await run.process(heard.text)
+        guard run.isDetached || dictation === run else { return }
+        note = note ?? result.note
+        var delivered = HistoryEntry.Delivery.failed
+        if run.isDetached {
+            note = L("键盘收起时还没处理完，没有插入", "The keyboard closed before this was ready, so it wasn't inserted")
+            Self.missed = (result.text, Date())
+        } else if let delivery = deliver(result.text, note: note) {
+            delivered = delivery == .copied ? .copied : .inserted
+        }
+        KeyboardInbox.add(KeyboardInbox.Item(entry: HistoryEntry(
+            mode: run.mode, rawText: heard.text, finalText: result.text, delivered: delivered, note: note
+        )))
+        DarwinNotifier.post(DarwinName.inbox)
+        if run.isDetached { offerMissedText() } else { resetToIdle() }
+    }
+
+    /// The service failed here but the app's session is on: it recognizes
+    /// the saved recording as if it had just come in.
+    private func handOver(_ run: KeyboardDictation, heard: SpeechRun.Outcome, note: String?) {
+        diag("键盘内识别失败，交给 App \(KeyboardDiagnostics.short(run.requestID))", "Recognition failed here, handing \(KeyboardDiagnostics.short(run.requestID)) to the app")
+        dictation = nil
+        handedOver = (run, heard, note)
+        captureNotice = L("键盘内识别失败，已改用 App 识别", "Recognition failed in the keyboard; the app did it")
+        acknowledged = false
+        let id = run.requestID
+        let start = KeyboardCommand(
+            kind: .start, requestID: id, mode: run.mode, field: run.field, correction: run.correction,
+            audioFromKeyboard: true, replaysAudio: true
+        )
+        var stop = KeyboardCommand(kind: .stop, requestID: id)
+        // Commands are read in order of their time in milliseconds.
+        stop.sentAt = start.sentAt.addingTimeInterval(0.002)
+        DictationChannel.send(start, notify: false)
+        DictationChannel.send(stop)
+        watchdog?.cancel()
+        watchdog = Task {
+            try? await Task.sleep(for: .milliseconds(1_200))
+            guard !Task.isCancelled, requestID == id else { return }
+            if !acknowledged {
+                liveness = .needsApp
+                takeBack(reason: "no answer")
+                return
+            }
+            try? await Task.sleep(for: .seconds(150))
+            guard !Task.isCancelled, requestID == id else { return }
+            takeBack(reason: "timed out")
+        }
+    }
+
+    /// The app couldn't do it either: settle for what the keyboard heard.
+    @discardableResult
+    private func takeBack(reason: String) -> Bool {
+        guard let (run, heard, note) = handedOver else { return false }
+        diag("App 也没能识别：\(reason)", "The app couldn't recognize it either: \(reason)")
+        handedOver = nil
+        watchdog?.cancel()
+        captureNotice = nil
+        DictationChannel.send(KeyboardCommand(kind: .cancel, requestID: run.requestID))
+        dictation = run
+        run.task = Task { await self.settle(run, heard: heard, note: note, canHandOver: false) }
+        return true
+    }
+
+    /// The keyboard is going away with a result on its way. Let it finish,
+    /// for the history, instead of dropping what was said.
+    private func detachDictation() {
+        guard let run = dictation else { return }
+        dictation = nil
+        // A correction only makes sense in the field it was made in.
+        guard run.correction == nil else {
+            run.cancel()
+            return
+        }
+        run.isDetached = true
+        let task = run.task
+        let done = DispatchSemaphore(value: 0)
+        Task {
+            await task?.value
+            done.signal()
+        }
+        ProcessInfo.processInfo.performExpiringActivity(withReason: "Finish the dictation") { expired in
+            if expired { done.signal() } else { done.wait() }
+        }
+    }
+
+    private func offerMissedText() {
+        guard onScreen, phase == .idle, let missed = Self.missed else { return }
+        Self.missed = nil
+        guard Date().timeIntervalSince(missed.at) < 300 else { return }
+        UIPasteboard.general.string = missed.text
+        ClipboardMemory.handledCount = UIPasteboard.general.changeCount
+        show(L("刚才的文字已复制到剪贴板", "Your last dictation was copied to the clipboard"), kind: .success)
+    }
+
+    /// Adds the word to the keyboard's copy now and to the app's vocabulary
+    /// when the app next runs.
+    private func rememberHere(_ word: String) -> Bool {
+        guard var setup = keyboardSetup(), KeyboardInbox.add(KeyboardInbox.Item(hotword: word)) else { return false }
+        DarwinNotifier.post(DarwinName.inbox)
+        if !setup.containsHotword(word) {
+            setup.hotwords.insert(word, at: 0)
+            KeyboardSetupStore.save(setup)
+        }
+        if case .corrected(var done) = correction, done.replacement == word {
+            done.remembered = true
+            correction = .corrected(done)
+        }
+        return true
     }
 
     private func openApp(reason: String) {
@@ -562,7 +972,11 @@ final class KeyboardModel: ObservableObject {
             meter.current = state.level
         case .processing:
             liveText = state.liveText
-            if phase != .processing { phase = .processing }
+            if phase != .processing {
+                // The app ended it by itself, at a service's length limit.
+                if webAudio != nil { webCapture?.stop() }
+                phase = .processing
+            }
         case .done:
             if let outcome = state.correction, let inFlight = correctionInFlight {
                 // Stays "processing" until every edit has landed.
@@ -577,6 +991,7 @@ final class KeyboardModel: ObservableObject {
             if let text = state.finalText { deliver(text, note: state.errorMessage) }
             resetToIdle()
         case .failed:
+            if takeBack(reason: state.errorMessage ?? state.phase.rawValue) { return }
             resetToIdle()
             if state.needsForeground {
                 liveness = .needsApp
@@ -589,8 +1004,11 @@ final class KeyboardModel: ObservableObject {
         }
     }
 
-    private func deliver(_ text: String, note: String?) {
-        guard let controller, let requestID else { return }
+    @discardableResult
+    private func deliver(_ text: String, note: String?) -> KeyboardCommand.Delivery? {
+        guard let controller, let requestID else { return nil }
+        // The app only keeps track of runs it did.
+        let tellsApp = dictation == nil
         let sameField = controller.proxy.documentIdentifier == startDocumentID
         diag(
             "交付 \(KeyboardDiagnostics.short(requestID))：\(text.count) 字，\(sameField ? "插入" : "输入框已变，复制")",
@@ -602,17 +1020,18 @@ final class KeyboardModel: ObservableObject {
             let replaced = controller.proxy.selectedText
             controller.proxy.insertText(text)
             recordInsertion(text, replacing: replaced)
-            DictationChannel.send(KeyboardCommand(kind: .delivered, requestID: requestID, mode: mode, delivery: .inserted))
-            if let note { show(note) } else { show(L("已完成", "Done"), kind: .success, duration: 1.1) }
+            if tellsApp { DictationChannel.send(KeyboardCommand(kind: .delivered, requestID: requestID, mode: mode, delivery: .inserted)) }
+            if let note = note ?? captureNotice { show(note) } else { show(L("已完成", "Done"), kind: .success, duration: 1.1) }
         } else {
             // The user switched fields while we were processing; never type
             // into a place they did not dictate into.
             UIPasteboard.general.string = text
             ClipboardMemory.handledCount = UIPasteboard.general.changeCount
-            DictationChannel.send(KeyboardCommand(kind: .delivered, requestID: requestID, mode: mode, delivery: .copied))
+            if tellsApp { DictationChannel.send(KeyboardCommand(kind: .delivered, requestID: requestID, mode: mode, delivery: .copied)) }
             show(L("输入框已变，文字已复制到剪贴板", "The text field changed, so the text was copied"), kind: .success)
         }
         UINotificationFeedbackGenerator().notificationOccurred(.success)
+        return sameField ? .inserted : .copied
     }
 
     // MARK: - Correction
@@ -813,12 +1232,14 @@ final class KeyboardModel: ObservableObject {
         guard case .corrected(let done) = correction, !done.remembered else { return }
         let word = done.replacement
         foldCorrectionLater()
+        if liveness != .ready, rememberHere(word) { return }
         pendingHotword = word
         DictationChannel.send(KeyboardCommand(kind: .rememberHotword, hotword: word))
         Task {
             try? await Task.sleep(for: .milliseconds(1_200))
             guard pendingHotword == word else { return }
             pendingHotword = nil
+            if rememberHere(word) { return }
             show(L("没能记住，打开 Type4Me 再试", "Couldn't remember it. Open Type4Me and try again"), kind: .error)
         }
     }
